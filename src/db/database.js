@@ -1,0 +1,699 @@
+'use strict';
+
+const { DatabaseSync } = require('node:sqlite');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+const DATA_DIR = path.join(__dirname, '..', '..', 'data');
+if (!fs.existsSync(DATA_DIR)) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+function getDefaultDbPath() {
+  return process.env.AUTOMATION_DB_PATH || path.join(DATA_DIR, 'automation.db');
+}
+
+function normalizeEmail(email) {
+  return String(email || '').trim().toLowerCase();
+}
+
+function normalizeAlarmVolume(value, fallback = 45) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(100, Math.max(15, Math.round(num)));
+}
+
+function validateStrongPassword(password) {
+  if (typeof password !== 'string' || password.length < 8) {
+    return { valid: false, error: 'Password must be at least 8 characters and include at least 1 uppercase letter, 1 lowercase letter, 1 number, and 1 special symbol.' };
+  }
+  if (!/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/[0-9]/.test(password) || !/[^A-Za-z0-9\s]/.test(password)) {
+    return { valid: false, error: 'Password must include at least 1 uppercase letter, 1 lowercase letter, 1 number, and 1 special symbol.' };
+  }
+  return { valid: true };
+}
+
+function validateTemporaryPassword(password) {
+  if (typeof password !== 'string' || password.length < 8 || password.length > 20) {
+    return { valid: false, error: 'Temporary password must be between 8 and 20 characters.' };
+  }
+  return { valid: true };
+}
+
+function slugifyClientId(name) {
+  return String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function getDefaultMtConfig() {
+  return {
+    monitoredEmail: normalizeEmail(process.env.STATUS_MONITOR_EMAIL || 'status-monitor@assertion.cloud'),
+    portalLoginEmail: normalizeEmail(process.env.PORTAL_LOGIN_EMAIL || process.env.POC_MT_EMAIL || 'poc_mt@assertion.cloud'),
+    portalUrl: process.env.PORTAL_URL || 'https://portal.assertion.cloud/session/signin',
+    incidentViewerUrl: process.env.INCIDENT_VIEWER_URL || 'https://portal.assertion.cloud/incident-viewer',
+    emailCheckIntervalMinutes: parseInt(process.env.EMAIL_CHECK_INTERVAL_MINUTES || '2', 10) || 2,
+    portalCheckIntervalMinutes: parseInt(process.env.PORTAL_CHECK_INTERVAL_MINUTES || '5', 10) || 5,
+  };
+}
+
+function getDefaultSettings() {
+  return {
+    clients: [
+      {
+        id: 'mt',
+        name: 'MT',
+        supported: true,
+        config: getDefaultMtConfig(),
+      },
+    ],
+    teamsUrl: process.env.TEAMS_URL || 'https://teams.cloud.microsoft',
+    shiftDurationHours: parseFloat(process.env.RUN_DURATION_HOURS || '8') || 8,
+    smtpHost: process.env.SMTP_HOST || '',
+    smtpPort: parseInt(process.env.SMTP_PORT || '587', 10) || 587,
+    smtpSecure: String(process.env.SMTP_SECURE || 'false').toLowerCase() === 'true',
+    smtpUser: process.env.SMTP_USER || '',
+    smtpPass: process.env.SMTP_PASS || '',
+    smtpFrom: process.env.SMTP_FROM || '',
+    graphTenantId: process.env.GRAPH_TENANT_ID || '',
+    graphClientId: process.env.GRAPH_CLIENT_ID || '',
+    graphClientSecret: process.env.GRAPH_CLIENT_SECRET || '',
+    graphSenderEmail: normalizeEmail(process.env.GRAPH_SENDER_EMAIL || ''),
+  };
+}
+
+function normalizeMtConfig(raw, fallback = getDefaultMtConfig()) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const base = fallback && typeof fallback === 'object' ? fallback : getDefaultMtConfig();
+  const monitored = normalizeEmail(src.monitoredEmail);
+  const portalLogin = normalizeEmail(src.portalLoginEmail);
+  const portalUrl = String(src.portalUrl || '').trim();
+  const incidentUrl = String(src.incidentViewerUrl || '').trim();
+  const emailInt = parseInt(src.emailCheckIntervalMinutes, 10);
+  const portalInt = parseInt(src.portalCheckIntervalMinutes, 10);
+
+  return {
+    monitoredEmail: monitored && monitored.includes('@') ? monitored : base.monitoredEmail,
+    portalLoginEmail: portalLogin && portalLogin.includes('@') ? portalLogin : base.portalLoginEmail,
+    portalUrl: /^https?:\/\//i.test(portalUrl) ? portalUrl : base.portalUrl,
+    incidentViewerUrl: /^https?:\/\//i.test(incidentUrl) ? incidentUrl : base.incidentViewerUrl,
+    emailCheckIntervalMinutes: !isNaN(emailInt) && emailInt >= 1 ? emailInt : base.emailCheckIntervalMinutes,
+    portalCheckIntervalMinutes: !isNaN(portalInt) && portalInt >= 1 ? portalInt : base.portalCheckIntervalMinutes,
+  };
+}
+
+function normalizeClients(list, fallbackList) {
+  const fallback = Array.isArray(fallbackList) && fallbackList.length > 0
+    ? fallbackList
+    : getDefaultSettings().clients;
+  const fallbackMt = fallback.find((c) => c.id === 'mt') || getDefaultSettings().clients[0];
+  const source = Array.isArray(list) ? list : fallback;
+
+  const mtEntry = source.find((c) => {
+    const cid = slugifyClientId(c?.id || c?.name);
+    return cid === 'mt';
+  });
+
+  const result = [
+    {
+      id: 'mt',
+      name: 'MT',
+      supported: true,
+      config: normalizeMtConfig(mtEntry?.config, fallbackMt.config),
+    },
+  ];
+  const seenIds = new Set(['mt']);
+
+  for (const entry of source) {
+    const name = String(entry?.name || '').trim();
+    const id = slugifyClientId(entry?.id || name);
+    if (!id || !name || seenIds.has(id)) continue;
+    seenIds.add(id);
+    // Only MT is currently configurable; all additional clients remain Coming Soon
+    result.push({
+      id,
+      name,
+      supported: false,
+      config: null,
+    });
+  }
+
+  return result;
+}
+
+function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return { hash, salt };
+}
+
+function verifyPassword(password, hash, salt) {
+  const candidateHash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return crypto.timingSafeEqual(Buffer.from(candidateHash, 'hex'), Buffer.from(hash, 'hex'));
+}
+
+class AutomationDb {
+  constructor(dbPath = getDefaultDbPath()) {
+    this.db = new DatabaseSync(dbPath);
+    this.initSchema();
+    this.seedDefaultUsers();
+    this.seedDefaultSettings();
+    this.pruneOldRecords(24);
+  }
+
+  initSchema() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        email TEXT NOT NULL,
+        role TEXT NOT NULL CHECK(role IN ('ADMIN', 'DUTY_ENGINEER')),
+        password_hash TEXT NOT NULL,
+        password_salt TEXT NOT NULL,
+        totp_secret TEXT,
+        totp_pending_secret TEXT,
+        totp_enabled INTEGER NOT NULL DEFAULT 0,
+        must_change_password INTEGER NOT NULL DEFAULT 0,
+        oncall_webhook_url TEXT,
+        alarm_volume_percent INTEGER NOT NULL DEFAULT 45,
+        microsoft_connected INTEGER NOT NULL DEFAULT 0,
+        microsoft_email TEXT,
+        microsoft_verified_at TEXT,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS shifts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        day_of_week INTEGER NOT NULL CHECK(day_of_week BETWEEN 0 AND 6),
+        start_time TEXT NOT NULL,
+        end_time TEXT NOT NULL,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        active INTEGER NOT NULL DEFAULT 1
+      );
+
+      CREATE TABLE IF NOT EXISTS shift_executions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        shift_id INTEGER,
+        duty_engineer_id INTEGER NOT NULL REFERENCES users(id),
+        status TEXT NOT NULL CHECK(status IN ('RUNNING', 'HANDOVER_PENDING', 'COMPLETED', 'HALTED', 'FORCE_STOPPED')),
+        started_at TEXT NOT NULL,
+        ended_at TEXT,
+        handover_to_user_id INTEGER REFERENCES users(id),
+        handover_at TEXT,
+        halt_reason TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        action TEXT NOT NULL,
+        details TEXT,
+        timestamp TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS system_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        updated_by INTEGER REFERENCES users(id)
+      );
+    `);
+
+    // Graceful column migrations for existing databases
+    try { this.db.exec('ALTER TABLE users ADD COLUMN totp_secret TEXT'); } catch (_) {}
+    try { this.db.exec('ALTER TABLE users ADD COLUMN totp_pending_secret TEXT'); } catch (_) {}
+    try { this.db.exec('ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0'); } catch (_) {}
+    try { this.db.exec('ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0'); } catch (_) {}
+    try { this.db.exec('ALTER TABLE users ADD COLUMN oncall_webhook_url TEXT'); } catch (_) {}
+    try { this.db.exec('ALTER TABLE users ADD COLUMN alarm_volume_percent INTEGER NOT NULL DEFAULT 45'); } catch (_) {}
+    try { this.db.exec('ALTER TABLE users ADD COLUMN microsoft_connected INTEGER NOT NULL DEFAULT 0'); } catch (_) {}
+    try { this.db.exec('ALTER TABLE users ADD COLUMN microsoft_email TEXT'); } catch (_) {}
+    try { this.db.exec('ALTER TABLE users ADD COLUMN microsoft_verified_at TEXT'); } catch (_) {}
+    try {
+      this.db.prepare(`
+        UPDATE shift_executions
+        SET status = 'HALTED', ended_at = COALESCE(ended_at, ?), halt_reason = COALESCE(halt_reason, 'Server restarted')
+        WHERE status IN ('RUNNING', 'HANDOVER_PENDING')
+      `).run(new Date().toISOString());
+    } catch (_) {}
+  }
+
+  seedDefaultUsers() {
+    const existing = this.db.prepare('SELECT COUNT(*) as count FROM users').all();
+    if (existing[0].count === 0) {
+      const now = new Date().toISOString();
+      const adminCreds = hashPassword('Admin@123');
+      const eng1Creds = hashPassword('Engineer@123');
+      const eng2Creds = hashPassword('Engineer@123');
+
+      const insert = this.db.prepare(`
+        INSERT INTO users (username, name, email, role, password_hash, password_salt, active, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+      `);
+
+      insert.run('admin', 'System Administrator', 'admin@assertion.cloud', 'ADMIN', adminCreds.hash, adminCreds.salt, now);
+      insert.run('engineer1', 'Alex Rivera', 'alex.rivera@assertion.cloud', 'DUTY_ENGINEER', eng1Creds.hash, eng1Creds.salt, now);
+      insert.run('engineer2', 'Priya Sharma', 'priya.sharma@assertion.cloud', 'DUTY_ENGINEER', eng2Creds.hash, eng2Creds.salt, now);
+
+      // Seed initial weekly schedule template (3 x 8hr shifts: 12 PM - 8 PM, 8 PM - 4 AM, 4 AM - 12 PM)
+      const insertShift = this.db.prepare(`
+        INSERT INTO shifts (day_of_week, start_time, end_time, user_id, active)
+        VALUES (?, ?, ?, ?, 1)
+      `);
+
+      // Seed shifts for all days (Monday-Sunday)
+      for (let day = 0; day <= 6; day++) {
+        insertShift.run(day, '12:00', '20:00', 2); // 12 noon – 8 PM
+        insertShift.run(day, '20:00', '04:00', 3); // 8 PM – 4 AM (overnight)
+        insertShift.run(day, '04:00', '12:00', 2); // 4 AM – 12 noon (next day)
+      }
+
+      this.logAudit(1, 'SYSTEM_INIT', 'Seeded default admin and engineers with weekly shifts');
+    }
+
+    // Align any legacy shifts with standard 24/7 rotation
+    this.db.prepare("UPDATE shifts SET start_time = '12:00', end_time = '20:00' WHERE start_time = '06:00'").run();
+    this.db.prepare("UPDATE shifts SET start_time = '20:00', end_time = '04:00' WHERE start_time = '14:00'").run();
+    this.db.prepare("UPDATE shifts SET start_time = '04:00', end_time = '12:00' WHERE start_time = '22:00'").run();
+  }
+
+  getUserByUsername(username) {
+    const stmt = this.db.prepare('SELECT * FROM users WHERE username = ?');
+    const rows = stmt.all(username.trim().toLowerCase());
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  getUserById(id) {
+    const stmt = this.db.prepare('SELECT id, username, name, email, role, totp_enabled, must_change_password, oncall_webhook_url, alarm_volume_percent, microsoft_connected, microsoft_email, microsoft_verified_at, active, created_at FROM users WHERE id = ?');
+    const rows = stmt.all(id);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  listUsers() {
+    const stmt = this.db.prepare('SELECT id, username, name, email, role, totp_enabled, must_change_password, oncall_webhook_url, alarm_volume_percent, microsoft_connected, microsoft_email, microsoft_verified_at, active, created_at FROM users ORDER BY id ASC');
+    return stmt.all();
+  }
+
+  createUser(username, name, email, role, password, mustChangePassword = 1, oncallWebhookUrl = '', alarmVolumePercent = 45) {
+    const { hash, salt } = hashPassword(password);
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(`
+      INSERT INTO users (username, name, email, role, password_hash, password_salt, totp_enabled, must_change_password, oncall_webhook_url, alarm_volume_percent, active, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, ?)
+    `);
+    const result = stmt.run(
+      username.trim().toLowerCase(),
+      name.trim(),
+      email.trim().toLowerCase(),
+      role,
+      hash,
+      salt,
+      mustChangePassword ? 1 : 0,
+      String(oncallWebhookUrl || '').trim(),
+      normalizeAlarmVolume(alarmVolumePercent),
+      now
+    );
+    return result.lastInsertRowid;
+  }
+
+  setUserOncallWebhook(id, webhookUrl) {
+    this.db.prepare('UPDATE users SET oncall_webhook_url = ? WHERE id = ?').run(String(webhookUrl || '').trim(), id);
+  }
+
+  setUserAlarmVolume(id, volumePercent) {
+    const normalized = normalizeAlarmVolume(volumePercent);
+    this.db.prepare('UPDATE users SET alarm_volume_percent = ? WHERE id = ?').run(normalized, id);
+    return normalized;
+  }
+
+  setUserMicrosoftSession(id, { connected, email = null } = {}) {
+    const isConnected = connected ? 1 : 0;
+    const cleanEmail = email ? normalizeEmail(email) : null;
+    const verifiedAt = isConnected ? new Date().toISOString() : null;
+    this.db.prepare(`
+      UPDATE users
+      SET microsoft_connected = ?,
+          microsoft_email = CASE WHEN ? = 1 THEN COALESCE(?, microsoft_email) ELSE NULL END,
+          microsoft_verified_at = ?
+      WHERE id = ?
+    `).run(isConnected, isConnected, cleanEmail, verifiedAt, id);
+    return this.getUserById(id);
+  }
+
+  setPassword(id, newPassword) {
+    const { hash, salt } = hashPassword(newPassword);
+    this.db.prepare(`
+      UPDATE users SET password_hash = ?, password_salt = ?, must_change_password = 0 WHERE id = ?
+    `).run(hash, salt, id);
+  }
+
+  setTotpSecret(id, secret) {
+    const existing = this.db.prepare('SELECT totp_enabled, totp_secret FROM users WHERE id = ?').all(id)[0];
+    if (existing && existing.totp_enabled && existing.totp_secret) {
+      // Preserve active verified totp_secret until the new secret is verified
+      this.db.prepare('UPDATE users SET totp_pending_secret = ? WHERE id = ?').run(secret, id);
+    } else {
+      this.db.prepare('UPDATE users SET totp_secret = ?, totp_pending_secret = ? WHERE id = ?').run(secret, secret, id);
+    }
+  }
+
+  enableTotp(id, verifiedSecret = null) {
+    if (verifiedSecret) {
+      this.db.prepare('UPDATE users SET totp_enabled = 1, totp_secret = ?, totp_pending_secret = NULL WHERE id = ?').run(verifiedSecret, id);
+    } else {
+      this.db.prepare('UPDATE users SET totp_enabled = 1, totp_secret = COALESCE(totp_pending_secret, totp_secret), totp_pending_secret = NULL WHERE id = ?').run(id);
+    }
+  }
+
+  disableTotp(id) {
+    this.db.prepare('UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_pending_secret = NULL WHERE id = ?').run(id);
+  }
+
+  resetPasswordWithMustChange(id, tempPassword) {
+    const { hash, salt } = hashPassword(tempPassword);
+    this.db.prepare(`
+      UPDATE users SET password_hash = ?, password_salt = ?, must_change_password = 1 WHERE id = ?
+    `).run(hash, salt, id);
+  }
+
+  updateUser(id, { name, email, role, active, password, oncallWebhookUrl } = {}) {
+    const current = this.getUserById(id);
+    if (!current) throw new Error('User not found');
+
+    const nextOncall = oncallWebhookUrl !== undefined
+      ? String(oncallWebhookUrl || '').trim()
+      : (current.oncall_webhook_url || '');
+
+    if (password) {
+      const { hash, salt } = hashPassword(password);
+      this.db.prepare(`
+        UPDATE users SET name = ?, email = ?, role = ?, active = ?, oncall_webhook_url = ?, password_hash = ?, password_salt = ? WHERE id = ?
+      `).run(name || current.name, email || current.email, role || current.role, active !== undefined ? (active ? 1 : 0) : current.active, nextOncall, hash, salt, id);
+    } else {
+      this.db.prepare(`
+        UPDATE users SET name = ?, email = ?, role = ?, active = ?, oncall_webhook_url = ? WHERE id = ?
+      `).run(name || current.name, email || current.email, role || current.role, active !== undefined ? (active ? 1 : 0) : current.active, nextOncall, id);
+    }
+  }
+
+  deleteUser(id) {
+    // Soft delete
+    this.db.prepare('UPDATE users SET active = 0 WHERE id = ?').run(id);
+  }
+
+  listShifts(userId = null) {
+    if (userId) {
+      const stmt = this.db.prepare(`
+        SELECT s.id, s.day_of_week, s.start_time, s.end_time, s.user_id, s.active,
+               u.name as user_name, u.username, u.role
+        FROM shifts s
+        JOIN users u ON s.user_id = u.id
+        WHERE s.active = 1 AND s.user_id = ?
+        ORDER BY s.day_of_week ASC, s.start_time ASC
+      `);
+      return stmt.all(userId);
+    }
+    const stmt = this.db.prepare(`
+      SELECT s.id, s.day_of_week, s.start_time, s.end_time, s.user_id, s.active,
+             u.name as user_name, u.username, u.role
+      FROM shifts s
+      JOIN users u ON s.user_id = u.id
+      WHERE s.active = 1
+      ORDER BY s.day_of_week ASC, s.start_time ASC
+    `);
+    return stmt.all();
+  }
+
+  createShift({ dayOfWeek, startTime, endTime, userId }) {
+    const stmt = this.db.prepare(`
+      INSERT INTO shifts (day_of_week, start_time, end_time, user_id, active)
+      VALUES (?, ?, ?, ?, 1)
+    `);
+    const res = stmt.run(dayOfWeek, startTime, endTime, userId);
+    return res.lastInsertRowid;
+  }
+
+  assignShiftSlot({ dayOfWeek, startTime, endTime, userId }) {
+    this.db.prepare(`
+      UPDATE shifts SET active = 0 WHERE day_of_week = ? AND start_time = ? AND active = 1
+    `).run(dayOfWeek, startTime);
+
+    if (userId) {
+      const stmt = this.db.prepare(`
+        INSERT INTO shifts (day_of_week, start_time, end_time, user_id, active)
+        VALUES (?, ?, ?, ?, 1)
+      `);
+      const res = stmt.run(dayOfWeek, startTime, endTime, userId);
+      return res.lastInsertRowid;
+    }
+    return null;
+  }
+
+  batchAssignShifts(assignments) {
+    const deactivateStmt = this.db.prepare(`
+      UPDATE shifts SET active = 0 WHERE day_of_week = ? AND start_time = ? AND active = 1
+    `);
+    const insertStmt = this.db.prepare(`
+      INSERT INTO shifts (day_of_week, start_time, end_time, user_id, active)
+      VALUES (?, ?, ?, ?, 1)
+    `);
+
+    this.db.exec('BEGIN TRANSACTION');
+    try {
+      for (const item of assignments) {
+        deactivateStmt.run(item.dayOfWeek, item.startTime);
+        if (item.userId) {
+          insertStmt.run(item.dayOfWeek, item.startTime, item.endTime, item.userId);
+        }
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  deleteShift(id) {
+    this.db.prepare('UPDATE shifts SET active = 0 WHERE id = ?').run(id);
+  }
+
+  logAudit(userId, action, details) {
+    const stmt = this.db.prepare(`
+      INSERT INTO audit_logs (user_id, action, details, timestamp)
+      VALUES (?, ?, ?, ?)
+    `);
+    stmt.run(userId || null, action, details || '', new Date().toISOString());
+  }
+
+  getRecentAudits(limit = 100) {
+    const stmt = this.db.prepare(`
+      SELECT a.id, a.user_id, a.action, a.details, a.timestamp, u.username, u.name
+      FROM audit_logs a
+      LEFT JOIN users u ON a.user_id = u.id
+      ORDER BY a.id DESC LIMIT ?
+    `);
+    return stmt.all(limit);
+  }
+
+  recordShiftStart(dutyEngineerId, shiftId = null) {
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(`
+      INSERT INTO shift_executions (shift_id, duty_engineer_id, status, started_at)
+      VALUES (?, ?, 'RUNNING', ?)
+    `);
+    const res = stmt.run(shiftId, dutyEngineerId, now);
+    return res.lastInsertRowid;
+  }
+
+  recordShiftHandover(executionId, toUserId) {
+    const now = new Date().toISOString();
+    this.db.prepare(`
+      UPDATE shift_executions
+      SET status = 'COMPLETED', ended_at = ?, handover_to_user_id = ?, handover_at = ?
+      WHERE id = ?
+    `).run(now, toUserId, now, executionId);
+  }
+
+  recordShiftHalt(executionId, reason) {
+    const now = new Date().toISOString();
+    this.db.prepare(`
+      UPDATE shift_executions
+      SET status = 'HALTED', ended_at = ?, halt_reason = ?
+      WHERE id = ?
+    `).run(now, reason, executionId);
+  }
+
+  pruneOldRecords(retentionHours = 24) {
+    const cutoff = new Date(Date.now() - retentionHours * 3600000).toISOString();
+    const audits = this.db.prepare('DELETE FROM audit_logs WHERE timestamp < ?').run(cutoff);
+    const shifts = this.db.prepare(
+      "DELETE FROM shift_executions WHERE status NOT IN ('RUNNING', 'HANDOVER_PENDING') AND COALESCE(ended_at, started_at) < ?"
+    ).run(cutoff);
+    return {
+      deletedAudits: Number(audits.changes || 0),
+      deletedExecutions: Number(shifts.changes || 0),
+    };
+  }
+
+  _migrateLegacySettingsToClients(map, defaults) {
+    let legacyPortal = '';
+    if (map.portalLoginEmails) {
+      try {
+        const parsed = JSON.parse(map.portalLoginEmails);
+        if (Array.isArray(parsed) && parsed[0]) legacyPortal = normalizeEmail(parsed[0]);
+      } catch (_) {}
+    } else if (map.portalLoginEmail || map.pocMtEmail) {
+      legacyPortal = normalizeEmail(map.portalLoginEmail || map.pocMtEmail);
+    }
+
+    let legacyMonitored = '';
+    if (map.monitoredMailboxes) {
+      try {
+        const parsed = JSON.parse(map.monitoredMailboxes);
+        const first = Array.isArray(parsed) ? parsed[0] : null;
+        legacyMonitored = normalizeEmail(typeof first === 'string' ? first : first?.email);
+      } catch (_) {}
+    } else if (map.statusMonitorEmail) {
+      legacyMonitored = normalizeEmail(map.statusMonitorEmail);
+    }
+
+    const baseMt = defaults.clients[0].config;
+    return [
+      {
+        id: 'mt',
+        name: 'MT',
+        supported: true,
+        config: normalizeMtConfig({
+          monitoredEmail: legacyMonitored || baseMt.monitoredEmail,
+          portalLoginEmail: legacyPortal || baseMt.portalLoginEmail,
+          portalUrl: map.portalUrl || baseMt.portalUrl,
+          incidentViewerUrl: map.incidentViewerUrl || baseMt.incidentViewerUrl,
+          emailCheckIntervalMinutes: map.emailCheckIntervalMinutes || baseMt.emailCheckIntervalMinutes,
+          portalCheckIntervalMinutes: map.portalCheckIntervalMinutes || baseMt.portalCheckIntervalMinutes,
+        }, baseMt),
+      },
+    ];
+  }
+
+  seedDefaultSettings() {
+    const defaults = getDefaultSettings();
+    const insertOrIgnore = this.db.prepare(`
+      INSERT OR IGNORE INTO system_settings (key, value, updated_at, updated_by)
+      VALUES (?, ?, ?, 1)
+    `);
+
+    const now = new Date().toISOString();
+    const rows = this.db.prepare('SELECT key, value FROM system_settings').all();
+    const map = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+
+    if (!map.clients) {
+      const migratedClients = this._migrateLegacySettingsToClients(map, defaults);
+      insertOrIgnore.run('clients', JSON.stringify(migratedClients), now);
+    }
+
+    for (const [key, val] of Object.entries(defaults)) {
+      if (key === 'clients') continue;
+      const serialized = Array.isArray(val) || (val && typeof val === 'object') ? JSON.stringify(val) : String(val);
+      insertOrIgnore.run(key, serialized, now);
+    }
+  }
+
+  getSettings() {
+    const defaults = getDefaultSettings();
+    const rows = this.db.prepare('SELECT key, value FROM system_settings').all();
+    const map = {};
+    for (const r of rows) {
+      map[r.key] = r.value;
+    }
+
+    let parsedClients = null;
+    if (map.clients) {
+      try { parsedClients = JSON.parse(map.clients); } catch (_) {}
+    } else {
+      parsedClients = this._migrateLegacySettingsToClients(map, defaults);
+    }
+    const clients = normalizeClients(parsedClients, defaults.clients);
+
+    return {
+      clients,
+      teamsUrl: map.teamsUrl || defaults.teamsUrl,
+      shiftDurationHours: parseFloat(map.shiftDurationHours) || defaults.shiftDurationHours,
+      smtpHost: map.smtpHost ?? defaults.smtpHost,
+      smtpPort: parseInt(map.smtpPort, 10) || defaults.smtpPort,
+      smtpSecure: map.smtpSecure !== undefined ? String(map.smtpSecure).toLowerCase() === 'true' : defaults.smtpSecure,
+      smtpUser: map.smtpUser ?? defaults.smtpUser,
+      smtpPass: map.smtpPass ?? defaults.smtpPass,
+      smtpFrom: map.smtpFrom ?? defaults.smtpFrom,
+      graphTenantId: map.graphTenantId ?? defaults.graphTenantId,
+      graphClientId: map.graphClientId ?? defaults.graphClientId,
+      graphClientSecret: map.graphClientSecret ?? defaults.graphClientSecret,
+      graphSenderEmail: map.graphSenderEmail ?? defaults.graphSenderEmail,
+    };
+  }
+
+  updateSettings(settingsObj, userId = null) {
+    const now = new Date().toISOString();
+    const current = this.getSettings();
+    const nextClients = settingsObj.clients !== undefined
+      ? normalizeClients(settingsObj.clients, current.clients)
+      : current.clients;
+
+    const upsert = this.db.prepare(`
+      INSERT INTO system_settings (key, value, updated_at, updated_by)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET
+        value = excluded.value,
+        updated_at = excluded.updated_at,
+        updated_by = excluded.updated_by
+    `);
+
+    for (const [key, val] of Object.entries(settingsObj)) {
+      if (val === undefined || val === null) continue;
+      if (key === 'clients') continue;
+      upsert.run(key, String(val).trim(), now, userId);
+    }
+
+    if (settingsObj.clients !== undefined) {
+      upsert.run('clients', JSON.stringify(nextClients), now, userId);
+    }
+
+    return this.getSettings();
+  }
+
+  close() {
+    this.db.close();
+  }
+}
+
+let instance = null;
+let currentPath = null;
+function getDb(dbPath = getDefaultDbPath()) {
+  if (!instance || currentPath !== dbPath) {
+    if (instance) {
+      try { instance.close(); } catch (_) {}
+    }
+    instance = new AutomationDb(dbPath);
+    currentPath = dbPath;
+  }
+  return instance;
+}
+
+module.exports = {
+  getDb,
+  getDefaultSettings,
+  getDefaultMtConfig,
+  AutomationDb,
+  hashPassword,
+  verifyPassword,
+  validateStrongPassword,
+  validateTemporaryPassword,
+  normalizeAlarmVolume,
+  normalizeEmail,
+  slugifyClientId,
+  normalizeMtConfig,
+  normalizeClients,
+};

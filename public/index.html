@@ -1,0 +1,1529 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Watch Desk — Control Center</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+
+<body>
+
+  <!-- ══════════════════════════════════════════════════════════════════════════
+       LOGIN SCREEN
+       ══════════════════════════════════════════════════════════════════════════ -->
+  <div id="loginModal" class="modal-overlay">
+    <div class="modal login-box">
+      <div class="modal-header" style="text-align: center;">
+        <div class="logo-badge">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+          </svg>
+          <span>Watch Desk</span>
+        </div>
+        <h2>Incident Monitoring</h2>
+        <p class="subtitle">Safety-Critical Continuous Monitoring & Response System</p>
+      </div>
+
+      <form id="loginForm">
+        <div class="form-group">
+          <label for="username">Operator ID / Username</label>
+          <input type="text" id="username" placeholder="Enter your username" required autocomplete="username">
+        </div>
+        <div class="form-group">
+          <label for="password">Password</label>
+          <input type="password" id="password" placeholder="••••••••" required autocomplete="current-password">
+        </div>
+        <div id="totpLoginGroup" class="form-group hidden">
+          <label for="totpCode">Microsoft Authenticator Code</label>
+          <input type="text" id="totpCode" placeholder="6-digit rolling code" maxlength="12" inputmode="numeric"
+            autocomplete="off"
+            style="letter-spacing: 3px; font-family: var(--font-mono); text-align: center; font-size: 1.05rem;">
+          <small class="subtitle" style="display: block; margin-top: 4px;">Enter the current 6-digit rolling code from
+            Microsoft Authenticator.</small>
+        </div>
+
+        <div id="loginError" class="alert-error hidden"></div>
+
+        <button type="submit" id="loginSubmitBtn" class="btn btn-primary btn-block">
+          <span>Authenticate & Enter Console</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="9 18 15 12 9 6"></polyline>
+          </svg>
+        </button>
+
+        <div style="margin-top: 12px; text-align: right;">
+          <a href="#" id="openForgotPasswordLink"
+            style="font-size: 0.78rem; color: var(--accent-primary); text-decoration: none;">Forgot Password?</a>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ══════════════════════════════════════════════════════════════════════════
+       MAIN CONSOLE APPLICATION
+       ══════════════════════════════════════════════════════════════════════════ -->
+  <div id="appContainer" class="app-shell hidden">
+
+    <!-- Left Vertical Navigation Rail (Assertion #2A2CA1) -->
+    <aside class="side-rail">
+      <div class="rail-top">
+        <div class="rail-user" title="Signed-in operator">
+          <div class="user-avatar-circle" id="userAvatar">U</div>
+          <div class="rail-greeting">Hey <span id="headerUserName">Operator</span></div>
+          <span id="headerUserRole" class="rail-role">ROLE</span>
+        </div>
+      </div>
+
+      <nav class="rail-nav" aria-label="Primary Navigation">
+        <!-- Admin Landing: Dashboard -->
+        <button class="rail-btn tab-btn admin-only" data-tab="adminDashboardTab" title="Dashboard">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="18" y1="20" x2="18" y2="10"></line>
+            <line x1="12" y1="20" x2="12" y2="4"></line>
+            <line x1="6" y1="20" x2="6" y2="14"></line>
+          </svg>
+          <span>Dashboard</span>
+        </button>
+
+        <!-- Duty Engineer Landing: Dashboard -->
+        <button class="rail-btn tab-btn engineer-only" data-tab="liveTab" title="Dashboard">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="18" y1="20" x2="18" y2="10"></line>
+            <line x1="12" y1="20" x2="12" y2="4"></line>
+            <line x1="6" y1="20" x2="6" y2="14"></line>
+          </svg>
+          <span>Dashboard</span>
+        </button>
+
+        <!-- Duty Engineer: Live Browser View -->
+        <button class="rail-btn tab-btn engineer-only" data-tab="screencastTab" title="Live Browser View">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+            <line x1="8" y1="21" x2="16" y2="21"></line>
+            <line x1="12" y1="17" x2="12" y2="21"></line>
+          </svg>
+          <span>Live View</span>
+        </button>
+
+        <!-- Shared: Weekly Shift Schedule -->
+        <button class="rail-btn tab-btn" data-tab="scheduleTab" title="Weekly Shift Schedule">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>
+            <line x1="16" y1="2" x2="16" y2="6"></line>
+            <line x1="8" y1="2" x2="8" y2="6"></line>
+            <line x1="3" y1="10" x2="21" y2="10"></line>
+          </svg>
+          <span>Schedule</span>
+        </button>
+      </nav>
+
+      <div class="rail-bottom">
+        <button class="rail-btn tab-btn" data-tab="settingsTab" title="Settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path
+              d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z">
+            </path>
+          </svg>
+          <span>Settings</span>
+        </button>
+
+        <button id="logoutBtn" class="rail-btn rail-logout" title="Sign out of console">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+            <polyline points="16 17 21 12 16 7"></polyline>
+            <line x1="21" y1="12" x2="9" y2="12"></line>
+          </svg>
+          <span>Logout</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace Area -->
+    <div class="app-main">
+      <!-- Slim White Telemetry Strip -->
+      <header class="telemetry-strip">
+        <div class="telemetry-brand">
+          <strong>WATCH DESK</strong>
+          <span>24/7 Incident Monitoring</span>
+        </div>
+
+        <div class="telemetry-chips">
+          <div class="status-chip engineer-only">
+            <span class="status-label">State</span>
+            <div id="globalStateBadge" class="badge badge-idle">
+              <span class="status-dot gray"></span> IDLE
+            </div>
+          </div>
+
+          <div class="status-divider engineer-only"></div>
+
+          <div class="status-chip engineer-only">
+            <span class="status-label">Duty Runner</span>
+            <span id="activeEngineerName" class="engineer-value">None (Idle)</span>
+          </div>
+
+          <div class="status-divider engineer-only"></div>
+
+          <div class="status-chip engineer-only">
+            <span class="status-label">Network</span>
+            <div id="internetStatusBadge" class="badge badge-ok">
+              <span class="status-dot green"></span> ONLINE
+            </div>
+          </div>
+
+          <div class="status-divider engineer-only"></div>
+
+          <div class="status-chip">
+            <span class="status-label">Time</span>
+            <span id="istClock" class="clock-value">--:--:-- IST</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- Handover Status / Incoming Request Banner -->
+      <div id="handoverBanner" class="handover-banner hidden engineer-only">
+        <div class="banner-content">
+          <svg class="banner-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="10"></circle>
+            <polyline points="12 6 12 12 16 14"></polyline>
+          </svg>
+          <div class="banner-text">
+            <strong id="handoverBannerTitle">Shift Handover Active</strong>
+            <p id="handoverBannerDesc">Handover status update.</p>
+          </div>
+        </div>
+        <div class="banner-actions">
+          <div id="handoverSelectContainer" class="handover-inline-form hidden">
+            <select id="handoverTargetSelect" class="select-control"
+              style="font-size: 0.8rem; padding: 0.4rem 1.8rem 0.4rem 0.6rem;"></select>
+            <button id="executeHandoverBtn" class="btn btn-warning btn-sm">Request Handover</button>
+          </div>
+          <button id="cancelHandoverBtn" class="btn btn-outline btn-sm hidden">Cancel Request</button>
+          <button id="declineHandoverBtn" class="btn btn-outline btn-sm hidden">Decline</button>
+          <button id="acceptHandoverBtn" class="btn btn-success btn-sm hidden">Accept Handover &amp; Start Automation</button>
+          <button id="claimHandoverBtn" class="btn btn-success btn-sm hidden">Accept Handover &amp; Assume Duty Now</button>
+        </div>
+      </div>
+
+      <!-- Handover Result Notification Banner (Shown to both Engineer A and Engineer B) -->
+      <div id="handoverResultBanner" class="handover-result-banner hidden engineer-only">
+        <div class="banner-content">
+          <svg id="handoverResultIcon" class="banner-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            stroke-width="2.2">
+            <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
+            <polyline points="22 4 12 14.01 9 11.01"></polyline>
+          </svg>
+          <div class="banner-text">
+            <strong id="handoverResultTitle">Handover Successful</strong>
+            <p id="handoverResultDesc">Shift handover completed successfully.</p>
+          </div>
+        </div>
+        <div class="banner-actions">
+          <button id="dismissHandoverResultBtn" class="btn btn-xs btn-outline">Dismiss</button>
+        </div>
+      </div>
+
+      <!-- Alarm Detonated Emergency Banner -->
+      <div id="alarmBanner" class="alarm-banner hidden engineer-only">
+        <div class="alarm-banner-content">
+          <svg class="alarm-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
+            <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+          </svg>
+          <div>
+            <h3>EMERGENCY INCIDENT ALARM ACTIVE</h3>
+            <p id="alarmBannerReason">Active security incident or critical service failure detected.</p>
+          </div>
+        </div>
+        <button id="silenceAlarmBtn" class="btn btn-danger btn-lg">Silence Alarm & Acknowledge</button>
+      </div>
+
+      <!-- ──────────────────────────────────────────────────────────────────────────
+           DUTY ENGINEER LANDING: Dashboard
+           ────────────────────────────────────────────────────────────────────────── -->
+      <main id="liveTab" class="tab-content engineer-only">
+        <div class="page-heading-center">
+          <h2>Dashboard</h2>
+        </div>
+      <!-- High-Precision Metric Cards -->
+      <section class="metrics-grid">
+        <!-- Metric 1: Email Scans -->
+        <div class="metric-card card-blue">
+          <div class="metric-top">
+            <div class="metric-label-group">
+              <div class="metric-icon blue">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path>
+                  <polyline points="22,6 12,13 2,6"></polyline>
+                </svg>
+              </div>
+              <span class="metric-header">Email Scans</span>
+            </div>
+            <span class="tag">2m Cycle</span>
+          </div>
+          <div id="metricEmailCount" class="metric-number">0</div>
+          <div id="metricEmailLast" class="metric-sub">Last: Standby</div>
+        </div>
+
+        <!-- Metric 2: Portal Checks -->
+        <div class="metric-card card-emerald">
+          <div class="metric-top">
+            <div class="metric-label-group">
+              <div class="metric-icon emerald">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                  <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                </svg>
+              </div>
+              <span class="metric-header">Portal Checks</span>
+            </div>
+            <span class="tag">5m Cycle</span>
+          </div>
+          <div id="metricPortalCount" class="metric-number">0</div>
+          <div id="metricPortalLast" class="metric-sub">Last: Standby</div>
+        </div>
+
+        <!-- Metric 3: Teams All-Clears -->
+        <div class="metric-card card-indigo">
+          <div class="metric-top">
+            <div class="metric-label-group">
+              <div class="metric-icon indigo">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+                </svg>
+              </div>
+              <span class="metric-header">Hourly Teams Reports</span>
+            </div>
+            <span class="tag">:00 Wall Clock</span>
+          </div>
+          <div id="metricTeamsCount" class="metric-number">0</div>
+          <div id="metricTeamsLast" class="metric-sub">Next pulse at :00 boundary</div>
+        </div>
+
+        <!-- Metric 4: Alarms Detonated -->
+        <div class="metric-card card-rose">
+          <div class="metric-top">
+            <div class="metric-label-group">
+              <div class="metric-icon rose">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
+                  <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+                </svg>
+              </div>
+              <span class="metric-header">Alarms Detonated</span>
+            </div>
+            <span id="metricBuzzerTag" class="tag">Buzzer 45%</span>
+          </div>
+          <div id="metricAlarmCount" class="metric-number">0</div>
+          <div id="metricBuzzerSub" class="metric-sub">Calibrated at 45% personal volume</div>
+        </div>
+      </section>
+
+      <!-- Mandatory Readiness Checklist Banner (Duty Engineers Only) -->
+      <section id="engineerReadinessBanner" class="readiness-banner hidden engineer-only">
+        <div class="readiness-banner-info">
+          <strong>Shift Prerequisites Required</strong>
+          <span id="engineerReadinessSummary">Complete both Microsoft Authenticator (2FA) and Microsoft Outlook/Teams login before starting or accepting a shift.</span>
+          <div class="readiness-pills">
+            <span id="readiness2faBadge" class="tag">2FA: Pending</span>
+            <span id="readinessMsBadge" class="tag">Microsoft: Not Connected</span>
+          </div>
+        </div>
+        <div class="readiness-banner-actions">
+          <button type="button" id="readinessOpen2faBtn" class="btn btn-outline btn-sm">Setup 2FA</button>
+          <button type="button" id="readinessOpenMsBtn" class="btn btn-primary btn-sm">Connect Microsoft</button>
+        </div>
+      </section>
+
+      <!-- Shift Action Toolbar -->
+      <section class="action-panel">
+        <div class="action-left">
+          <span class="panel-label">Shift Control:</span>
+          <div id="shiftTargetSelectors" class="target-selectors-bar">
+            <div class="target-select-group">
+              <span class="target-select-label">Client(s)</span>
+              <div id="shiftClientDropdown" class="multiselect-dropdown"></div>
+            </div>
+            <span id="shiftSelectionLockNote" class="tag hidden">Locked during shift</span>
+          </div>
+          <div id="idleControls" class="control-group">
+            <button id="startShiftBtn" class="btn btn-primary">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polygon points="5 3 19 12 5 21 5 3"></polygon>
+              </svg>
+              <span id="startShiftBtnText">Start Shift</span>
+            </button>
+          </div>
+          <div id="runningControls" class="control-group hidden">
+            <button id="stopShiftBtn" class="btn btn-outline-danger">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="4" y="4" width="16" height="16" rx="2"></rect>
+              </svg>
+              <span>Emergency Stop Shift</span>
+            </button>
+            <button id="openHandoverModalBtn" class="btn btn-warning">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="23 4 23 10 17 10"></polyline>
+                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+              </svg>
+              <span>Shift Handover</span>
+            </button>
+          </div>
+          <div id="otherEngineerRunningNotice" class="other-engineer-notice hidden">
+            <span class="status-dot green-pulse"></span>
+            <span id="otherEngineerRunningText">Monitoring is currently active under another Duty Engineer.</span>
+          </div>
+        </div>
+        <div class="action-right">
+          <div class="countdown-ticker-box">
+            <div class="ticker-title">Monitoring Countdown</div>
+            <div id="liveTickerText" class="ticker-text">Standby — Automation idle.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Live Terminal Console -->
+      <section class="terminal-section">
+        <div class="terminal-header">
+          <div class="terminal-title">
+            <div class="traffic-dots">
+              <span class="traffic-dot red"></span>
+              <span class="traffic-dot yellow"></span>
+              <span class="traffic-dot green"></span>
+            </div>
+            <span>Live Activity Stream</span>
+          </div>
+          <div class="terminal-actions">
+            <label class="auto-scroll-label">
+              <input type="checkbox" id="autoScrollCheck" checked>
+              <span>Auto-scroll</span>
+            </label>
+            <button id="clearLogsBtn" class="btn btn-xs btn-outline">Clear View</button>
+          </div>
+        </div>
+        <div id="terminalBody" class="terminal-body">
+          <div class="log-entry log-info">[System] Connected to Watch Desk telemetry stream.</div>
+        </div>
+      </section>
+    </main>
+
+    <!-- ──────────────────────────────────────────────────────────────────────────
+         TAB 2: Live VM Browser Stream
+         ────────────────────────────────────────────────────────────────────────── -->
+      <main id="screencastTab" class="tab-content engineer-only">
+        <div class="page-heading-center">
+          <h2>Live Browser View</h2>
+        </div>
+        <div class="screencast-container">
+        <div class="screencast-header">
+          <div>
+            <h3>Cloud VM Live Multi-Browser Stream</h3>
+            <p id="screencastMeta" class="subtitle">Simultaneous live captures across all active Outlook mailboxes,
+              Assertion Portals, and Personal Teams</p>
+          </div>
+          <div id="screencastBadge" class="badge badge-idle">Waiting for check execution...</div>
+        </div>
+
+        <div id="screencastGrid" class="screencast-grid hidden"></div>
+
+        <div id="screencastPlaceholder" class="browser-mockup">
+          <div class="browser-bar">
+            <div class="traffic-dots">
+              <span class="traffic-dot red"></span>
+              <span class="traffic-dot yellow"></span>
+              <span class="traffic-dot green"></span>
+            </div>
+            <div class="browser-address">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+              </svg>
+              <span>Multi-target live screencast standby</span>
+            </div>
+            <div class="tag" style="font-size: 0.65rem;">SSL / TLS 1.3</div>
+          </div>
+
+          <div class="screencast-viewer">
+            <div class="screencast-placeholder">
+              <svg class="placeholder-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+                <line x1="8" y1="21" x2="16" y2="21"></line>
+                <line x1="12" y1="17" x2="12" y2="21"></line>
+              </svg>
+              <h4>No Live Browser Frames Yet</h4>
+              <p class="subtitle" style="max-width: 440px; margin: 0.4rem auto 0;">Each active monitored mailbox, portal
+                login account, and personal Teams delivery will appear as its own labeled live panel once checks run.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+      <!-- ──────────────────────────────────────────────────────────────────────────
+           ADMIN LANDING: Dashboard
+           ────────────────────────────────────────────────────────────────────────── -->
+      <main id="adminDashboardTab" class="tab-content admin-only">
+        <div class="page-heading-center">
+          <h2>Dashboard</h2>
+        </div>
+
+        <section class="metrics-grid">
+          <div class="metric-card card-blue">
+            <div class="metric-top">
+              <div class="metric-label-group">
+                <div class="metric-icon blue">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <circle cx="12" cy="12" r="10"></circle>
+                    <polyline points="12 6 12 12 16 14"></polyline>
+                  </svg>
+                </div>
+                <span class="metric-header">Live Shift Status</span>
+              </div>
+              <span id="adminDashStateTag" class="tag">IDLE</span>
+            </div>
+            <div id="adminDashRunner" class="metric-number" style="font-size: 1.25rem;">None (Idle)</div>
+            <div id="adminDashRunnerSub" class="metric-sub">No active monitoring shift</div>
+          </div>
+
+          <div class="metric-card card-emerald">
+            <div class="metric-top">
+              <div class="metric-label-group">
+                <div class="metric-icon emerald">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+                    <circle cx="9" cy="7" r="4"></circle>
+                    <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+                    <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+                  </svg>
+                </div>
+                <span class="metric-header">Active Duty Engineers</span>
+              </div>
+              <span class="tag">Roster</span>
+            </div>
+            <div id="adminDashEngCount" class="metric-number">0</div>
+            <div id="adminDashEngSub" class="metric-sub">2FA &amp; OnCall readiness tracked</div>
+          </div>
+
+          <div class="metric-card card-indigo">
+            <div class="metric-top">
+              <div class="metric-label-group">
+                <div class="metric-icon indigo">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+                    <line x1="8" y1="21" x2="16" y2="21"></line>
+                    <line x1="12" y1="17" x2="12" y2="21"></line>
+                  </svg>
+                </div>
+                <span class="metric-header">Configured Clients</span>
+              </div>
+              <span id="adminDashClientTag" class="tag">MT Active</span>
+            </div>
+            <div id="adminDashClientCount" class="metric-number">1</div>
+            <div id="adminDashClientSub" class="metric-sub">Default client: MT</div>
+          </div>
+
+          <div class="metric-card card-rose">
+            <div class="metric-top">
+              <div class="metric-label-group">
+                <div class="metric-icon rose">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>
+                    <line x1="16" y1="2" x2="16" y2="6"></line>
+                    <line x1="8" y1="2" x2="8" y2="6"></line>
+                    <line x1="3" y1="10" x2="21" y2="10"></line>
+                  </svg>
+                </div>
+                <span class="metric-header">Weekly Shift Slots</span>
+              </div>
+              <span class="tag">21 / Week</span>
+            </div>
+            <div id="adminDashShiftCoverage" class="metric-number">0 / 21</div>
+            <div id="adminDashShiftSub" class="metric-sub">Assigned weekly monitoring coverage</div>
+          </div>
+        </section>
+
+        <section class="settings-card settings-card-wide" style="margin-bottom: 1.15rem;">
+          <div class="panel-header" style="margin-bottom: 0.75rem;">
+            <div>
+              <h3>Recent Operational Audit Activity</h3>
+              <p class="subtitle">Latest system events across authentication, shift handovers, and settings.</p>
+            </div>
+            <div style="display: flex; gap: 0.5rem;">
+              <button type="button" class="btn btn-outline btn-sm" id="adminDashOpenClientsBtn">Configure Clients</button>
+              <button type="button" class="btn btn-primary btn-sm" id="adminDashOpenAuditsBtn">View Full Audit Trail</button>
+            </div>
+          </div>
+          <div class="table-responsive">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Timestamp (IST)</th>
+                  <th>Operator</th>
+                  <th>Action</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody id="adminDashAuditsBody">
+                <tr><td colspan="4" style="text-align:center;color:var(--text-tertiary);">Loading recent events...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+
+      <!-- ──────────────────────────────────────────────────────────────────────────
+           TAB 3: Weekly Shift Schedule
+           ────────────────────────────────────────────────────────────────────────── -->
+      <main id="scheduleTab" class="tab-content">
+        <div class="page-heading-center">
+          <h2 id="scheduleTabTitle">Weekly Shift Schedule</h2>
+        </div>
+
+        <div class="panel-header">
+          <div>
+            <p id="scheduleTabSubtitle" class="subtitle">Assign shifts across days of the week. 10-minute handover
+              overlaps occur prior to each shift conclusion.</p>
+          </div>
+          <div class="schedule-header-actions admin-only"
+            style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+            <div class="btn-group" style="display: inline-flex; gap: 4px;">
+              <button type="button" id="schedPrevWeekBtn" class="btn btn-outline btn-xs" title="Previous Week">◀ Prev
+                Week</button>
+              <button type="button" id="schedCurrentWeekBtn" class="btn btn-outline btn-xs" title="Current Week">Current
+                Week</button>
+              <button type="button" id="schedNextWeekBtn" class="btn btn-outline btn-xs" title="Next Week">Next Week
+                ▶</button>
+            </div>
+            <button type="button" id="schedAutoRotateBtn" class="btn btn-primary btn-xs"
+              title="Auto-assign active duty engineers in round-robin rotation">⚡ Auto-Rotate Week</button>
+            <button type="button" id="schedClearAllBtn" class="btn btn-outline-danger btn-xs"
+              title="Clear all shift assignments for the week">✕ Clear Week</button>
+            <span id="scheduleSaveToast" class="schedule-toast hidden">✓ Saved</span>
+          </div>
+        </div>
+
+        <div class="schedule-week-heading" id="scheduleWeekHeading">Week: November 16, 2026 (12 PM) – November 23, 2026
+          (12 PM)</div>
+
+        <div class="shift-matrix-container">
+          <table class="shift-matrix-table" id="shiftMatrixTable">
+            <thead>
+              <tr>
+                <th class="period-col">Monitoring period</th>
+                <th class="slot-col">12 noon – 8 PM</th>
+                <th class="slot-col">8 PM – 4 AM (overnight)</th>
+                <th class="slot-col">4 AM – 12 noon (next day)</th>
+              </tr>
+            </thead>
+            <tbody id="shiftMatrixBody">
+              <tr>
+                <td colspan="4" style="text-align: center; padding: 2rem; color: var(--text-tertiary);">
+                  Loading shift schedule...
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </main>
+
+      <!-- ──────────────────────────────────────────────────────────────────────────
+           TAB 4: Settings (Main View Menu + Sub-pages for Both Admin & Engineer)
+           ────────────────────────────────────────────────────────────────────────── -->
+      <main id="settingsTab" class="tab-content">
+        <div class="page-heading-center">
+          <h2>Settings</h2>
+        </div>
+
+        <div class="settings-breadcrumb-bar">
+          <div class="settings-breadcrumb">
+            <span class="breadcrumb-root" id="settingsBreadcrumbRoot">Settings</span>
+            <span class="breadcrumb-sep">/</span>
+            <span class="breadcrumb-current" id="settingsBreadcrumbCurrent">main</span>
+          </div>
+          <button type="button" id="settingsBackBtn" class="btn btn-outline btn-sm hidden">← Back to Settings</button>
+        </div>
+
+        <div id="settingsAlertSuccess" class="alert-success hidden" style="margin: 0 auto 1.15rem; max-width: 960px;">
+          <span>Configuration saved and applied to the monitoring engine!</span>
+        </div>
+        <div id="settingsAlertError" class="alert-error hidden" style="margin: 0 auto 1.15rem; max-width: 960px;"></div>
+
+        <!-- SETTINGS MAIN MENU (View Cards matching Assertion portal/settings/main) -->
+        <section id="settingsMainMenu">
+          <!-- Admin Settings Cards -->
+          <div id="adminSettingsMenu" class="settings-list-stack admin-only">
+            <div class="settings-menu-card">
+              <div class="settings-menu-info">
+                <h3>Client Monitoring</h3>
+                <p>Configure MT portal &amp; email monitoring or create new clients</p>
+              </div>
+              <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="clients">View</button>
+            </div>
+
+            <div class="settings-menu-card">
+              <div class="settings-menu-info">
+                <h3>User Management</h3>
+                <p>Manage Duty Engineers, Admins, 2FA resets, and temporary passwords</p>
+              </div>
+              <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="users">View</button>
+            </div>
+
+            <div class="settings-menu-card">
+              <div class="settings-menu-info">
+                <h3>Shift Defaults</h3>
+                <p>Configure default shift duration across Watch Desk</p>
+              </div>
+              <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="shiftDefaults">View</button>
+            </div>
+
+            <div class="settings-menu-card">
+              <div class="settings-menu-info">
+                <h3>Email Configuration</h3>
+                <p>Configure primary SMTP server and Microsoft Graph API fallback</p>
+              </div>
+              <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="emailConfig">View</button>
+            </div>
+
+            <div class="settings-menu-card">
+              <div class="settings-menu-info">
+                <h3>Two-Factor Authentication (2FA)</h3>
+                <p>Enroll or manage Microsoft Authenticator rolling codes</p>
+              </div>
+              <div class="settings-menu-actions">
+                <span id="adminSetting2faBadge" class="badge badge-idle">Not Setup</span>
+                <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="security2fa">View</button>
+              </div>
+            </div>
+
+            <div class="settings-menu-card">
+              <div class="settings-menu-info">
+                <h3>Audit Trail</h3>
+                <p>Inspect security and operational audit logs</p>
+              </div>
+              <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="audits">View</button>
+            </div>
+          </div>
+
+          <!-- Duty Engineer Settings Cards -->
+          <div id="engineerSettingsMenu" class="settings-list-stack engineer-only">
+            <div class="settings-menu-card">
+              <div class="settings-menu-info">
+                <h3>Microsoft Account</h3>
+                <p>Connect your personal Outlook Web &amp; Microsoft Teams session</p>
+              </div>
+              <div class="settings-menu-actions">
+                <span id="engSettingMsBadge" class="badge badge-warning">Connection Required</span>
+                <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="engMicrosoft">View</button>
+              </div>
+            </div>
+
+            <div class="settings-menu-card">
+              <div class="settings-menu-info">
+                <h3>OnCall Phone Setup</h3>
+                <p>Configure your personal Grafana Cloud OnCall webhook URL</p>
+              </div>
+              <div class="settings-menu-actions">
+                <span id="engSettingOncallBadge" class="badge badge-warning">Not Set</span>
+                <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="engOncall">View</button>
+              </div>
+            </div>
+
+            <div class="settings-menu-card">
+              <div class="settings-menu-info">
+                <h3>Two-Factor Authentication (2FA)</h3>
+                <p>Enroll or manage Microsoft Authenticator rolling codes</p>
+              </div>
+              <div class="settings-menu-actions">
+                <span id="engSetting2faBadge" class="badge badge-warning">Pending</span>
+                <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="security2fa">View</button>
+              </div>
+            </div>
+
+            <div class="settings-menu-card">
+              <div class="settings-menu-info">
+                <h3>Buzzer &amp; Audio Calibration</h3>
+                <p>Set personal alarm volume (15%–100%) and arm browser sound</p>
+              </div>
+              <div class="settings-menu-actions">
+                <span id="engSettingAudioBadge" class="badge badge-idle">45% • Standby</span>
+                <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="engAudio">View</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- SUB-PAGE 1 (Admin): Client Monitoring Configuration -->
+        <section id="settingsViewClients" class="settings-subpage hidden">
+          <form id="clientConfigForm">
+            <div class="settings-card settings-card-wide client-config-shell">
+              <div class="client-shell-topbar">
+                <div class="settings-card-header" style="border-bottom: none; padding-bottom: 0;">
+                  <div class="settings-card-icon indigo">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                      <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+                      <circle cx="9" cy="7" r="4"></circle>
+                      <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+                      <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+                    </svg>
+                  </div>
+                  <div>
+                    <h3>Client Monitoring Configuration</h3>
+                    <span class="settings-card-desc">Select an existing client to edit its settings, or create a new client.</span>
+                  </div>
+                </div>
+
+                <div class="create-client-bar">
+                  <input type="text" id="newClientNameInput" placeholder="New client name (e.g. THR)" maxlength="40">
+                  <button type="button" id="createClientBtn" class="btn btn-primary btn-sm">+ Create Client</button>
+                </div>
+              </div>
+
+              <div id="adminClientTabs" class="client-tabs-strip"></div>
+
+              <div id="mtClientConfigPanel" class="client-editor-panel">
+                <div class="client-editor-banner">
+                  <div class="client-editor-title">
+                    <strong>MT</strong>
+                    <span class="badge badge-ok"><span class="status-dot green"></span>Active Client</span>
+                  </div>
+                  <span class="settings-card-desc">Default monitored client — Assertion Portal check and shared mailbox monitoring.</span>
+                </div>
+
+                <div class="settings-grid">
+                  <div class="settings-subcard">
+                    <div class="settings-card-header">
+                      <div class="settings-card-icon emerald">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                          <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+                          <line x1="8" y1="21" x2="16" y2="21"></line>
+                          <line x1="12" y1="17" x2="12" y2="21"></line>
+                        </svg>
+                      </div>
+                      <div>
+                        <h3>Assertion Portal Check</h3>
+                        <span class="settings-card-desc">Portal login, OTP mailbox &amp; scan frequency</span>
+                      </div>
+                    </div>
+
+                    <div class="form-group">
+                      <label for="mtPortalUrl">Portal Sign-in URL</label>
+                      <input type="url" id="mtPortalUrl" required
+                        placeholder="https://portal.assertion.cloud/session/signin">
+                      <small class="field-hint">Destination endpoint for Assertion Portal authentication.</small>
+                    </div>
+
+                    <div class="form-group">
+                      <label for="mtPortalLoginEmail">Portal Login &amp; OTP Email</label>
+                      <input type="email" id="mtPortalLoginEmail" required placeholder="poc_mt@assertion.cloud">
+                      <small class="field-hint">Used to log into the Assertion Portal and checked in Outlook Web for login OTPs.</small>
+                    </div>
+
+                    <div class="form-row-2">
+                      <div class="form-group">
+                        <label for="mtIncidentViewerUrl">Incident Viewer URL</label>
+                        <input type="url" id="mtIncidentViewerUrl" required
+                          placeholder="https://portal.assertion.cloud/incident-viewer">
+                        <small class="field-hint">Direct link to the Assertion Cloud Incident Viewer.</small>
+                      </div>
+
+                      <div class="form-group">
+                        <label for="mtPortalInterval">Portal Check Interval (Minutes)</label>
+                        <input type="number" id="mtPortalInterval" min="1" max="60" required placeholder="5">
+                        <small class="field-hint">Frequency of portal inspection (default: 5 min).</small>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="settings-subcard">
+                    <div class="settings-card-header">
+                      <div class="settings-card-icon blue">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                          <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path>
+                          <polyline points="22,6 12,13 2,6"></polyline>
+                        </svg>
+                      </div>
+                      <div>
+                        <h3>Email Check</h3>
+                        <span class="settings-card-desc">Shared inbox monitored for active incident emails</span>
+                      </div>
+                    </div>
+
+                    <div class="form-group">
+                      <label for="mtMonitoredEmail">Monitored Email</label>
+                      <input type="email" id="mtMonitoredEmail" required placeholder="status-monitor@assertion.cloud">
+                      <small class="field-hint">Shared Outlook mailbox scanned for "Active Security Incident Detected" alerts.</small>
+                    </div>
+
+                    <div class="form-group">
+                      <label for="mtEmailInterval">Email Check Interval (Minutes)</label>
+                      <input type="number" id="mtEmailInterval" min="1" max="60" required placeholder="2">
+                      <small class="field-hint">Frequency of automated mailbox scans (default: 2 min).</small>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div id="comingSoonClientPanel" class="client-coming-soon hidden">
+                <div class="coming-soon-badge-row">
+                  <h4 id="comingSoonClientName">Client</h4>
+                  <span class="badge badge-warning">Coming Soon</span>
+                </div>
+                <p class="coming-soon-text">
+                  Configuration for this client is <strong>Coming Soon</strong>. Different clients require dedicated
+                  monitoring workflows inside the Assertion Portal, so custom email and portal rules cannot be configured yet.
+                </p>
+                <button type="button" id="deleteSelectedClientBtn" class="btn btn-outline-danger btn-sm">Remove Client</button>
+              </div>
+            </div>
+
+            <div class="settings-save-footer">
+              <button type="button" class="btn btn-outline reset-settings-btn">Discard Changes</button>
+              <button type="submit" id="saveClientsBtn" class="btn btn-primary">Save Client Configuration</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- SUB-PAGE 2 (Admin): User Management -->
+        <section id="settingsViewUsers" class="settings-subpage hidden">
+          <div class="panel-header">
+            <div>
+              <h3>User &amp; Duty Engineer Management</h3>
+              <p class="subtitle">Create and assign operators with Admin or Duty Engineer privileges, 2FA status, and password enforcement.</p>
+            </div>
+            <button type="button" id="createUserModalBtn" class="btn btn-primary">+ Create New User</button>
+          </div>
+
+          <div class="table-responsive">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Serial No.</th>
+                  <th>Username</th>
+                  <th>Full Name</th>
+                  <th>Email</th>
+                  <th>Role</th>
+                  <th>2FA</th>
+                  <th>OnCall Phone</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="usersTableBody">
+                <!-- Rendered dynamically -->
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- SUB-PAGE 3 (Admin): Shift Defaults -->
+        <section id="settingsViewShiftDefaults" class="settings-subpage hidden">
+          <form id="shiftDefaultsForm">
+            <div class="settings-card settings-card-wide settings-card-inline">
+              <div class="settings-card-header settings-card-header-inline">
+                <div class="settings-card-icon amber">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <circle cx="12" cy="12" r="10"></circle>
+                    <polyline points="12 6 12 12 16 14"></polyline>
+                  </svg>
+                </div>
+                <div>
+                  <h3>Shift Defaults</h3>
+                  <span class="settings-card-desc">Default standard shift duration across Watch Desk.</span>
+                </div>
+              </div>
+
+              <div class="form-group settings-inline-field">
+                <label for="settingShiftDuration">Shift Duration (Hours)</label>
+                <input type="number" id="settingShiftDuration" min="1" max="24" step="0.5" value="8" required>
+              </div>
+            </div>
+
+            <div class="settings-save-footer">
+              <button type="button" class="btn btn-outline reset-settings-btn">Discard Changes</button>
+              <button type="submit" id="saveShiftDefaultsBtn" class="btn btn-primary">Save Shift Defaults</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- SUB-PAGE 4 (Admin): Email Configuration (SMTP & Microsoft Graph API) -->
+        <section id="settingsViewEmailConfig" class="settings-subpage hidden">
+          <form id="emailConfigForm">
+            <div class="settings-card settings-card-wide">
+              <div class="settings-card-header">
+                <div class="settings-card-icon blue">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path>
+                    <polyline points="22,6 12,13 2,6"></polyline>
+                  </svg>
+                </div>
+                <div>
+                  <h3>Email Configuration</h3>
+                  <span class="settings-card-desc">System credential delivery for user onboarding and password resets (Primary SMTP with Microsoft Graph API fallback).</span>
+                </div>
+              </div>
+
+              <div class="mail-settings-split">
+                <div class="mail-settings-col">
+                  <h4 class="mail-section-title">Primary: SMTP Server</h4>
+                  <div class="form-row-2">
+                    <div class="form-group">
+                      <label for="settingSmtpHost">SMTP Host</label>
+                      <input type="text" id="settingSmtpHost" placeholder="e.g. smtp.office365.com">
+                    </div>
+                    <div class="form-group">
+                      <label for="settingSmtpPort">SMTP Port</label>
+                      <input type="number" id="settingSmtpPort" min="1" max="65535" value="587">
+                    </div>
+                  </div>
+                  <div class="form-row-2">
+                    <div class="form-group">
+                      <label for="settingSmtpUser">SMTP Username</label>
+                      <input type="text" id="settingSmtpUser" autocomplete="off" placeholder="noreply@company.com">
+                    </div>
+                    <div class="form-group">
+                      <label for="settingSmtpPass">SMTP Password / App Password</label>
+                      <input type="password" id="settingSmtpPass" autocomplete="new-password" placeholder="Enter password to set/update">
+                      <small id="settingSmtpPassHint" class="field-hint">Not configured</small>
+                    </div>
+                  </div>
+                  <div class="form-row-2">
+                    <div class="form-group">
+                      <label for="settingSmtpFrom">From Email / Header</label>
+                      <input type="text" id="settingSmtpFrom" placeholder="Watch Desk <noreply@company.com>">
+                    </div>
+                    <div class="form-group" style="display:flex; align-items:flex-end; padding-bottom: 0.4rem;">
+                      <label style="display:flex; align-items:center; gap:0.5rem; cursor:pointer; margin:0;">
+                        <input type="checkbox" id="settingSmtpSecure">
+                        <span>Use Implicit TLS (Port 465)</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="mail-settings-col">
+                  <h4 class="mail-section-title">Fallback: Microsoft Graph API</h4>
+                  <div class="form-row-2">
+                    <div class="form-group">
+                      <label for="settingGraphTenantId">Directory (Tenant) ID</label>
+                      <input type="text" id="settingGraphTenantId" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
+                    </div>
+                    <div class="form-group">
+                      <label for="settingGraphClientId">Application (Client) ID</label>
+                      <input type="text" id="settingGraphClientId" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx">
+                    </div>
+                  </div>
+                  <div class="form-row-2">
+                    <div class="form-group">
+                      <label for="settingGraphClientSecret">Client Secret</label>
+                      <input type="password" id="settingGraphClientSecret" autocomplete="new-password" placeholder="Enter client secret to set/update">
+                      <small id="settingGraphSecretHint" class="field-hint">Not configured</small>
+                    </div>
+                    <div class="form-group">
+                      <label for="settingGraphSenderEmail">Sender Mailbox (UserPrincipalName)</label>
+                      <input type="email" id="settingGraphSenderEmail" placeholder="noreply@company.com">
+                    </div>
+                  </div>
+                  <div class="mail-test-row">
+                    <input type="email" id="testSystemEmailAddress" placeholder="Recipient email for test">
+                    <button type="button" id="testSystemEmailBtn" class="btn btn-outline btn-sm">Send Test Email</button>
+                  </div>
+                  <div id="testSystemEmailStatus" class="hidden" style="margin-top: 0.5rem;"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-save-footer">
+              <button type="button" class="btn btn-outline reset-settings-btn">Discard Changes</button>
+              <button type="submit" id="saveEmailConfigBtn" class="btn btn-primary">Save Email Configuration</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- SUB-PAGE 5 (Admin): Audit Trail -->
+        <section id="settingsViewAudits" class="settings-subpage hidden">
+          <div class="panel-header">
+            <div>
+              <h3>Security &amp; Operational Audit Trail</h3>
+              <p class="subtitle">Immutable record of logins, shift handovers, safety halts, and alarm acknowledgments.</p>
+            </div>
+          </div>
+
+          <div class="table-responsive">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Timestamp (IST)</th>
+                  <th>Operator</th>
+                  <th>Action</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody id="auditsTableBody">
+                <!-- Rendered dynamically -->
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- SUB-PAGE 6 (Duty Engineer): Microsoft Account Setup -->
+        <section id="settingsViewEngMicrosoft" class="settings-subpage hidden">
+          <div class="settings-card settings-card-wide" style="max-width: 720px; margin: 0 auto;">
+            <div class="settings-card-header">
+              <div class="settings-card-icon indigo">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <rect x="3" y="3" width="8" height="8" rx="1"></rect>
+                  <rect x="13" y="3" width="8" height="8" rx="1"></rect>
+                  <rect x="3" y="13" width="8" height="8" rx="1"></rect>
+                  <rect x="13" y="13" width="8" height="8" rx="1"></rect>
+                </svg>
+              </div>
+              <div>
+                <h3>Personal Microsoft Outlook &amp; Teams Session</h3>
+                <span class="settings-card-desc">Your email checks, portal OTP retrieval, and hourly Teams messages run under your isolated Microsoft browser profile.</span>
+              </div>
+            </div>
+
+            <div class="handover-summary-card" style="margin: 0;">
+              <div class="handover-summary-row">
+                <span class="summary-label">Connection Status</span>
+                <strong id="msSubpageStatusText" class="summary-value">Not Connected</strong>
+              </div>
+              <div class="handover-summary-row">
+                <span class="summary-label">Signed-In Account</span>
+                <strong id="msSubpageEmailText" class="summary-value">—</strong>
+              </div>
+            </div>
+
+            <div style="display: flex; justify-content: flex-end; margin-top: 0.25rem;">
+              <button type="button" id="openMicrosoftConnectBtn" class="btn btn-primary">
+                <span id="headerMsConnectText">Connect Microsoft</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- SUB-PAGE 7 (Duty Engineer): OnCall Phone Setup -->
+        <section id="settingsViewEngOncall" class="settings-subpage hidden">
+          <div class="settings-card settings-card-wide" style="max-width: 720px; margin: 0 auto;">
+            <div class="settings-card-header">
+              <div class="settings-card-icon emerald">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path
+                    d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z">
+                  </path>
+                </svg>
+              </div>
+              <div>
+                <h3>My Grafana Cloud OnCall</h3>
+                <span class="settings-card-desc">Connect your personal Grafana Cloud OnCall Formatted Webhook so incidents during your shift ring your phone.</span>
+              </div>
+            </div>
+
+            <div class="handover-summary-card" style="font-size: 0.78rem; color: var(--text-secondary); line-height: 1.5; margin: 0;">
+              <strong style="color: var(--text-primary); display: block; margin-bottom: 4px;">Quick Setup in Grafana Cloud OnCall:</strong>
+              1. Open Grafana Cloud &rarr; <strong>Alerts &amp; IRM</strong> &rarr; <strong>OnCall</strong> &rarr;
+              <strong>Integrations</strong> &rarr; <strong>+ New integration</strong>.<br>
+              2. Choose <strong>Formatted Webhook</strong> and point its Escalation Chain directly to <strong>you</strong>.<br>
+              3. Enable <strong>Critical Alerts (Bypass Do Not Disturb)</strong>, repeating escalations, or automated Phone Call / SMS in the Grafana IRM mobile app.
+            </div>
+
+            <form id="myOncallForm">
+              <div class="form-group">
+                <label for="myOncallWebhookInput">Your Grafana Cloud OnCall Webhook URL</label>
+                <input type="url" id="myOncallWebhookInput"
+                  placeholder="https://oncall-prod-us-central-0.grafana.net/oncall/integrations/v1/formatted_webhook/...">
+                <small class="field-hint">Leave blank to clear. Only you and Admins can view this URL.</small>
+              </div>
+              <div id="myOncallSuccess" class="alert-success hidden" style="margin-bottom: 1rem;"></div>
+              <div id="myOncallError" class="alert-error hidden"></div>
+              <div class="modal-footer" style="justify-content: space-between; margin-top: 0.5rem;">
+                <button type="button" id="testMyOncallBtn" class="btn btn-warning">Send Test Phone Alert</button>
+                <button type="submit" class="btn btn-primary">Save Webhook</button>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <!-- SUB-PAGE 8 (Shared Admin & Engineer): Two-Factor Authentication (2FA) -->
+        <section id="settingsViewSecurity2fa" class="settings-subpage hidden">
+          <div class="settings-card settings-card-wide" style="max-width: 560px; margin: 0 auto;">
+            <div class="settings-card-header">
+              <div class="settings-card-icon indigo">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                </svg>
+              </div>
+              <div>
+                <h3 id="totpModalTitle">Enroll Microsoft Authenticator</h3>
+                <span id="totpModalSubtitle" class="settings-card-desc">Scan the QR code or enter the key manually into Microsoft Authenticator.</span>
+              </div>
+            </div>
+
+            <div id="totpActivePanel" class="hidden">
+              <div class="alert-success" style="margin-bottom: 1rem;">
+                Microsoft Authenticator is currently active and protecting your account. Your existing key remains untouched
+                unless you replace or disable it below.
+              </div>
+              <form id="disableTotpForm">
+                <div class="form-group">
+                  <label for="disableTotpPassword">Current Password (only needed to disable 2FA)</label>
+                  <input type="password" id="disableTotpPassword" placeholder="Enter password to disable 2FA"
+                    autocomplete="current-password">
+                </div>
+                <div id="totpDisableError" class="alert-error hidden"></div>
+                <div class="modal-footer" style="justify-content: space-between;">
+                  <button type="submit" class="btn btn-outline-danger btn-sm">Disable 2FA</button>
+                  <button type="button" id="startTotpRotateBtn" class="btn btn-warning">Replace Authenticator Key</button>
+                </div>
+              </form>
+            </div>
+
+            <div id="totpEnrollPanel">
+              <div style="text-align: center; margin: 0.75rem 0;">
+                <div class="qr-card">
+                  <div id="totpQrContainer"></div>
+                </div>
+                <div style="margin-top: 0.85rem;">
+                  <div class="key-display" id="totpManualKey"></div>
+                  <small class="subtitle" style="display:block; margin-top: 6px;">In Microsoft Authenticator: Tap
+                    <strong>+</strong> &rarr; <strong>Other account</strong> &rarr; Scan QR or Enter Key. Remove any older
+                    duplicate entry for this username.</small>
+                </div>
+              </div>
+
+              <form id="verifyTotpSetupForm">
+                <div class="form-group">
+                  <label style="text-align: center;">Enter 6-Digit Code from Authenticator to Confirm</label>
+                  <input type="text" id="totpSetupCode" required maxlength="12" inputmode="numeric" autocomplete="off"
+                    placeholder="123456"
+                    style="text-align: center; font-size: 1.25rem; letter-spacing: 4px; font-family: var(--font-mono);">
+                </div>
+                <div id="totpSetupError" class="alert-error hidden"></div>
+                <div class="modal-footer">
+                  <button type="submit" class="btn btn-success">Verify &amp; Activate 2FA</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <!-- SUB-PAGE 9 (Duty Engineer): Buzzer & Audio Calibration -->
+        <section id="settingsViewEngAudio" class="settings-subpage hidden">
+          <div class="settings-card settings-card-wide" style="max-width: 620px; margin: 0 auto;">
+            <div class="settings-card-header">
+              <div class="settings-card-icon rose">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+                  <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+                </svg>
+              </div>
+              <div>
+                <h3>Buzzer &amp; Audio Calibration</h3>
+                <span class="settings-card-desc">Set your personal laptop buzzer volume (15%–100%) and arm browser audio playback.</span>
+              </div>
+            </div>
+
+            <div class="audio-settings-row">
+              <div class="volume-control-pill" title="Set your personal buzzer volume (15%–100%)">
+                <span class="vol-pill-label">Buzzer Volume</span>
+                <input type="range" id="engineerVolumeSlider" min="15" max="100" value="45"
+                  aria-label="Buzzer Volume Percentage">
+                <span id="engineerVolumeReadout" class="vol-tag">45%</span>
+              </div>
+
+              <button id="enableAudioBtn" type="button" class="btn btn-audio"
+                title="Arm &amp; test audio buzzer at your chosen volume">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+                  <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+                </svg>
+                <span>Arm Sound</span>
+                <span id="headerVolTag" class="vol-tag">45%</span>
+              </button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- ══════════════════════════════════════════════════════════════════════════
+       MODALS & DIALOGS
+       ══════════════════════════════════════════════════════════════════════════ -->
+
+  <!-- Modal: Create User -->
+  <div id="createUserModal" class="modal-overlay hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Create New User / Engineer</h3>
+        <p class="subtitle">Newly created accounts will be required to change their password on first login.</p>
+      </div>
+      <form id="createUserForm">
+        <div class="form-group">
+          <label>Username</label>
+          <input type="text" id="newUsername" required placeholder="e.g. engineer3">
+        </div>
+        <div class="form-group">
+          <label>Full Name</label>
+          <input type="text" id="newName" required placeholder="e.g. Marcus Vance">
+        </div>
+        <div class="form-group">
+          <label>Email Address</label>
+          <input type="email" id="newEmail" required placeholder="e.g. marcus@assertion.cloud">
+        </div>
+        <div class="form-group">
+          <label>Role</label>
+          <select id="newRole" class="select-control" style="width: 100%;">
+            <option value="DUTY_ENGINEER">Duty Engineer</option>
+            <option value="ADMIN">System Administrator</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>Initial Temporary Password</label>
+          <input type="password" id="newPassword" required minlength="8" maxlength="20" placeholder="8 to 20 characters (temporary)">
+          <small class="field-hint">Any 8–20 character temporary password. Login credentials are automatically emailed to the user.</small>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline closeModalBtn">Cancel</button>
+          <button type="submit" class="btn btn-primary">Create User</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Request Shift Handover (Engineer A -> Engineer B) -->
+  <div id="handoverModal" class="modal-overlay hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="logo-badge" style="background: var(--amber-subtle); color: var(--amber-text); border-color: var(--amber-border);">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+          </svg>
+          <span>Shift Handover Request</span>
+        </div>
+        <h3>Request Shift Handover</h3>
+        <p class="subtitle">Send a handover request to the incoming duty engineer. Your automation will keep running
+          until they accept.</p>
+      </div>
+      <form id="handoverModalForm">
+        <div class="form-group">
+          <label>Currently Active Duty Runner</label>
+          <div id="modalActiveRunnerDisplay"
+            style="font-size: 0.88rem; color: var(--emerald-text); padding: 0.65rem 0.85rem; background: var(--bg-input); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); font-family: var(--font-mono);">
+            None (Idle)
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="modalHandoverTargetSelect">Select Incoming Duty Engineer</label>
+          <select id="modalHandoverTargetSelect" class="select-control" style="width: 100%;" required>
+            <!-- Populated dynamically -->
+          </select>
+          <small class="field-hint">The selected engineer will receive a notification to accept. Once accepted,
+            automation automatically stops on your side and starts on theirs.</small>
+        </div>
+
+        <div id="handoverModalError" class="alert-error hidden"></div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline closeModalBtn">Cancel</button>
+          <button type="submit" id="confirmHandoverBtn" class="btn btn-warning">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+              style="width: 15px; height: 15px; margin-right: 6px;">
+              <polyline points="23 4 23 10 17 10"></polyline>
+              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+            </svg>
+            Request Shift Handover
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Incoming Shift Handover Notification (Shown to Engineer B) -->
+  <div id="incomingHandoverModal" class="modal-overlay hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="logo-badge" style="background: var(--emerald-subtle); color: var(--emerald-text); border-color: var(--emerald-border);">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
+            <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+          </svg>
+          <span>Incoming Handover Request</span>
+        </div>
+        <h3>Accept Shift Handover?</h3>
+        <p class="subtitle">Another duty engineer is requesting to transfer the live monitoring shift to you.</p>
+      </div>
+
+      <div class="handover-summary-card">
+        <div class="handover-summary-row">
+          <span class="summary-label">Outgoing Engineer</span>
+          <strong id="incomingFromEngineer" class="summary-value">—</strong>
+        </div>
+        <div class="handover-summary-row">
+          <span class="summary-label">Shift Duration</span>
+          <strong id="incomingShiftDuration" class="summary-value">8 Hours</strong>
+        </div>
+        <p class="handover-summary-note">
+          Select the client(s) you want to monitor during your shift. Accepting will automatically <strong>stop automation
+            on the outgoing engineer's side</strong> and immediately <strong>start automation under your
+            control</strong>.
+        </p>
+      </div>
+
+      <div class="form-group">
+        <label>Client(s) to Monitor</label>
+        <div id="handoverClientDropdown" class="multiselect-dropdown"></div>
+      </div>
+
+      <div id="handoverReadinessAlert" class="alert-error hidden" style="margin-bottom: 0.85rem;">
+        <div id="handoverReadinessText">Complete 2FA and Microsoft connection before accepting handover.</div>
+        <div style="display:flex; gap:0.5rem; margin-top:0.5rem;">
+          <button type="button" id="handoverSetup2faBtn" class="btn btn-outline btn-xs">Setup 2FA</button>
+          <button type="button" id="handoverConnectMsBtn" class="btn btn-primary btn-xs">Connect Microsoft</button>
+        </div>
+      </div>
+
+      <div id="incomingHandoverError" class="alert-error hidden"></div>
+
+      <div class="modal-footer">
+        <button type="button" id="modalDeclineHandoverBtn" class="btn btn-outline">Decline</button>
+        <button type="button" id="modalAcceptHandoverBtn" class="btn btn-success">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+            style="width: 15px; height: 15px; margin-right: 6px;">
+            <polyline points="20 6 9 17 4 12"></polyline>
+          </svg>
+          Accept Handover &amp; Start Automation
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: First-Time Login Password Reset -->
+  <div id="firstLoginModal" class="modal-overlay hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="logo-badge">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+          <span>Security Mandate</span>
+        </div>
+        <h3>Set Your Permanent Password</h3>
+        <p class="subtitle">Because this is your first login, please replace your temporary password with a secure
+          permanent password.</p>
+      </div>
+      <form id="firstLoginForm">
+        <div class="form-group">
+          <label>New Permanent Password</label>
+          <input type="password" id="firstNewPassword" required minlength="8" placeholder="Min 8 chars: A-Z, a-z, 0-9, symbol">
+          <small class="field-hint">Must be at least 8 characters and include 1 uppercase, 1 lowercase, 1 number, and 1 special symbol.</small>
+        </div>
+        <div class="form-group">
+          <label>Confirm New Password</label>
+          <input type="password" id="firstConfirmPassword" required minlength="8" placeholder="Repeat new password">
+        </div>
+        <div id="firstLoginError" class="alert-error hidden"></div>
+        <button type="submit" class="btn btn-primary btn-block">Save Password & Enter Console</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Forgot Password -->
+  <div id="forgotPasswordModal" class="modal-overlay hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Reset Forgotten Password</h3>
+        <p class="subtitle">Verify your identity with your registered username, email, and Authenticator code.</p>
+      </div>
+      <form id="forgotPasswordForm">
+        <div class="form-group">
+          <label>Username</label>
+          <input type="text" id="forgotUsername" required placeholder="Enter your username">
+        </div>
+        <div class="form-group">
+          <label>Registered Email</label>
+          <input type="email" id="forgotEmail" required placeholder="e.g. alex@assertion.cloud">
+        </div>
+        <div class="form-group">
+          <label>Microsoft Authenticator Code (if enrolled)</label>
+          <input type="text" id="forgotTotp" maxlength="12" inputmode="numeric" autocomplete="off"
+            placeholder="6-digit rolling code" style="letter-spacing: 2px; font-family: var(--font-mono);">
+        </div>
+        <div class="form-group">
+          <label>New Password</label>
+          <input type="password" id="forgotNewPassword" required minlength="8" placeholder="Min 8 chars: A-Z, a-z, 0-9, symbol">
+          <small class="field-hint">Must be at least 8 characters and include 1 uppercase, 1 lowercase, 1 number, and 1 special symbol.</small>
+        </div>
+        <div id="forgotPasswordError" class="alert-error hidden"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline closeModalBtn">Cancel</button>
+          <button type="submit" class="btn btn-primary">Reset Password</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Interactive Personal Microsoft Sign-In -->
+  <div id="microsoftConnectModal" class="modal-overlay hidden">
+    <div class="modal modal-wide">
+      <div class="modal-header">
+        <div class="logo-badge">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <rect x="3" y="3" width="8" height="8" rx="1"></rect>
+            <rect x="13" y="3" width="8" height="8" rx="1"></rect>
+            <rect x="3" y="13" width="8" height="8" rx="1"></rect>
+            <rect x="13" y="13" width="8" height="8" rx="1"></rect>
+          </svg>
+          <span>Personal Microsoft Session Setup</span>
+        </div>
+        <h3>Connect Your Microsoft Outlook &amp; Teams</h3>
+        <p class="subtitle">Sign in to your own Microsoft account below. Your email checks, portal OTP lookups, and hourly Teams messages will run strictly under your session.</p>
+      </div>
+
+      <div class="ms-connect-toolbar">
+        <div class="ms-connect-tabs">
+          <button type="button" id="msTabOutlookBtn" class="btn btn-sm btn-primary">1. Outlook Web</button>
+          <button type="button" id="msTabTeamsBtn" class="btn btn-sm btn-outline">2. Microsoft Teams</button>
+          <button type="button" id="msReloadTabBtn" class="btn btn-sm btn-outline" title="Reload current tab">Reload</button>
+        </div>
+        <span id="msCurrentUrlLabel" class="ms-url-pill">Loading browser...</span>
+      </div>
+
+      <div id="msViewportWrapper" class="ms-viewport-wrapper" tabindex="0" title="Click anywhere inside to interact with the Microsoft login window">
+        <img id="msViewportImg" alt="Microsoft interactive login window" draggable="false">
+      </div>
+
+      <div class="ms-input-bar">
+        <input type="text" id="msTypeInput" autocomplete="off" placeholder="Type or paste email, password, or OTP here then press Send...">
+        <button type="button" id="msSendTextBtn" class="btn btn-outline btn-sm">Send Text</button>
+        <button type="button" id="msSendEnterBtn" class="btn btn-outline btn-sm">Enter</button>
+        <button type="button" id="msSendBackspaceBtn" class="btn btn-outline btn-sm">Backspace</button>
+        <button type="button" id="msSendTabBtn" class="btn btn-outline btn-sm">Tab</button>
+      </div>
+
+      <div id="msConnectError" class="alert-error hidden"></div>
+      <div id="msConnectSuccess" class="alert-success hidden"></div>
+
+      <div class="modal-footer" style="justify-content: space-between;">
+        <button type="button" id="msCloseModalBtn" class="btn btn-outline">Close</button>
+        <button type="button" id="msVerifySaveBtn" class="btn btn-success">Verify &amp; Save Connection</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Audio Element (volume controlled per Duty Engineer, 15%–100%) -->
+  <audio id="alarmAudio" src="/alarm.wav" preload="auto" loop></audio>
+
+  <script src="/app.js"></script>
+</body>
+
+</html>

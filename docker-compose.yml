@@ -1,0 +1,21 @@
+services:
+  incident-monitor:
+    build: .
+    container_name: incident-monitoring-control-plane
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - TZ=Asia/Kolkata
+      - HEADLESS=true
+    volumes:
+      - ./data:/app/data
+      - ./Logs:/app/Logs
+      - ./browser-sessions:/app/browser-sessions
+      - ./.env:/app/.env
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"

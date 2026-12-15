@@ -1,0 +1,2049 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const fs = require('node:fs');
+const os = require('node:os');
+const TEST_DB_PATH = path.join(__dirname, '..', 'data', 'test_automation.db');
+const TEST_LOGS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'watch-desk-logs-'));
+const TEST_SESSIONS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'watch-desk-sessions-'));
+try { fs.unlinkSync(TEST_DB_PATH); } catch (_) { }
+process.env.AUTOMATION_DB_PATH = TEST_DB_PATH;
+process.env.SHIFT_LOGS_DIR = TEST_LOGS_DIR;
+process.env.BROWSER_SESSIONS_DIR = TEST_SESSIONS_DIR;
+
+process.on('exit', () => {
+  try { fs.unlinkSync(TEST_DB_PATH); } catch (_) { }
+  try { fs.rmSync(TEST_LOGS_DIR, { recursive: true, force: true }); } catch (_) { }
+  try { fs.rmSync(TEST_SESSIONS_DIR, { recursive: true, force: true }); } catch (_) { }
+});
+
+const { AutomationDb, getDb, verifyPassword } = require('../src/db/database');
+const { createToken, verifyToken } = require('../src/server/auth');
+const { HandoverManager } = require('../src/server/handoverManager');
+const broadcaster = require('../src/server/broadcaster');
+const { generateSecret, generateTotp, verifyTotp, getOtpAuthUrl, generateQrSvg } = require('../src/server/totp');
+const { getEngineerSessionDir, setActiveSessionUser, getActiveSessionUser, hasSavedSessionFiles } = require('../src/browserSession');
+
+function makeEngineerReady(db, username) {
+  const user = db.getUserByUsername(username);
+  db.enableTotp(user.id, 'JBSWY3DPEHPK3PXP');
+  db.setUserMicrosoftSession(user.id, { connected: true, email: user.email });
+  const defaultDir = path.join(getEngineerSessionDir(username), 'Default');
+  fs.mkdirSync(defaultDir, { recursive: true });
+  fs.writeFileSync(path.join(defaultDir, 'Cookies'), 'dummy-cookie-sqlite');
+  return db.getUserByUsername(username);
+}
+
+test('database user management, roles, and password hashing', () => {
+  const db = new AutomationDb(':memory:');
+  const users = db.listUsers();
+  assert.equal(users.length, 3);
+
+  const admin = db.getUserByUsername('admin');
+  assert.equal(admin.role, 'ADMIN');
+  assert.equal(verifyPassword('Admin@123', admin.password_hash, admin.password_salt), true);
+  assert.equal(verifyPassword('WrongPass', admin.password_hash, admin.password_salt), false);
+
+  const newId = db.createUser('engineer3', 'Marcus Vance', 'marcus@assertion.cloud', 'DUTY_ENGINEER', 'Marcus@123');
+  assert.ok(newId > 0);
+  const created = db.getUserById(newId);
+  assert.equal(created.username, 'engineer3');
+  assert.equal(created.role, 'DUTY_ENGINEER');
+
+  // Deactivate
+  db.deleteUser(newId);
+  assert.equal(db.getUserById(newId).active, 0);
+
+  db.close();
+});
+
+test('database weekly shift schedule and audit logging', () => {
+  const db = new AutomationDb(':memory:');
+  const shifts = db.listShifts();
+  assert.ok(shifts.length >= 21); // 7 days * 3 shifts
+
+  const shiftId = db.createShift({
+    dayOfWeek: 1, // Monday
+    startTime: '10:00',
+    endTime: '18:00',
+    userId: 2,
+  });
+  assert.ok(shiftId > 0);
+
+  db.logAudit(1, 'TEST_ACTION', 'Unit test audit entry');
+  const audits = db.getRecentAudits(10);
+  assert.ok(audits.some(a => a.action === 'TEST_ACTION'));
+
+  db.close();
+});
+
+test('JWT auth token generation, validation, and expiry rejection', () => {
+  const token = createToken({ id: 42, username: 'testuser', role: 'DUTY_ENGINEER' }, 3600);
+  const verified = verifyToken(token);
+  assert.equal(verified.id, 42);
+  assert.equal(verified.username, 'testuser');
+  assert.equal(verified.role, 'DUTY_ENGINEER');
+
+  // Tampered token must fail
+  const tampered = token.slice(0, -4) + 'abcd';
+  assert.equal(verifyToken(tampered), null);
+
+  // Expired token must fail
+  const expiredToken = createToken({ id: 99 }, -10);
+  assert.equal(verifyToken(expiredToken), null);
+});
+
+test('handover manager enforces single-runner mutual exclusion', () => {
+  const db = new AutomationDb(':memory:');
+  const hm = new HandoverManager(db);
+
+  const eng1 = makeEngineerReady(db, 'engineer1');
+  const eng2 = makeEngineerReady(db, 'engineer2');
+
+  // Start shift under Engineer 1
+  const session = hm.startShift(eng1, { durationHours: 8 });
+  assert.equal(session.dutyEngineer.id, eng1.id);
+  assert.equal(hm.isAutomationRunning(), true);
+
+  // Simultaneous attempt under Engineer 2 must be strictly rejected
+  assert.throws(() => {
+    hm.startShift(eng2, { durationHours: 8 });
+  }, /already running/);
+
+  // Active runner remains Engineer 1
+  assert.equal(hm.getActiveSession().dutyEngineer.id, eng1.id);
+
+  hm.clearTimers();
+  db.close();
+});
+
+test('handover manager atomic shift transfer between Engineer A and Engineer B', () => {
+  const db = new AutomationDb(':memory:');
+  const hm = new HandoverManager(db);
+
+  const eng1 = makeEngineerReady(db, 'engineer1');
+  const eng2 = makeEngineerReady(db, 'engineer2');
+
+  hm.startShift(eng1, { durationHours: 8 });
+  assert.equal(hm.getActiveSession().dutyEngineer.username, 'engineer1');
+
+  // Atomic handover from Engineer 1 to Engineer 2
+  const newSession = hm.transferHandover(eng1, eng2, { durationHours: 8 });
+  assert.equal(newSession.dutyEngineer.username, 'engineer2');
+
+  // Verified in DB and memory: Active session is now Engineer 2, old session is marked COMPLETED
+  assert.equal(hm.getActiveSession().dutyEngineer.username, 'engineer2');
+  const audits = db.getRecentAudits(10);
+  assert.ok(audits.some(a => a.action === 'HANDOVER_ACCEPTED'));
+
+  hm.clearTimers();
+  db.close();
+});
+
+test('handover manager safety halt when incoming engineer misses handover', async () => {
+  const db = new AutomationDb(':memory:');
+  const hm = new HandoverManager(db);
+
+  const eng1 = makeEngineerReady(db, 'engineer1');
+  let stoppedCalled = false;
+  hm.setAutomationHooks({
+    start: () => { },
+    stop: () => { stoppedCalled = true; },
+  });
+
+  // Start shift with an immediately past end time to test missed handover trigger
+  hm.startShift(eng1, { durationHours: 0.001 });
+  await hm.haltDueToMissedHandover();
+
+  assert.equal(hm.isAutomationRunning(), false);
+  assert.equal(stoppedCalled, true);
+  assert.equal(broadcaster.getStatus().state, 'HALTED');
+  assert.match(broadcaster.getStatus().alarmReason, /MISSED HANDOVER/);
+
+  const { stopAlarm } = require('../src/alarmPlayer');
+  stopAlarm();
+  hm.clearTimers();
+  db.close();
+});
+
+const { server: apiServerInstance, setCredentialEmailSender } = require('../src/server/apiServer');
+const { EventEmitter: EventEmitterClass } = require('node:events');
+
+// Prevent non-email unit tests from launching Chromium Outlook Web
+setCredentialEmailSender(async () => true);
+
+function simulateRequest(pathname, { method = 'GET', headers = {}, body = null } = {}) {
+  return new Promise((resolve) => {
+    const req = new EventEmitterClass();
+    req.method = method;
+    req.url = pathname;
+    req.headers = { 'content-type': 'application/json', ...headers };
+
+    const res = new EventEmitterClass();
+    res.headers = {};
+    res.statusCode = 200;
+    let resBody = '';
+
+    res.writeHead = (status, hdrs = {}) => {
+      res.statusCode = status;
+      Object.assign(res.headers, hdrs);
+    };
+    res.end = (chunk) => {
+      if (chunk) resBody += chunk;
+      let parsed = resBody;
+      try { parsed = JSON.parse(resBody); } catch (_) { }
+      resolve({ status: res.statusCode, body: parsed, headers: res.headers });
+    };
+
+    apiServerInstance.emit('request', req, res);
+
+    if (body) {
+      req.emit('data', JSON.stringify(body));
+    }
+    req.emit('end');
+  });
+}
+
+test('HTTP API authentication, RBAC, and shift control endpoints', async () => {
+
+  // 1. Health check
+  const health = await simulateRequest('/api/health');
+  assert.equal(health.status, 200);
+  assert.equal(health.body.status, 'healthy');
+
+  // 2. Login invalid
+  const badLogin = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: 'admin', password: 'WrongPassword' },
+  });
+  assert.equal(badLogin.status, 401);
+
+  // 3. Login valid as Admin
+  const checkDb = getDb();
+  const adminRow = checkDb.getUserByUsername('admin');
+  const adminTotp = (adminRow && adminRow.totp_enabled && adminRow.totp_secret) ? generateTotp(adminRow.totp_secret) : undefined;
+
+  const adminLogin = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: 'admin', password: 'Admin@123', totpCode: adminTotp },
+  });
+  assert.equal(adminLogin.status, 200);
+  assert.ok(adminLogin.body.token);
+  assert.equal(adminLogin.body.user.role, 'ADMIN');
+
+  const adminToken = adminLogin.body.token;
+
+  // 4. Login as Duty Engineer
+  const engLogin = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: 'engineer1', password: 'Engineer@123' },
+  });
+  assert.equal(engLogin.status, 200);
+  assert.equal(engLogin.body.user.role, 'DUTY_ENGINEER');
+  const engToken = engLogin.body.token;
+
+  // 5. RBAC check: Duty Engineer attempting to create a user must get 403 Forbidden
+  const forbiddenCreate = await simulateRequest('/api/users', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${engToken}` },
+    body: { username: 'hacker', name: 'Hacker', email: 'h@h.com', role: 'ADMIN', password: '123' },
+  });
+  assert.equal(forbiddenCreate.status, 403);
+
+  // 6. Admin creating a user succeeds
+  const uniqueUsername = 'testeng_' + Date.now();
+  const adminCreate = await simulateRequest('/api/users', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${adminToken}` },
+    body: { username: uniqueUsername, name: 'Test Engineer', email: 'test@assertion.cloud', role: 'DUTY_ENGINEER', password: 'Test@12345' },
+  });
+  assert.equal(adminCreate.status, 201);
+
+  // 7. System status
+  const statusRes = await simulateRequest('/api/status');
+  assert.equal(statusRes.status, 200);
+  assert.ok(statusRes.body.status);
+
+  // 8. Admin cannot start shift, stop shift, or connect to live telemetry stream
+  const adminForbiddenStart = await simulateRequest('/api/shift/start', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${adminToken}` },
+    body: { durationHours: 8 },
+  });
+  assert.equal(adminForbiddenStart.status, 403);
+
+  const adminForbiddenStop = await simulateRequest('/api/shift/stop', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${adminToken}` },
+    body: {},
+  });
+  assert.equal(adminForbiddenStop.status, 403);
+
+  const adminForbiddenStream = await simulateRequest('/api/stream', {
+    method: 'GET',
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(adminForbiddenStream.status, 403);
+
+  // 9. Weekly shifts visibility: Admin sees all shifts, Duty Engineer sees ONLY their own shifts
+  const adminShiftsRes = await simulateRequest('/api/shifts', {
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(adminShiftsRes.status, 200);
+  assert.ok(adminShiftsRes.body.shifts.length >= 21);
+
+  const engShiftsRes = await simulateRequest('/api/shifts', {
+    headers: { authorization: `Bearer ${engToken}` },
+  });
+  assert.equal(engShiftsRes.status, 200);
+  const engUser = engLogin.body.user;
+  assert.ok(engShiftsRes.body.shifts.length > 0);
+  assert.ok(engShiftsRes.body.shifts.length < adminShiftsRes.body.shifts.length);
+  assert.ok(engShiftsRes.body.shifts.every((s) => s.user_id === engUser.id));
+
+  // 10. Single slot update and batch assignment APIs
+  const updateSlotRes = await simulateRequest('/api/shifts/slot', {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${adminToken}` },
+    body: { dayOfWeek: 1, startTime: '12:00', endTime: '20:00', userId: engUser.id },
+  });
+  assert.equal(updateSlotRes.status, 200);
+  assert.equal(updateSlotRes.body.success, true);
+
+  const batchRes = await simulateRequest('/api/shifts/batch', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${adminToken}` },
+    body: {
+      assignments: [
+        { dayOfWeek: 1, startTime: '12:00', endTime: '20:00', userId: engUser.id },
+        { dayOfWeek: 1, startTime: '20:00', endTime: '04:00', userId: null },
+      ],
+    },
+  });
+  assert.equal(batchRes.status, 200);
+  assert.equal(batchRes.body.success, true);
+});
+
+test('RFC 6238 TOTP engine, Microsoft Authenticator compatibility, and QR generation', () => {
+  const secret = generateSecret();
+  assert.equal(typeof secret, 'string');
+  assert.equal(secret.length, 32);
+
+  const code = generateTotp(secret);
+  assert.match(code, /^\d{6}$/);
+
+  // Exact code verification must succeed
+  assert.equal(verifyTotp(code, secret), true);
+
+  // Incorrect code must fail
+  assert.equal(verifyTotp('000000', secret), false);
+
+  // Otpauth URL format for Microsoft Authenticator
+  const url = getOtpAuthUrl('engineer1', secret);
+  assert.ok(url.startsWith('otpauth://totp/Watch%20Desk%3Aengineer1'));
+  assert.ok(url.includes(`secret=${secret}`));
+
+  // QR SVG generation (authentic ISO/IEC 18004 encoded matrix)
+  const svg = generateQrSvg(url);
+  assert.ok(svg.includes('<svg'));
+  assert.ok(svg.includes('</svg>'));
+  assert.ok(svg.includes('<path d="'));
+  assert.ok(svg.includes('shape-rendering="crispEdges"'));
+  assert.ok(!svg.includes('AUTH 2FA'));
+
+  const otherUrl = getOtpAuthUrl('engineer2', generateSecret());
+  assert.notStrictEqual(svg, generateQrSvg(otherUrl));
+});
+
+test('Microsoft Authenticator 2FA enrollment, login challenge, first-login password change, and forgot-password flows', async () => {
+  // 1. Admin logs in to obtain admin token
+  const checkDb = getDb();
+  const adminRow = checkDb.getUserByUsername('admin');
+  const adminTotp = (adminRow && adminRow.totp_enabled && adminRow.totp_secret) ? generateTotp(adminRow.totp_secret) : undefined;
+
+  const adminLogin = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: 'admin', password: 'Admin@123', totpCode: adminTotp },
+  });
+  assert.equal(adminLogin.status, 200);
+  const adminToken = adminLogin.body.token;
+
+  // 2. Admin creates a new duty engineer
+  const uniqueUser = 'neweng_' + Date.now();
+  const initialPassword = 'InitialTemp@123';
+  const email = `${uniqueUser}@assertion.cloud`;
+
+  const createRes = await simulateRequest('/api/users', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${adminToken}` },
+    body: { username: uniqueUser, name: 'New Engineer', email, role: 'DUTY_ENGINEER', password: initialPassword },
+  });
+  assert.equal(createRes.status, 201);
+  const newUserId = createRes.body.id;
+
+  // 3. New engineer logs in for the first time -> mustChangePassword must be true
+  const firstLogin = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: uniqueUser, password: initialPassword },
+  });
+  assert.equal(firstLogin.status, 200);
+  assert.equal(firstLogin.body.mustChangePassword, true);
+  const firstToken = firstLogin.body.token;
+
+  // 4. New engineer changes password to permanent password
+  const permanentPassword = 'PermanentSecure@999';
+  const changeRes = await simulateRequest('/api/auth/change-password', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${firstToken}` },
+    body: { newPassword: permanentPassword },
+  });
+  assert.equal(changeRes.status, 200);
+  assert.equal(changeRes.body.success, true);
+
+  // 5. Subsequent login with permanent password -> mustChangePassword must now be false
+  const secondLogin = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: uniqueUser, password: permanentPassword },
+  });
+  assert.equal(secondLogin.status, 200);
+  assert.equal(secondLogin.body.mustChangePassword, false);
+  const permanentToken = secondLogin.body.token;
+
+  // 6. Enroll Microsoft Authenticator: Request 2FA Setup
+  const setupRes = await simulateRequest('/api/auth/totp/setup', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${permanentToken}` },
+  });
+  assert.equal(setupRes.status, 200);
+  assert.ok(setupRes.body.secret);
+  assert.ok(setupRes.body.qrSvg);
+  const totpSecret = setupRes.body.secret;
+
+  // 7. Verify 2FA enrollment with valid TOTP code
+  const currentOtp = generateTotp(totpSecret);
+  const verifyRes = await simulateRequest('/api/auth/totp/verify', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${permanentToken}` },
+    body: { code: currentOtp },
+  });
+  assert.equal(verifyRes.status, 200);
+  assert.equal(verifyRes.body.success, true);
+
+  // 8. Next login now requires 2FA code (Step 1 challenge)
+  const challengeLogin = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: uniqueUser, password: permanentPassword },
+  });
+  assert.equal(challengeLogin.status, 200);
+  assert.equal(challengeLogin.body.totpRequired, true);
+
+  // 9. Login with invalid TOTP code fails
+  const badTotpLogin = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: uniqueUser, password: permanentPassword, totpCode: '000000' },
+  });
+  assert.equal(badTotpLogin.status, 401);
+
+  // 10. Login with valid TOTP code succeeds
+  const goodTotpLogin = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: uniqueUser, password: permanentPassword, totpCode: generateTotp(totpSecret) },
+  });
+  assert.equal(goodTotpLogin.status, 200);
+  assert.ok(goodTotpLogin.body.token);
+
+  // 10b. Clicking 2FA Setup again without completing verify must NOT overwrite active totpSecret
+  const abortedSetupRes = await simulateRequest('/api/auth/totp/setup', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${goodTotpLogin.body.token}` },
+  });
+  assert.equal(abortedSetupRes.status, 200);
+  assert.notEqual(abortedSetupRes.body.secret, totpSecret);
+
+  const loginAfterAbortedSetup = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: uniqueUser, password: permanentPassword, totpCode: generateTotp(totpSecret) },
+  });
+  assert.equal(loginAfterAbortedSetup.status, 200);
+  assert.ok(loginAfterAbortedSetup.body.token);
+
+  // 11. Self-service Forgot Password flow with TOTP verification
+  const recoveredPassword = 'RecoveredPass@777';
+  const forgotRes = await simulateRequest('/api/auth/forgot-password', {
+    method: 'POST',
+    body: {
+      username: uniqueUser,
+      email,
+      totpCode: generateTotp(totpSecret),
+      newPassword: recoveredPassword,
+    },
+  });
+  assert.equal(forgotRes.status, 200);
+  assert.equal(forgotRes.body.success, true);
+
+  // 12. Admin resets user's password with temporary password
+  const adminResetRes = await simulateRequest(`/api/users/${newUserId}/reset-password`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${adminToken}` },
+    body: { tempPassword: 'AdminAssigned@456' },
+  });
+  assert.equal(adminResetRes.status, 200);
+  assert.equal(adminResetRes.body.success, true);
+
+  // 13. Logging in with admin-assigned temporary password forces password change again (including spaced OTP)
+  const spacedOtp = generateTotp(totpSecret).replace(/(\d{3})(\d{3})/, '$1 $2');
+  const resetLogin = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: {
+      username: uniqueUser,
+      password: 'AdminAssigned@456',
+      totpCode: spacedOtp,
+    },
+  });
+  assert.equal(resetLogin.status, 200);
+  assert.equal(resetLogin.body.mustChangePassword, true);
+
+  // 14. Admin resets user's 2FA (RBAC + recovery flow)
+  const forbidden2faReset = await simulateRequest(`/api/users/${newUserId}/reset-2fa`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${resetLogin.body.token}` },
+  });
+  assert.equal(forbidden2faReset.status, 403);
+
+  const admin2faReset = await simulateRequest(`/api/users/${newUserId}/reset-2fa`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(admin2faReset.status, 200);
+  assert.equal(admin2faReset.body.success, true);
+
+  const loginAfter2faReset = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: uniqueUser, password: 'AdminAssigned@456' },
+  });
+  assert.equal(loginAfter2faReset.status, 200);
+  assert.equal(loginAfter2faReset.body.totpRequired, undefined);
+  assert.equal(loginAfter2faReset.body.user.totpEnabled, false);
+});
+
+test('client-based monitoring settings (MT + Coming Soon clients), RBAC enforcement, and persistence', async () => {
+  const { getSettings, updateSettings, normalizeClientSelection } = require('../src/config');
+  const originalSettings = { ...getSettings() };
+
+  try {
+    // 1. Unauthenticated request to /api/settings fails with 401
+    const unauthRes = await simulateRequest('/api/settings');
+    assert.equal(unauthRes.status, 401);
+
+    // 2. Duty Engineer can read settings (200 OK)
+    const engLogin = await simulateRequest('/api/auth/login', {
+      method: 'POST',
+      body: { username: 'engineer1', password: 'Engineer@123' },
+    });
+    const engToken = engLogin.body.token;
+
+    const engGetRes = await simulateRequest('/api/settings', {
+      headers: { authorization: `Bearer ${engToken}` },
+    });
+    assert.equal(engGetRes.status, 200);
+    assert.ok(engGetRes.body.settings);
+    assert.ok(Array.isArray(engGetRes.body.settings.clients));
+    const defaultMt = engGetRes.body.settings.clients.find((c) => c.id === 'mt');
+    assert.ok(defaultMt && defaultMt.name === 'MT' && defaultMt.supported === true);
+    assert.ok(defaultMt.config.monitoredEmail);
+    assert.ok(defaultMt.config.portalLoginEmail);
+
+    // 3. Duty Engineer cannot modify settings (403 Forbidden)
+    const engPutRes = await simulateRequest('/api/settings', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${engToken}` },
+      body: { shiftDurationHours: 12 },
+    });
+    assert.equal(engPutRes.status, 403);
+
+    // 4. Admin validation: reject invalid MT emails/intervals, reject removing MT, reject configuring non-MT clients
+    const db = getDb();
+    const adminUser = db.getUserByUsername('admin');
+    let adminTotpCode = undefined;
+    if (adminUser.totp_enabled && adminUser.totp_secret) {
+      adminTotpCode = generateTotp(adminUser.totp_secret);
+    }
+    const adminLogin = await simulateRequest('/api/auth/login', {
+      method: 'POST',
+      body: { username: 'admin', password: 'Admin@123', totpCode: adminTotpCode },
+    });
+    const adminToken = adminLogin.body.token;
+
+    const badEmailRes = await simulateRequest('/api/settings', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {
+        clients: [{
+          id: 'mt',
+          name: 'MT',
+          config: {
+            monitoredEmail: 'not-an-email',
+            portalLoginEmail: 'poc_mt@assertion.cloud',
+            portalUrl: 'https://portal.assertion.cloud/session/signin',
+            incidentViewerUrl: 'https://portal.assertion.cloud/incident-viewer',
+            emailCheckIntervalMinutes: 2,
+            portalCheckIntervalMinutes: 5,
+          },
+        }],
+      },
+    });
+    assert.equal(badEmailRes.status, 400);
+
+    const removeMtRes = await simulateRequest('/api/settings', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { clients: [{ id: 'thr', name: 'THR' }] },
+    });
+    assert.equal(removeMtRes.status, 400);
+
+    const configComingSoonRes = await simulateRequest('/api/settings', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {
+        clients: [
+          defaultMt,
+          { id: 'thr', name: 'THR', config: { monitoredEmail: 'alerts@thr.com' } },
+        ],
+      },
+    });
+    assert.equal(configComingSoonRes.status, 400);
+
+    const badIntervalRes = await simulateRequest('/api/settings', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {
+        clients: [{
+          id: 'mt',
+          name: 'MT',
+          config: {
+            ...defaultMt.config,
+            emailCheckIntervalMinutes: 0,
+          },
+        }],
+      },
+    });
+    assert.equal(badIntervalRes.status, 400);
+
+    // 5. Admin updates MT config & creates a new Coming Soon client (THR)
+    const updateRes = await simulateRequest('/api/settings', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {
+        clients: [
+          {
+            id: 'mt',
+            name: 'MT',
+            supported: true,
+            config: {
+              monitoredEmail: 'mt-alerts@assertion.cloud',
+              portalLoginEmail: 'poc_mt@assertion.cloud',
+              portalUrl: 'https://portal.assertion.cloud/session/signin',
+              incidentViewerUrl: 'https://portal.assertion.cloud/incident-viewer',
+              emailCheckIntervalMinutes: 3,
+              portalCheckIntervalMinutes: 6,
+            },
+          },
+          { id: 'thr', name: 'THR', supported: false, config: null },
+        ],
+        shiftDurationHours: 10,
+      },
+    });
+    assert.equal(updateRes.status, 200);
+    assert.equal(updateRes.body.success, true);
+    assert.equal(updateRes.body.settings.clients.length, 2);
+    const updatedMt = updateRes.body.settings.clients.find((c) => c.id === 'mt');
+    const createdThr = updateRes.body.settings.clients.find((c) => c.id === 'thr');
+    assert.equal(updatedMt.config.monitoredEmail, 'mt-alerts@assertion.cloud');
+    assert.equal(updatedMt.config.emailCheckIntervalMinutes, 3);
+    assert.equal(updatedMt.config.portalCheckIntervalMinutes, 6);
+    assert.equal(createdThr.supported, false);
+    assert.equal(createdThr.config, null);
+    assert.equal(updateRes.body.settings.shiftDurationHours, 10);
+
+    // 6. Client selection validation in normalizeClientSelection
+    const liveSettings = getSettings();
+    const selMt = normalizeClientSelection(['mt'], liveSettings);
+    assert.deepEqual(selMt.clientIds, ['mt']);
+    assert.deepEqual(selMt.clientNames, ['MT']);
+
+    assert.throws(() => normalizeClientSelection(['thr'], liveSettings), /Coming Soon/i);
+    assert.throws(() => normalizeClientSelection(['unknown'], liveSettings), /Unknown client/i);
+
+    // 7. Audit log recorded the configuration update
+    const audits = db.getRecentAudits(5);
+    const settingsAudit = audits.find((a) => a.action === 'SETTINGS_UPDATED');
+    assert.ok(settingsAudit);
+    assert.ok(settingsAudit.details.includes('clients'));
+  } finally {
+    // Restore original settings so tests do not dirty user's production DB
+    updateSettings(originalSettings, 1);
+  }
+});
+
+test('two-phase handover flow: A requests -> automation stays running -> B accepts -> stops A, starts B, notifies both', async () => {
+  const db = new AutomationDb(':memory:');
+  const hm = new HandoverManager(db);
+
+  let startCount = 0;
+  let stopCount = 0;
+  hm.setAutomationHooks({
+    start: () => { startCount += 1; },
+    stop: async () => { stopCount += 1; },
+  });
+
+  const eng1 = makeEngineerReady(db, 'engineer1');
+  const eng2 = makeEngineerReady(db, 'engineer2');
+
+  // 1. Engineer A starts shift -> automation starts
+  hm.startShift(eng1, { durationHours: 8 });
+  assert.equal(startCount, 1);
+  assert.equal(stopCount, 0);
+  assert.equal(hm.getActiveSession().dutyEngineer.username, 'engineer1');
+
+  // 2. Engineer A requests handover to Engineer B -> automation MUST still run under A
+  const pending = hm.requestHandover(eng1, eng2, { durationHours: 4 });
+  assert.equal(pending.fromUser.id, eng1.id);
+  assert.equal(pending.toUser.id, eng2.id);
+  assert.equal(pending.durationHours, 4);
+  assert.equal(hm.getActiveSession().dutyEngineer.username, 'engineer1');
+  assert.equal(startCount, 1);
+  assert.equal(stopCount, 0);
+
+  // 3. Engineer A cannot accept a handover addressed to B
+  await assert.rejects(
+    () => hm.acceptHandover(eng1),
+    /assigned to/i
+  );
+
+  // 4. Engineer B accepts -> stops automation on A's side, starts on B's side
+  const newSession = await hm.acceptHandover(eng2);
+  assert.equal(stopCount, 1, 'Automation must stop on Engineer A side upon acceptance');
+  assert.equal(startCount, 2, 'Automation must start on Engineer B side upon acceptance');
+  assert.equal(newSession.dutyEngineer.username, 'engineer2');
+  assert.equal(hm.getPendingHandover(), null);
+
+  // 5. BOTH A and B receive Handover Successful notifications
+  const notifA = hm.getUserNotification(eng1.id);
+  const notifB = hm.getUserNotification(eng2.id);
+  assert.ok(notifA && notifA.type === 'success' && notifA.title === 'Handover Successful');
+  assert.ok(notifB && notifB.type === 'success' && notifB.title === 'Handover Successful');
+
+  // 6. Decline flow: B requests to A, A declines -> automation stays running on B, B gets declined notice
+  hm.dismissUserNotification(eng1.id);
+  hm.dismissUserNotification(eng2.id);
+  hm.requestHandover(eng2, eng1, { durationHours: 8 });
+  hm.cancelHandover(eng1);
+  assert.equal(hm.getPendingHandover(), null);
+  assert.equal(hm.getActiveSession().dutyEngineer.username, 'engineer2');
+  assert.equal(stopCount, 1, 'Declining handover must NOT stop active automation');
+  const declinedNotif = hm.getUserNotification(eng2.id);
+  assert.ok(declinedNotif && declinedNotif.type === 'warning');
+
+  hm.clearTimers();
+  db.close();
+});
+
+test('HTTP API two-phase handover endpoints: request, status notification, accept, and dismiss', async () => {
+  const { getHandoverManager } = require('../src/server/handoverManager');
+  const hm = getHandoverManager();
+
+  // Stub automation hooks so HTTP test does not launch Chromium
+  let apiStarts = 0;
+  let apiStops = 0;
+  const origStart = hm.onStartAutomation;
+  const origStop = hm.onStopAutomation;
+  hm.setAutomationHooks({
+    start: () => { apiStarts += 1; },
+    stop: async () => { apiStops += 1; },
+  });
+
+  try {
+    const db = getDb();
+    const userA = makeEngineerReady(db, 'engineer1');
+    const userB = makeEngineerReady(db, 'engineer2');
+    const tokenA = createToken({ id: userA.id, username: userA.username, name: userA.name, role: userA.role }, 3600);
+    const tokenB = createToken({ id: userB.id, username: userB.username, name: userB.name, role: userB.role }, 3600);
+
+    // Ensure clean state
+    if (hm.isAutomationRunning()) {
+      await hm.stopShift(userA, 'Test cleanup');
+      apiStops = 0;
+    }
+
+    // 1. A starts shift
+    const startRes = await simulateRequest('/api/shift/start', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${tokenA}` },
+      body: { durationHours: 8 },
+    });
+    assert.equal(startRes.status, 200);
+    assert.equal(apiStarts, 1);
+
+    // 2. A requests handover to B
+    const reqRes = await simulateRequest('/api/shift/handover/request', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${tokenA}` },
+      body: { toUserId: userB.id, durationHours: 8 },
+    });
+    assert.equal(reqRes.status, 200);
+    assert.equal(reqRes.body.success, true);
+    assert.equal(reqRes.body.pendingHandover.toUser.id, userB.id);
+    assert.ok(reqRes.body.message.toLowerCase().includes('still running'));
+    assert.equal(apiStops, 0);
+
+    // 3. B checks /api/status and sees incoming pending handover
+    const statusB = await simulateRequest('/api/status', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${tokenB}` },
+    });
+    assert.equal(statusB.status, 200);
+    assert.equal(statusB.body.pendingHandover.fromUser.id, userA.id);
+    assert.equal(statusB.body.pendingHandover.toUser.id, userB.id);
+
+    // 4. B accepts handover -> A's automation stops, B's automation starts
+    const acceptRes = await simulateRequest('/api/shift/handover/accept', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${tokenB}` },
+    });
+    assert.equal(acceptRes.status, 200);
+    assert.equal(acceptRes.body.session.dutyEngineer.id, userB.id);
+    assert.equal(apiStops, 1);
+    assert.equal(apiStarts, 2);
+
+    // 5. Both A and B see "Handover Successful" via /api/status
+    const afterStatusA = await simulateRequest('/api/status', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(afterStatusA.body.handoverNotification.title, 'Handover Successful');
+
+    const afterStatusB = await simulateRequest('/api/status', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${tokenB}` },
+    });
+    assert.equal(afterStatusB.body.handoverNotification.title, 'Handover Successful');
+
+    // 6. Dismiss clears notification for A
+    const dismissRes = await simulateRequest('/api/shift/handover/notification/dismiss', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(dismissRes.status, 200);
+    const clearedStatusA = await simulateRequest('/api/status', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(clearedStatusA.body.handoverNotification, null);
+
+    // Stop test shift cleanly
+    await hm.stopShift(userB, 'Test complete');
+  } finally {
+    hm.setAutomationHooks({ start: origStart, stop: origStop });
+    try {
+      const db = getDb();
+      const e1 = db.getUserByUsername('engineer1');
+      const e2 = db.getUserByUsername('engineer2');
+      if (e1) { db.disableTotp(e1.id); db.setUserMicrosoftSession(e1.id, { connected: false }); }
+      if (e2) { db.disableTotp(e2.id); db.setUserMicrosoftSession(e2.id, { connected: false }); }
+    } catch (_) { }
+  }
+});
+
+test('Grafana Cloud OnCall per-duty-engineer routing, privacy, no Admin/fallback webhook, auto-resolve, and missed-handover escalation', async () => {
+  const axios = require('axios');
+  const { sendPhoneAlarm, resolvePhoneAlarms, stopAlarm } = require('../src/alarmPlayer');
+  const { getSettings, updateSettings } = require('../src/config');
+  const db = getDb();
+  const originalSettings = { ...getSettings() };
+
+  const received = [];
+  const origAxiosPost = axios.post;
+  axios.post = async (targetUrl, body, config) => {
+    const parsed = new URL(targetUrl);
+    received.push({ url: targetUrl, path: parsed.pathname, payload: body, headers: config?.headers });
+    return { status: 200, data: { ok: true } };
+  };
+
+  const eng1Url = 'https://oncall-prod-us-central-0.grafana.net/oncall/integrations/v1/formatted_webhook/eng1-token/';
+  const eng2Url = 'https://oncall-prod-us-central-0.grafana.net/oncall/integrations/v1/formatted_webhook/eng2-token/';
+  const adminUrl = 'https://oncall-prod-us-central-0.grafana.net/oncall/integrations/v1/formatted_webhook/admin-token/';
+
+  try {
+    // 1. Admin & Engineer login
+    const adminRow = db.getUserByUsername('admin');
+    const adminTotp = (adminRow && adminRow.totp_enabled && adminRow.totp_secret) ? generateTotp(adminRow.totp_secret) : undefined;
+    const adminLogin = await simulateRequest('/api/auth/login', {
+      method: 'POST',
+      body: { username: 'admin', password: 'Admin@123', totpCode: adminTotp },
+    });
+    const adminToken = adminLogin.body.token;
+
+    const eng1Login = await simulateRequest('/api/auth/login', {
+      method: 'POST',
+      body: { username: 'engineer1', password: 'Engineer@123' },
+    });
+    const eng1Token = eng1Login.body.token;
+    const eng1 = db.getUserByUsername('engineer1');
+    const eng2 = db.getUserByUsername('engineer2');
+
+    // 2. Reject invalid OnCall URLs and reject Admin setting their own OnCall webhook
+    const badSelfRes = await simulateRequest('/api/auth/oncall', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${eng1Token}` },
+      body: { oncallWebhookUrl: 'not-a-valid-url' },
+    });
+    assert.equal(badSelfRes.status, 400);
+
+    const adminSelfOncallRes = await simulateRequest('/api/auth/oncall', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { oncallWebhookUrl: adminUrl },
+    });
+    assert.equal(adminSelfOncallRes.status, 403);
+
+    // 3. Engineer 1 self-configures personal webhook; Admin configures Engineer 2; Admin row stays cleared
+    const selfSaveRes = await simulateRequest('/api/auth/oncall', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${eng1Token}` },
+      body: { oncallWebhookUrl: eng1Url },
+    });
+    assert.equal(selfSaveRes.status, 200);
+    assert.equal(selfSaveRes.body.oncallConfigured, true);
+
+    const adminUpdateEng2 = await simulateRequest(`/api/users/${eng2.id}`, {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { oncallWebhookUrl: eng2Url },
+    });
+    assert.equal(adminUpdateEng2.status, 200);
+
+    await simulateRequest(`/api/users/${adminRow.id}`, {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { oncallWebhookUrl: adminUrl },
+    });
+    assert.equal(db.getUserById(adminRow.id).oncall_webhook_url, '');
+
+    // 4. Privacy: Engineer 1 can see their own URL, but NOT Engineer 2's secret webhook token
+    const usersAsEng1 = await simulateRequest('/api/users', {
+      headers: { authorization: `Bearer ${eng1Token}` },
+    });
+    assert.equal(usersAsEng1.status, 200);
+    const eng1ViewOfSelf = usersAsEng1.body.users.find((u) => u.id === eng1.id);
+    const eng1ViewOfEng2 = usersAsEng1.body.users.find((u) => u.id === eng2.id);
+    assert.equal(eng1ViewOfSelf.oncall_webhook_url, eng1Url);
+    assert.equal(eng1ViewOfEng2.oncall_configured, true);
+    assert.equal(eng1ViewOfEng2.oncall_webhook_url, undefined);
+
+    // 5. Route alert to active Duty Engineer 1 ONLY
+    received.length = 0;
+    const res1 = await sendPhoneAlarm('Incident email detected in status-monitor!', null, { userId: eng1.id });
+    assert.equal(res1.sent.length, 1);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].url, eng1Url);
+    assert.equal(received[0].payload.state, 'alerting');
+    assert.equal(received[0].payload.duty_engineer.username, 'engineer1');
+    const firstAlertUid = received[0].payload.alert_uid;
+    assert.ok(firstAlertUid);
+
+    // 6. After handover to Engineer 2, route alert ONLY to Engineer 2
+    const res2 = await sendPhoneAlarm('Portal incident detected!', null, { userId: eng2.id });
+    assert.equal(res2.sent.length, 1);
+    assert.equal(received.length, 2);
+    assert.equal(received[1].url, eng2Url);
+    assert.equal(received[1].payload.duty_engineer.username, 'engineer2');
+
+    // 7. Acknowledging / resolving sends state="ok" with matching alert_uid
+    await resolvePhoneAlarms('Priya Sharma');
+    const okEvents = received.filter((r) => r.payload.state === 'ok');
+    assert.equal(okEvents.length, 2);
+    assert.ok(okEvents.some((r) => r.payload.alert_uid === firstAlertUid && r.url === eng1Url));
+
+    // 8. Engineer with NO personal webhook skips phone alarm (no fallback URL)
+    const eng3Id = db.createUser('no_oncall_eng', 'No Oncall', 'no_oncall@assertion.cloud', 'DUTY_ENGINEER', 'Pass@1234', 1, '');
+    received.length = 0;
+    const skippedRes = await sendPhoneAlarm('No fallback test alert', null, { userId: eng3Id });
+    assert.equal(skippedRes.skipped, true);
+    assert.equal(received.length, 0);
+
+    // 9. Missed handover notifies active Duty Engineer + pending incoming Duty Engineer (NOT Admin)
+    const hm = new HandoverManager(db);
+    hm.setAutomationHooks({ start: () => { }, stop: async () => { } });
+    const readyEng1 = makeEngineerReady(db, 'engineer1');
+    const readyEng2 = makeEngineerReady(db, 'engineer2');
+    hm.startShift(readyEng1, { durationHours: 8 });
+    hm.requestHandover(readyEng1, readyEng2, { durationHours: 8 });
+    received.length = 0;
+    await hm.haltDueToMissedHandover();
+    const urls = received.map((r) => r.url).sort();
+    assert.deepEqual(urls, [eng1Url, eng2Url].sort());
+    await resolvePhoneAlarms('Cleanup');
+
+    // 10. POST /api/oncall/test rejects fallback mode and Admin self-test, allows Duty Engineer
+    const fallbackTest = await simulateRequest('/api/oncall/test', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { mode: 'fallback' },
+    });
+    assert.equal(fallbackTest.status, 400);
+
+    const adminSelfTest = await simulateRequest('/api/oncall/test', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {},
+    });
+    assert.equal(adminSelfTest.status, 403);
+
+    received.length = 0;
+    const okTest = await simulateRequest('/api/oncall/test', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${eng1Token}` },
+      body: {},
+    });
+    assert.equal(okTest.status, 200);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].url, eng1Url);
+    await resolvePhoneAlarms('Cleanup');
+  } finally {
+    axios.post = origAxiosPost;
+    stopAlarm();
+    updateSettings(originalSettings, 1);
+    // Clean up test user webhooks
+    try {
+      const e1 = db.getUserByUsername('engineer1');
+      const e2 = db.getUserByUsername('engineer2');
+      const adm = db.getUserByUsername('admin');
+      if (e1) {
+        db.setUserOncallWebhook(e1.id, '');
+        db.disableTotp(e1.id);
+        db.setUserMicrosoftSession(e1.id, { connected: false });
+      }
+      if (e2) {
+        db.setUserOncallWebhook(e2.id, '');
+        db.disableTotp(e2.id);
+        db.setUserMicrosoftSession(e2.id, { connected: false });
+      }
+      if (adm) db.setUserOncallWebhook(adm.id, '');
+    } catch (_) { }
+  }
+});
+
+test('three shift modes (standard 8h, until specific time, scheduled 8h) and handover notification', async () => {
+  const { resolveNextIstClockTime } = require('../src/server/handoverManager');
+  const db = new AutomationDb(':memory:');
+  const hm = new HandoverManager(db);
+  const eng1 = makeEngineerReady(db, 'engineer1');
+  const eng2 = makeEngineerReady(db, 'engineer2');
+
+  let starts = 0;
+  let stops = 0;
+  hm.setAutomationHooks({
+    start: () => { starts += 1; },
+    stop: async () => { stops += 1; },
+  });
+
+  try {
+    // 1. IST time resolver: future same-day vs past rollover to next day
+    const istBase = Date.UTC(2026, 10, 18, 4, 30, 0); // 10:00 AM IST
+    const laterToday = resolveNextIstClockTime('18:00', istBase);
+    assert.equal(laterToday.targetMs - istBase, 8 * 3600000);
+    const tomorrow = resolveNextIstClockTime('09:00', istBase);
+    assert.equal(tomorrow.targetMs - istBase, 23 * 3600000);
+
+    // 2. Mode 2: Start now -> stop at specific time (until_time)
+    const nowPlus2h = new Date(Date.now() + 2 * 3600000 + (5 * 60 + 30) * 60000);
+    const targetHhMm = `${String(nowPlus2h.getUTCHours()).padStart(2, '0')}:${String(nowPlus2h.getUTCMinutes()).padStart(2, '0')}`;
+    const untilSession = hm.startShift(eng1, { mode: 'until_time', targetTime: targetHhMm });
+    assert.equal(untilSession.mode, 'until_time');
+    assert.equal(starts, 1);
+    assert.ok(untilSession.endTime > Date.now() + 3600000);
+    assert.ok(untilSession.overlapStartTime < untilSession.endTime);
+
+    // Verify overlap notification triggers for current engineer when shift nears end
+    hm.clearTimers();
+    hm.activeSession.overlapStartTime = Date.now() + 20;
+    hm.activeSession.endTime = Date.now() + 5000;
+    hm.scheduleHandoverTimers();
+    await new Promise((r) => setTimeout(r, 60));
+    const notif = hm.getUserNotification(eng1.id);
+    assert.ok(notif && notif.title.includes('Hand Over Shift'));
+    assert.equal(hm.getActiveSession().handoverWindowActive, true);
+
+    await hm.stopShift(eng1, 'Test cleanup');
+    assert.equal(stops, 1);
+
+    // 3. Mode 3: Start at specific time and run for 8 hours (scheduled_start)
+    const schedTime = `${String(nowPlus2h.getUTCHours()).padStart(2, '0')}:${String(nowPlus2h.getUTCMinutes()).padStart(2, '0')}`;
+    const sched = hm.startShift(eng1, { mode: 'scheduled_start', targetTime: schedTime });
+    assert.equal(sched.scheduled, true);
+    assert.equal(sched.endTime - sched.scheduledStartAt, 8 * 3600000);
+    assert.equal(broadcaster.getStatus().state, 'SCHEDULED');
+    assert.equal(starts, 1, 'Automation must NOT start before scheduled time arrives');
+
+    // Mutual exclusion while scheduled
+    assert.throws(() => hm.startShift(eng2, { mode: 'standard_8h' }), /already scheduled/i);
+
+    // Cancel scheduled shift cleanly
+    await hm.stopShift(eng1, 'Cancelled in test');
+    assert.equal(hm.getScheduledSession(), null);
+    assert.equal(broadcaster.getStatus().state, 'IDLE');
+  } finally {
+    hm.clearTimers();
+    db.close();
+  }
+});
+
+test('24h storage/log retention cleanup, Outlook date formats, and worker cancellation/hourly safety', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { isTimeOrDateString, parseRelativeTime } = require('../src/emailMonitor');
+  const { pruneBrowserCache } = require('../src/browserSession');
+  const { AutomationWorker } = require('../src/server/automationWorker');
+
+  // 1. Outlook date/time format recognition
+  for (const valid of ['01:34', '1:34 PM', 'Sun 18:02', 'Mon 11/10', 'Wed 18/11', 'Mon 10 Nov', '10 Nov', 'Oct 10', 'Nov 10, 2026', '2026-11-18', 'Yesterday']) {
+    assert.equal(isTimeOrDateString(valid), true, `Expected "${valid}" to be recognized as time/date`);
+    assert.ok(Number.isFinite(parseRelativeTime(valid)));
+  }
+  assert.equal(isTimeOrDateString('unknown'), false);
+  assert.equal(isTimeOrDateString('Active Security Incident'), false);
+
+  // 2. DB orphaned RUNNING shift recovery & 24h audit/shift pruning
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'incident-test-'));
+  const tmpDbPath = path.join(tmpDir, 'test.db');
+  try {
+    const db1 = new AutomationDb(tmpDbPath);
+    const execId = db1.recordShiftStart(2, null);
+    const oldIso = new Date(Date.now() - 30 * 3600 * 1000).toISOString();
+    db1.db.prepare('INSERT INTO audit_logs (user_id, action, details, timestamp) VALUES (1, ?, ?, ?)').run('OLD_EVENT', 'old', oldIso);
+    db1.db.prepare("INSERT INTO shift_executions (duty_engineer_id, status, started_at, ended_at) VALUES (2, 'COMPLETED', ?, ?)").run(oldIso, oldIso);
+    db1.close();
+
+    // Re-opening DB halts orphaned RUNNING execution and prunes >24h records
+    const db2 = new AutomationDb(tmpDbPath);
+    const recovered = db2.db.prepare('SELECT status, halt_reason FROM shift_executions WHERE id = ?').all(execId)[0];
+    assert.equal(recovered.status, 'HALTED');
+    assert.equal(recovered.halt_reason, 'Server restarted');
+
+    const oldAudits = db2.db.prepare("SELECT COUNT(*) as c FROM audit_logs WHERE action = 'OLD_EVENT'").all()[0].c;
+    assert.equal(oldAudits, 0, 'Audit logs older than 24h should be pruned');
+    const oldShifts = db2.db.prepare("SELECT COUNT(*) as c FROM shift_executions WHERE status = 'COMPLETED'").all()[0].c;
+    assert.equal(oldShifts, 0, 'Completed shift executions older than 24h should be pruned');
+    db2.close();
+
+    // 3. Browser session cache & screenshot 24h pruning (preserving Cookies & Microsoft/Assertion IndexedDB)
+    const fakeSession = path.join(tmpDir, 'browser-session');
+    const cacheFile = path.join(fakeSession, 'Default', 'Cache', 'old_cache.bin');
+    const swCacheFile = path.join(fakeSession, 'Default', 'Service Worker', 'CacheStorage', 'sw_old.bin');
+    const cookieFile = path.join(fakeSession, 'Default', 'Cookies');
+    const teamsIdbFile = path.join(fakeSession, 'Default', 'IndexedDB', 'https_teams.cloud.microsoft_0.indexeddb.leveldb', '0001.ldb');
+    const ytIdbFile = path.join(fakeSession, 'Default', 'IndexedDB', 'https_www.youtube.com_0.indexeddb.leveldb', '0001.ldb');
+    const oldShot = path.join(tmpDir, 'outlook_inbox_results.png');
+
+    for (const f of [cacheFile, swCacheFile, cookieFile, teamsIdbFile, ytIdbFile, oldShot]) {
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, 'data');
+      const oldTime = new Date(Date.now() - 26 * 3600 * 1000);
+      fs.utimesSync(f, oldTime, oldTime);
+    }
+
+    const removed = pruneBrowserCache(24 * 3600 * 1000, fakeSession, tmpDir);
+    assert.ok(removed >= 4);
+    assert.equal(fs.existsSync(cacheFile), false, 'Old Cache file should be deleted');
+    assert.equal(fs.existsSync(swCacheFile), false, 'Old Service Worker CacheStorage should be deleted');
+    assert.equal(fs.existsSync(ytIdbFile), false, 'Unrelated IndexedDB origin should be deleted');
+    assert.equal(fs.existsSync(oldShot), false, 'Old screenshot should be deleted');
+    assert.equal(fs.existsSync(cookieFile), true, 'Auth Cookies must NEVER be deleted');
+    assert.equal(fs.existsSync(teamsIdbFile), true, 'Microsoft Teams IndexedDB must NEVER be deleted');
+
+    // 4. Worker hourly boundary check works even if minute > 0 (e.g. :01 after email+portal check)
+    const worker = new AutomationWorker();
+    worker.state.lastHourlyReportKey = '2026-10-18-14';
+    const tickAt1501 = new Date(2026, 10, 18, 15, 1, 25);
+    assert.equal(worker.shouldRunHourlyTeamsReport(tickAt1501), true);
+
+    // Stopped worker runId guard prevents false alarms on cancelled checks
+    worker.running = false;
+    worker.runId = 5;
+    assert.equal(await worker.runEmailCheck(4), false);
+    assert.equal(await worker.runPortalCheck(4), false);
+    assert.equal(worker.state.alarmCount, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('per-duty-engineer buzzer volume (15-100), email dedupe, and exact hourly paired incident reporting', async () => {
+  const { AutomationWorker } = require('../src/server/automationWorker');
+  const { playLaptopAlarm, stopAlarm } = require('../src/alarmPlayer');
+  const audio = require('../src/desktopAudio');
+  const db = getDb();
+
+  // 1. Per-engineer buzzer volume API bounds (15%-100%) and DB persistence
+  const eng1Login = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: 'engineer1', password: 'Engineer@123' },
+  });
+  const eng1Token = eng1Login.body.token;
+  const eng1 = db.getUserByUsername('engineer1');
+
+  const tooLowRes = await simulateRequest('/api/auth/alarm-volume', {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${eng1Token}` },
+    body: { alarmVolumePercent: 10 },
+  });
+  assert.equal(tooLowRes.status, 400);
+
+  const okVolRes = await simulateRequest('/api/auth/alarm-volume', {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${eng1Token}` },
+    body: { alarmVolumePercent: 72 },
+  });
+  assert.equal(okVolRes.status, 200);
+  assert.equal(okVolRes.body.alarmVolumePercent, 72);
+
+  // Laptop audio backend honors active Duty Engineer's chosen volume
+  const origAudio = { ...audio };
+  let appliedVol = null;
+  try {
+    const { EventEmitter } = require('node:events');
+    audio.setVolume = (v) => { appliedVol = v; };
+    audio.play = () => {
+      const c = new EventEmitter();
+      c.kill = () => { };
+      return c;
+    };
+    await playLaptopAlarm('test', { userId: eng1.id, db });
+    assert.equal(appliedVol, 72);
+  } finally {
+    stopAlarm();
+    Object.assign(audio, origAudio);
+    db.setUserAlarmVolume(eng1.id, 45);
+  }
+
+  // 2. Worker deduplication + paired incident correlation + exact Teams hour counting per client
+  const worker = new AutomationWorker();
+  worker.clientIdByMonitoredEmail.set('status-monitor@assertion.cloud', 'mt');
+  worker.clientIdByPortalEmail.set('poc_mt@assertion.cloud', 'mt');
+
+  const baseTime = new Date(2026, 10, 20, 14, 20, 0).getTime();
+  // Incident 1: email arrives at 14:20, portal Event ID appears at 14:21 (same incident for MT!)
+  worker.recordEmailIncident('status-monitor@assertion.cloud', {
+    convId: 'conv-1',
+    subject: 'Active Security Incident Detected',
+    receivedMs: baseTime,
+  });
+  worker.recordPortalIncident('poc_mt@assertion.cloud', {
+    id: '11111111-1111-1111-1111-111111111111',
+    epochMs: baseTime + 60 * 1000,
+  });
+  // Repeated portal scan sees same Event ID again at 14:25
+  worker.recordPortalIncident('poc_mt@assertion.cloud', {
+    id: '11111111-1111-1111-1111-111111111111',
+    epochMs: baseTime + 60 * 1000,
+  });
+  // Incident 2: distinct portal Event ID at 14:40
+  worker.recordPortalIncident('poc_mt@assertion.cloud', {
+    id: '22222222-2222-2222-2222-222222222222',
+    epochMs: baseTime + 20 * 60 * 1000,
+  });
+  // Separate client has 0 incidents in this hour
+  const hourKey = '2026-10-20-14';
+  assert.equal(worker.getHourIncidentCount(hourKey, 'mt'), 2);
+  assert.equal(worker.getHourIncidentCount(hourKey, 'thr'), 0);
+});
+
+test('worker 2nd email check suppresses duplicate buzzer and hourly Teams always sends per-client counts', async () => {
+  const vm = require('node:vm');
+  const { createRequire } = require('node:module');
+  const workerPath = path.join(__dirname, '..', 'src', 'server', 'automationWorker.js');
+  const realRequire = createRequire(workerPath);
+
+  const alarms = [];
+  const teamsBatches = [];
+  let currentScanEmails = [];
+
+  const sampleSettings = {
+    clients: [
+      {
+        id: 'mt',
+        name: 'MT',
+        supported: true,
+        config: {
+          monitoredEmail: 'status-monitor@assertion.cloud',
+          portalLoginEmail: 'poc_mt@assertion.cloud',
+          portalUrl: 'https://portal.assertion.cloud/session/signin',
+          incidentViewerUrl: 'https://portal.assertion.cloud/incident-viewer',
+          emailCheckIntervalMinutes: 2,
+          portalCheckIntervalMinutes: 5,
+        },
+      },
+    ],
+  };
+
+  const mocks = {
+    '../logger': new Proxy({}, { get: () => () => { } }),
+    '../networkMonitor': { isInternetAvailable: async () => true },
+    '../alarmPlayer': { triggerFullAlarm: async (msg) => alarms.push(msg), stopAlarm() { } },
+    '../browserSession': { closeBrowser: async () => { } },
+    './broadcaster': { updateStatus() { }, clearFrames() { } },
+    '../portalChecker': { checkMultiplePortalIncidents: async () => [] },
+    '../emailMonitor': {
+      getEmailIncidentKeys: realRequire('../emailMonitor').getEmailIncidentKeys,
+      checkMultipleIncidentEmails: async (mailboxes) => mailboxes.map((mb) => ({
+        mailbox: mb,
+        ok: true,
+        result: {
+          mailbox: mb,
+          found: currentScanEmails.length > 0,
+          emails: currentScanEmails.map((e) => ({ ...e, mailbox: mb })),
+          coverage: { start: Date.now() - 120000, end: Date.now() },
+        },
+      })),
+    },
+    '../teamsNotifier': {
+      formatStatusMessage: realRequire('../teamsNotifier').formatStatusMessage,
+      sendTeamsMessages: async (msgs) => { teamsBatches.push(msgs); return true; },
+    },
+    '../config': {
+      getSettings: () => sampleSettings,
+      getClientById: (id) => sampleSettings.clients.find((c) => c.id === id) || null,
+      normalizeClientSelection: realRequire('../config').normalizeClientSelection,
+    },
+  };
+
+  const ctx = vm.createContext({
+    require: (id) => mocks[id] || realRequire(id),
+    module: { exports: {} },
+    exports: {},
+    process,
+    console,
+    Date,
+    Set,
+    Map,
+    setTimeout,
+  });
+  ctx.exports = ctx.module.exports;
+  vm.runInContext(fs.readFileSync(workerPath, 'utf8'), ctx);
+  const { AutomationWorker } = ctx.module.exports;
+
+  const w = new AutomationWorker();
+  w.running = true;
+  w.runId = 1;
+  w.selection = realRequire('../config').normalizeClientSelection(['mt'], sampleSettings);
+  w.clientIdByMonitoredEmail.set('status-monitor@assertion.cloud', 'mt');
+  w.clientIdByPortalEmail.set('poc_mt@assertion.cloud', 'mt');
+
+  const incidentTime = new Date(2026, 10, 20, 13, 18, 0).getTime();
+  currentScanEmails = [
+    { convId: 'conv-abc', subject: 'Active Security Incident Detected', timeText: '13:18', receivedMs: incidentTime },
+  ];
+
+  // Check #1 detects email and rings buzzer ONCE
+  await w.runEmailCheck(1);
+  assert.equal(alarms.length, 1);
+
+  // Check #2 sees the exact same email again (even if Outlook changed timeText to "Yesterday 13:18") -> MUST NOT ring buzzer!
+  currentScanEmails = [
+    { convId: 'conv-abc', subject: 'Active Security Incident Detected', timeText: 'Yesterday 13:18', receivedMs: incidentTime },
+  ];
+  await w.runEmailCheck(1);
+  assert.equal(alarms.length, 1, 'Second email check must NOT detonate buzzer for the same incident');
+
+  // Hourly report at 14:00 covers hour 13:00-14:00 -> sends MT count (1 Incident)
+  const boundary = new Date(2026, 10, 20, 14, 0, 0);
+  await w.runHourlyTeamsReport(boundary, 1);
+  assert.equal(teamsBatches.length, 1);
+  assert.deepEqual(teamsBatches[0], [
+    '02:00PM, 20 Nov 26 1 Incident reported (MT)',
+  ]);
+});
+
+test('HTTP shift start and handover enforce client selection and reject Coming Soon clients', async () => {
+  const { getHandoverManager } = require('../src/server/handoverManager');
+  const hm = getHandoverManager();
+
+  const startPayloads = [];
+  const origStart = hm.onStartAutomation;
+  const origStop = hm.onStopAutomation;
+  hm.setAutomationHooks({
+    start: (opts) => startPayloads.push(opts),
+    stop: async () => { },
+  });
+
+  try {
+    const db = getDb();
+    const user1 = makeEngineerReady(db, 'engineer1');
+    const user2 = makeEngineerReady(db, 'engineer2');
+    const token1 = createToken({ id: user1.id, username: user1.username, name: user1.name, role: user1.role }, 3600);
+    const token2 = createToken({ id: user2.id, username: user2.username, name: user2.name, role: user2.role }, 3600);
+
+    if (hm.isAutomationRunning()) {
+      await hm.stopShift(user1, 'Test cleanup');
+    }
+
+    // Empty client selection must be rejected
+    const emptyStart = await simulateRequest('/api/shift/start', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token1}` },
+      body: { durationHours: 8, selectedClients: [] },
+    });
+    assert.equal(emptyStart.status, 400);
+
+    // Admin creates a Coming Soon client (THR)
+    const adminRow = db.getUserByUsername('admin');
+    const adminTotp = (adminRow && adminRow.totp_enabled && adminRow.totp_secret) ? generateTotp(adminRow.totp_secret) : undefined;
+    const adminLogin = await simulateRequest('/api/auth/login', {
+      method: 'POST',
+      body: { username: 'admin', password: 'Admin@123', totpCode: adminTotp },
+    });
+    const { getSettings, updateSettings } = require('../src/config');
+    const prevSettings = { ...getSettings() };
+    const mtClient = prevSettings.clients.find((c) => c.id === 'mt');
+    await simulateRequest('/api/settings', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminLogin.body.token}` },
+      body: {
+        clients: [
+          mtClient,
+          { id: 'thr', name: 'THR', supported: false, config: null },
+        ],
+      },
+    });
+
+    // Selecting Coming Soon client must be rejected
+    const comingSoonStart = await simulateRequest('/api/shift/start', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token1}` },
+      body: { durationHours: 8, selectedClients: ['thr'] },
+    });
+    assert.equal(comingSoonStart.status, 400);
+
+    // Selecting active client MT succeeds
+    const startOk = await simulateRequest('/api/shift/start', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token1}` },
+      body: { durationHours: 8, selectedClients: ['mt'] },
+    });
+    assert.equal(startOk.status, 200);
+    assert.deepEqual(startOk.body.session.selectedClients, ['mt']);
+
+    // Engineer 1 requests handover -> Engineer 2 rejects empty selection, then selects MT
+    await simulateRequest('/api/shift/handover/request', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token1}` },
+      body: { toUserId: user2.id, durationHours: 8 },
+    });
+
+    const emptyAccept = await simulateRequest('/api/shift/handover/accept', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token2}` },
+      body: { selectedClients: [] },
+    });
+    assert.equal(emptyAccept.status, 400);
+
+    const acceptOk = await simulateRequest('/api/shift/handover/accept', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token2}` },
+      body: { selectedClients: ['mt'] },
+    });
+    assert.equal(acceptOk.status, 200);
+    assert.deepEqual(acceptOk.body.session.selectedClients, ['mt']);
+
+    await hm.stopShift(user2, 'Test cleanup');
+    updateSettings(prevSettings, 1);
+  } finally {
+    hm.setAutomationHooks({ start: origStart, stop: origStop });
+    try {
+      const db = getDb();
+      const e1 = db.getUserByUsername('engineer1');
+      const e2 = db.getUserByUsername('engineer2');
+      if (e1) { db.disableTotp(e1.id); db.setUserMicrosoftSession(e1.id, { connected: false }); }
+      if (e2) { db.disableTotp(e2.id); db.setUserMicrosoftSession(e2.id, { connected: false }); }
+    } catch (_) { }
+  }
+});
+
+test('dashboard alarmCount updates on broadcaster when alarms ring, handover rejects Admin, and 30-day Logs store works', async () => {
+  const vm = require('node:vm');
+  const { createRequire } = require('node:module');
+  const logger = require('../src/logger');
+  const { ShiftLogStore, getEngineerFolderName, buildShiftFilename } = require('../src/shiftLogStore');
+
+  // 1. Handover rejects Admin on both manager and HTTP endpoint
+  const db = getDb();
+  const adminUser = db.getUserByUsername('admin');
+  const eng1 = makeEngineerReady(db, 'engineer1');
+  const hm = new HandoverManager(db);
+  hm.setAutomationHooks({ start: () => { }, stop: async () => { } });
+  hm.startShift(eng1, { durationHours: 8 });
+  assert.throws(() => hm.requestHandover(eng1, adminUser, { durationHours: 8 }), /Duty Engineer/i);
+  assert.throws(() => hm.transferHandover(eng1, adminUser, { durationHours: 8 }), /Duty Engineer/i);
+
+  const eng1Login = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: 'engineer1', password: 'Engineer@123', totpCode: generateTotp('JBSWY3DPEHPK3PXP') },
+  });
+  const badHoRes = await simulateRequest('/api/shift/handover/request', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${eng1Login.body.token}` },
+    body: { toUserId: adminUser.id },
+  });
+  assert.equal(badHoRes.status, 400);
+  await hm.stopShift(eng1, 'Test cleanup');
+  db.disableTotp(eng1.id);
+  db.setUserMicrosoftSession(eng1.id, { connected: false });
+
+  // 2. Worker alarmCount syncs to broadcaster on every triggered alarm
+  const workerPath = path.join(__dirname, '..', 'src', 'server', 'automationWorker.js');
+  const realRequire = createRequire(workerPath);
+  const statusUpdates = [];
+  const mocks = {
+    '../logger': new Proxy({}, { get: () => () => { } }),
+    '../networkMonitor': { isInternetAvailable: async () => true },
+    '../alarmPlayer': { triggerFullAlarm: async () => { }, stopAlarm() { } },
+    '../browserSession': { closeBrowser: async () => { }, setActiveSessionUser() { } },
+    './broadcaster': { updateStatus: (patch) => statusUpdates.push(patch), clearFrames() { } },
+    '../portalChecker': { checkMultiplePortalIncidents: async () => [] },
+    '../emailMonitor': {
+      getEmailIncidentKeys: realRequire('../emailMonitor').getEmailIncidentKeys,
+      checkMultipleIncidentEmails: async () => [],
+    },
+    '../teamsNotifier': {
+      formatStatusMessage: realRequire('../teamsNotifier').formatStatusMessage,
+      sendTeamsMessages: async () => true,
+    },
+    '../config': {
+      getSettings: () => ({ clients: [] }),
+      getClientById: () => null,
+      normalizeClientSelection: realRequire('../config').normalizeClientSelection,
+    },
+  };
+  const ctx = vm.createContext({
+    require: (id) => mocks[id] || realRequire(id),
+    module: { exports: {} },
+    exports: {},
+    process,
+    console,
+    Date,
+    Set,
+    Map,
+    setTimeout,
+  });
+  ctx.exports = ctx.module.exports;
+  vm.runInContext(fs.readFileSync(workerPath, 'utf8'), ctx);
+  const { AutomationWorker } = ctx.module.exports;
+  const w = new AutomationWorker();
+  w.running = true;
+  w.runId = 1;
+  w.state.dutyEngineer = { id: eng1.id, username: eng1.username, name: eng1.name };
+  await w.triggerAlarm('Test incident 1');
+  await w.triggerAlarm('Test incident 2');
+  assert.equal(w.state.alarmCount, 2);
+  assert.equal(statusUpdates.at(-1).alarmCount, 2);
+  assert.equal(statusUpdates.at(-1).alarmActive, true);
+
+  // 3. 30-day ShiftLogStore: per-engineer folder, shift start-to-end filename, excludes tickers, prunes >30 days
+  const tmpLogsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shift-log-unit-'));
+  try {
+    const store = new ShiftLogStore(tmpLogsDir);
+    const startMs = Date.UTC(2026, 10, 29, 6, 30, 0); // 12:00 PM IST, 2026-11-29
+    const plannedEndMs = startMs + 8 * 3600000;       // 08:00 PM IST, 2026-11-29
+    const activePath = store.openShiftLog({
+      dutyEngineer: { id: 99, name: 'Test Duty', username: 'test_duty', role: 'DUTY_ENGINEER' },
+      startedAt: startMs,
+      plannedEndAt: plannedEndMs,
+      executionId: 123,
+    });
+    assert.ok(activePath.includes(getEngineerFolderName({ name: 'Test Duty', username: 'test_duty' })));
+    assert.ok(path.basename(activePath).includes('(ACTIVE).log'));
+
+    logger.info('Checking monitored inbox');
+    logger.ticker('Left: 07h 59m 00s | Net: OK');
+    logger.alarm('Incident found!');
+
+    const endMs = startMs + 4 * 3600000; // 04:00 PM IST
+    const finalPath = store.closeShiftLog(endMs, 'Completed in test');
+    assert.equal(path.basename(finalPath), buildShiftFilename(startMs, endMs, false));
+    assert.equal(fs.existsSync(activePath), false);
+    assert.equal(fs.existsSync(finalPath), true);
+
+    const content = fs.readFileSync(finalPath, 'utf8');
+    assert.ok(content.includes('Checking monitored inbox'));
+    assert.ok(content.includes('Incident found!'));
+    assert.equal(content.includes('Left: 07h 59m 00s'), false);
+
+    // Create an expired 31-day-old log file and verify auto-deletion while keeping recent log
+    const engDir = path.dirname(finalPath);
+    const oldLog = path.join(engDir, '2026-10-01, 12-00 PM to 08-00 PM.log');
+    fs.writeFileSync(oldLog, 'old log');
+    const thirtyOneDaysAgo = new Date(Date.now() - 31 * 24 * 3600 * 1000);
+    fs.utimesSync(oldLog, thirtyOneDaysAgo, thirtyOneDaysAgo);
+
+    const deleted = store.pruneOldLogs(30);
+    assert.equal(deleted, 1);
+    assert.equal(fs.existsSync(oldLog), false);
+    assert.equal(fs.existsSync(finalPath), true);
+  } finally {
+    fs.rmSync(tmpLogsDir, { recursive: true, force: true });
+  }
+});
+
+test('strict password rules, 8-20 char temp password rules, and welcome/reset credential email dispatch', async () => {
+  const { validateStrongPassword, validateTemporaryPassword } = require('../src/db/database');
+  const db = getDb();
+
+  // 1. Unit checks for password validators
+  for (const weak of ['short', 'Ab1!', 'alllowercase1!', 'ALLUPPERCASE1!', 'NoNumbersHere!', 'NoSymbolHere123']) {
+    assert.equal(validateStrongPassword(weak).valid, false, `Expected "${weak}" to fail strong password policy`);
+  }
+  assert.equal(validateStrongPassword('ValidPass@1').valid, true);
+
+  assert.equal(validateTemporaryPassword('1234567').valid, false);
+  assert.equal(validateTemporaryPassword('a'.repeat(21)).valid, false);
+  assert.equal(validateTemporaryPassword('simple12').valid, true);
+  assert.equal(validateTemporaryPassword('a'.repeat(20)).valid, true);
+
+  // 2. Admin login & email capture stub
+  const adminRow = db.getUserByUsername('admin');
+  const adminTotp = (adminRow && adminRow.totp_enabled && adminRow.totp_secret) ? generateTotp(adminRow.totp_secret) : undefined;
+  const adminLogin = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: 'admin', password: 'Admin@123', totpCode: adminTotp },
+  });
+  const adminToken = adminLogin.body.token;
+
+  const sentEmails = [];
+  let shouldFailEmail = false;
+  setCredentialEmailSender(async (mail) => {
+    if (shouldFailEmail) throw new Error('Outlook session expired');
+    sentEmails.push(mail);
+    return true;
+  });
+
+  try {
+    const uname = 'pwtest_' + Date.now();
+    const userEmail = `${uname}@assertion.cloud`;
+
+    // 3. Reject temp passwords < 8 or > 20 chars
+    const shortTempRes = await simulateRequest('/api/users', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { username: uname, name: 'PW Test', email: userEmail, role: 'DUTY_ENGINEER', password: '1234567' },
+    });
+    assert.equal(shortTempRes.status, 400);
+
+    const longTempRes = await simulateRequest('/api/users', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { username: uname, name: 'PW Test', email: userEmail, role: 'DUTY_ENGINEER', password: 'x'.repeat(21) },
+    });
+    assert.equal(longTempRes.status, 400);
+
+    // 4. Accept simple 8-20 char temp password and deliver welcome email with username + password
+    const simpleTemp = 'simple12';
+    const createOk = await simulateRequest('/api/users', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}`, host: 'watchdesk.test:3000' },
+      body: { username: uname, name: 'PW Test', email: userEmail, role: 'DUTY_ENGINEER', password: simpleTemp },
+    });
+    assert.equal(createOk.status, 201);
+    assert.equal(createOk.body.emailSent, true);
+    assert.equal(sentEmails.length, 1);
+    assert.equal(sentEmails[0].to, userEmail);
+    assert.ok(sentEmails[0].body.includes(uname));
+    assert.ok(sentEmails[0].body.includes(simpleTemp));
+    assert.ok(sentEmails[0].body.includes('http://watchdesk.test:3000'));
+
+    const createdUserId = createOk.body.id;
+
+    // 5. Login with temp password and attempt weak permanent password -> rejected with 400
+    const loginRes = await simulateRequest('/api/auth/login', {
+      method: 'POST',
+      body: { username: uname, password: simpleTemp },
+    });
+    assert.equal(loginRes.status, 200);
+    const userToken = loginRes.body.token;
+
+    const weakChange = await simulateRequest('/api/auth/change-password', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${userToken}` },
+      body: { newPassword: 'weakpassword' },
+    });
+    assert.equal(weakChange.status, 400);
+
+    const strongChange = await simulateRequest('/api/auth/change-password', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${userToken}` },
+      body: { newPassword: 'StrongUser#2026' },
+    });
+    assert.equal(strongChange.status, 200);
+
+    // 6. Forgot password also enforces strong password
+    const weakForgot = await simulateRequest('/api/auth/forgot-password', {
+      method: 'POST',
+      body: { username: uname, email: userEmail, newPassword: 'onlylowercase123' },
+    });
+    assert.equal(weakForgot.status, 400);
+
+    // 7. Admin reset-password validates 8-20 chars and emails reset credentials; failure still succeeds with warning
+    const badReset = await simulateRequest(`/api/users/${createdUserId}/reset-password`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { tempPassword: 'short' },
+    });
+    assert.equal(badReset.status, 400);
+
+    sentEmails.length = 0;
+    const okReset = await simulateRequest(`/api/users/${createdUserId}/reset-password`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { tempPassword: 'resetpass9' },
+    });
+    assert.equal(okReset.status, 200);
+    assert.equal(okReset.body.emailSent, true);
+    assert.equal(sentEmails.length, 1);
+    assert.ok(sentEmails[0].body.includes('resetpass9'));
+
+    shouldFailEmail = true;
+    const uname2 = 'pwfail_' + Date.now();
+    const failEmailCreate = await simulateRequest('/api/users', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { username: uname2, name: 'Fail Email', email: `${uname2}@assertion.cloud`, role: 'ADMIN', password: 'temppass8' },
+    });
+    assert.equal(failEmailCreate.status, 201);
+    assert.equal(failEmailCreate.body.emailSent, false);
+    assert.match(failEmailCreate.body.emailWarning, /Outlook session expired/);
+  } finally {
+    setCredentialEmailSender(async () => true);
+  }
+});
+
+test('clean handover worker shutdown waits for active run, cancels OTP polls, and refreshes Outlook tabs hourly', async () => {
+  const vm = require('node:vm');
+  const { createRequire } = require('node:module');
+
+  // 1. Worker stopWorker() wakes sleeping runLoop, cancels pending OTP polls, awaits activeRunPromise BEFORE closeBrowser()
+  const events = [];
+  const workerPath = path.join(__dirname, '..', 'src', 'server', 'automationWorker.js');
+  const realWorkerReq = createRequire(workerPath);
+  const wMocks = {
+    '../logger': new Proxy({}, { get: () => () => { } }),
+    '../networkMonitor': { isInternetAvailable: async () => true },
+    '../alarmPlayer': { triggerFullAlarm: async () => { }, stopAlarm() { } },
+    '../browserSession': { closeBrowser: async () => { events.push('closeBrowser'); }, setActiveSessionUser() { } },
+    './broadcaster': { updateStatus() { }, clearFrames() { } },
+    '../portalChecker': { checkMultiplePortalIncidents: async () => [] },
+    '../emailMonitor': {
+      getEmailIncidentKeys: realWorkerReq('../emailMonitor').getEmailIncidentKeys,
+      checkMultipleIncidentEmails: async () => [],
+      cancelPendingOtpPolls: () => { events.push('cancelPendingOtpPolls'); },
+    },
+    '../teamsNotifier': {
+      formatStatusMessage: realWorkerReq('../teamsNotifier').formatStatusMessage,
+      sendTeamsMessages: async () => true,
+    },
+    '../config': {
+      getSettings: () => ({
+        clients: [],
+        shiftDurationHours: 8,
+      }),
+      getClientById: () => null,
+      normalizeClientSelection: realWorkerReq('../config').normalizeClientSelection,
+    },
+  };
+  const wCtx = vm.createContext({
+    require: (id) => wMocks[id] || realWorkerReq(id),
+    module: { exports: {} },
+    exports: {},
+    process, console, Date, Set, Map, Promise, setTimeout, clearTimeout,
+  });
+  wCtx.exports = wCtx.module.exports;
+  vm.runInContext(fs.readFileSync(workerPath, 'utf8'), wCtx);
+  const worker = new wCtx.module.exports.AutomationWorker();
+  const runPromise = worker.startWorker({ durationHours: 8 });
+  await new Promise((r) => setTimeout(r, 40));
+  await worker.stopWorker();
+  await runPromise;
+  assert.deepEqual(events, ['cancelPendingOtpPolls', 'closeBrowser']);
+
+  // 2. emailMonitor periodic Outlook tab refresh + cancelPendingOtpPolls
+  const emPath = path.join(__dirname, '..', 'src', 'emailMonitor.js');
+  const realEmReq = createRequire(emPath);
+  let reloads = 0;
+  const fakePage = {
+    url: () => 'https://outlook.cloud.microsoft/mail/',
+    reload: async () => { reloads += 1; },
+  };
+  const emCtx = vm.createContext({
+    require: (id) => {
+      if (id === './browserSession') {
+        return {
+          getOutlookPage: async () => fakePage,
+          getOutlookMonitorPage: async () => fakePage,
+          getOtpOutlookPage: async () => fakePage,
+          newPage: async () => fakePage,
+        };
+      }
+      if (id === './logger') return new Proxy({}, { get: () => () => { } });
+      return realEmReq(id);
+    },
+    module: { exports: {} },
+    exports: {},
+    process, console, Date, Set, Map, Promise, setTimeout, clearTimeout,
+  });
+  emCtx.exports = emCtx.module.exports;
+  vm.runInContext(fs.readFileSync(emPath, 'utf8') + '\nglobalThis.maybeRefreshOutlookTab = maybeRefreshOutlookTab;', emCtx);
+  await emCtx.maybeRefreshOutlookTab(fakePage);
+  assert.equal(reloads, 0);
+  fakePage._lastReloadAt = Date.now() - 61 * 60 * 1000;
+  await emCtx.maybeRefreshOutlookTab(fakePage);
+  assert.equal(reloads, 1);
+
+  const otpPromise = emCtx.module.exports.requestOtpFromMailbox('poc_mt@assertion.cloud', Date.now(), 60);
+  emCtx.module.exports.cancelPendingOtpPolls();
+  assert.equal(await otpPromise, null);
+});
+
+test('per-engineer Microsoft isolation, mandatory 2FA + Microsoft gates, and SMTP + Graph fallback', async () => {
+  const { sendSystemEmail, setMailTransports } = require('../src/mailService');
+  const { getSettings, updateSettings } = require('../src/config');
+
+  // 1. Per-engineer isolated session dirs
+  const dir1 = getEngineerSessionDir('engineer1');
+  const dir2 = getEngineerSessionDir('engineer2');
+  assert.notEqual(dir1, dir2);
+  assert.ok(dir1.startsWith(TEST_SESSIONS_DIR));
+  assert.ok(dir2.startsWith(TEST_SESSIONS_DIR));
+  setActiveSessionUser('Engineer1');
+  assert.equal(getActiveSessionUser(), 'engineer1');
+  setActiveSessionUser(null);
+  assert.equal(getActiveSessionUser(), null);
+
+  // 2. Mandatory 2FA + Microsoft gates on BOTH startShift & acceptHandover
+  const memDb = new AutomationDb(':memory:');
+  const hm = new HandoverManager(memDb);
+  hm.setAutomationHooks({ start: () => { }, stop: async () => { } });
+  const freshEng1 = memDb.getUserByUsername('engineer1');
+  assert.throws(() => hm.startShift(freshEng1, { durationHours: 8 }), /Authenticator \(2FA\) is mandatory/i);
+
+  memDb.enableTotp(freshEng1.id, 'JBSWY3DPEHPK3PXP');
+  assert.throws(() => hm.startShift(memDb.getUserByUsername('engineer1'), { durationHours: 8 }), /Microsoft account.*mandatory/i);
+
+  const readyEng1 = makeEngineerReady(memDb, 'engineer1');
+  hm.startShift(readyEng1, { durationHours: 8 });
+  const freshEng2 = memDb.getUserByUsername('engineer2');
+  hm.requestHandover(readyEng1, freshEng2, { durationHours: 8 });
+
+  // Incoming Engineer B without 2FA must be rejected
+  await assert.rejects(() => hm.acceptHandover(freshEng2), /Authenticator \(2FA\) is mandatory/i);
+  // Incoming Engineer B with 2FA but without Microsoft must be rejected
+  memDb.enableTotp(freshEng2.id, 'JBSWY3DPEHPK3PXP');
+  await assert.rejects(() => hm.acceptHandover(memDb.getUserByUsername('engineer2')), /Microsoft account.*mandatory/i);
+  // Once both are ready, handover succeeds
+  const readyEng2 = makeEngineerReady(memDb, 'engineer2');
+  const handedOver = await hm.acceptHandover(readyEng2);
+  assert.equal(handedOver.dutyEngineer.username, 'engineer2');
+  hm.clearTimers();
+  memDb.close();
+
+  // 3. SMTP primary -> Graph fallback in mailService
+  const calls = [];
+  setMailTransports({
+    smtp: async (msg) => {
+      calls.push({ channel: 'smtp', to: msg.to, host: msg.host });
+      return { messageId: 'smtp-1' };
+    },
+    graph: async (msg) => {
+      calls.push({ channel: 'graph', to: msg.to, tenant: msg.tenantId });
+      return { messageId: 'graph-1' };
+    },
+  });
+
+  try {
+    const resPrimary = await sendSystemEmail(
+      { to: 'user@company.com', subject: 'Creds', body: 'Hello' },
+      { smtpHost: 'smtp.office365.com', smtpPort: 587, smtpUser: 'noreply@company.com', smtpPass: 'sec', smtpFrom: 'noreply@company.com', graphTenantId: 't1', graphClientId: 'c1', graphClientSecret: 's1', graphSenderEmail: 'noreply@company.com' }
+    );
+    assert.equal(resPrimary.channel, 'smtp');
+    assert.equal(calls.length, 1);
+
+    // Force SMTP failure -> automatic fallback to Graph API
+    calls.length = 0;
+    setMailTransports({
+      smtp: async () => { throw new Error('SMTP connection timed out'); },
+      graph: async (msg) => { calls.push({ channel: 'graph', to: msg.to }); return { ok: true }; },
+    });
+    const resFallback = await sendSystemEmail(
+      { to: 'user@company.com', subject: 'Creds', body: 'Hello' },
+      { smtpHost: 'smtp.office365.com', smtpPort: 587, smtpUser: 'noreply@company.com', smtpPass: 'sec', graphTenantId: 't1', graphClientId: 'c1', graphClientSecret: 's1', graphSenderEmail: 'noreply@company.com' }
+    );
+    assert.equal(resFallback.channel, 'graph');
+    assert.equal(calls.length, 1);
+
+    // Neither configured -> clear error
+    await assert.rejects(() => sendSystemEmail({ to: 'user@company.com', subject: 'x', body: 'y' }, { smtpHost: '', graphTenantId: '', graphClientId: '', graphClientSecret: '', graphSenderEmail: '' }), /configured in System Settings/i);
+  } finally {
+    setMailTransports(null);
+  }
+
+  // 4. GET /api/settings hides secrets, PUT preserves saved password when blank, POST /api/settings/test-email works for Admin
+  const origSettings = getSettings();
+  const db = getDb();
+  const admin = db.getUserByUsername('admin');
+  const eng = db.getUserByUsername('engineer1');
+  const adminToken = createToken({ id: admin.id, username: admin.username, role: 'ADMIN' }, 3600);
+  const engToken = createToken({ id: eng.id, username: eng.username, role: 'DUTY_ENGINEER' }, 3600);
+
+  try {
+    const putRes = await simulateRequest('/api/settings', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {
+        smtpHost: 'smtp.office365.com',
+        smtpPort: 587,
+        smtpUser: 'noreply@assertion.cloud',
+        smtpPass: 'SuperSecretSmtpPass!',
+        smtpFrom: 'noreply@assertion.cloud',
+        graphTenantId: 'tenant-123',
+        graphClientId: 'client-456',
+        graphClientSecret: 'SuperSecretGraph!',
+        graphSenderEmail: 'noreply@assertion.cloud',
+      },
+    });
+    assert.equal(putRes.status, 200);
+    assert.equal(putRes.body.settings.smtpPass, undefined);
+    assert.equal(putRes.body.settings.graphClientSecret, undefined);
+    assert.equal(putRes.body.settings.smtpPassConfigured, true);
+    assert.equal(putRes.body.settings.graphClientSecretConfigured, true);
+
+    const engGet = await simulateRequest('/api/settings', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${engToken}` },
+    });
+    assert.equal(engGet.status, 200);
+    assert.equal(engGet.body.settings.smtpPass, undefined);
+    assert.equal(engGet.body.settings.graphClientSecret, undefined);
+    assert.equal(engGet.body.settings.smtpUser, '');
+    assert.equal(engGet.body.settings.smtpPassConfigured, false);
+
+    // Duty Engineer rejected on /api/settings/test-email
+    const engTestMail = await simulateRequest('/api/settings/test-email', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${engToken}` },
+      body: { to: 'eng@assertion.cloud' },
+    });
+    assert.equal(engTestMail.status, 403);
+
+    // Admin allowed on /api/settings/test-email
+    const admTestMail = await simulateRequest('/api/settings/test-email', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { to: 'eng@assertion.cloud' },
+    });
+    assert.equal(admTestMail.status, 200);
+  } finally {
+    updateSettings(origSettings, admin.id);
+    assert.ok(hasSavedSessionFiles('engineer1'));
+  }
+});
+
+test('abort signal stops in-flight portal check and OTP polling immediately without starting retry attempt 2', async () => {
+  const vm = require('node:vm');
+  const { createRequire } = require('node:module');
+
+  const portalPath = path.join(__dirname, '..', 'src', 'portalChecker.js');
+  const realPortalReq = createRequire(portalPath);
+
+  let contextCreateCount = 0;
+  let contextCloseCount = 0;
+  let otpSignals = [];
+  const ac = new AbortController();
+
+  const fakePage = {
+    url: () => 'https://portal.assertion.cloud/session/signin',
+    goto: async () => { },
+    evaluate: async () => { },
+    waitForTimeout: async () => { },
+    waitForLoadState: async () => { },
+    waitForURL: async () => { },
+    screenshot: async () => Buffer.from(''),
+    locator: () => {
+      const loc = {
+        first: () => loc,
+        waitFor: async () => { },
+        fill: async () => { },
+        click: async () => { },
+      };
+      return loc;
+    },
+  };
+
+  const pMocks = {
+    './logger': new Proxy({}, { get: () => () => { } }),
+    './config': {
+      getSettings: () => ({
+        clients: [{
+          id: 'mt',
+          name: 'MT',
+          supported: true,
+          config: {
+            portalUrl: 'https://portal.assertion.cloud/session/signin',
+            portalLoginEmail: 'poc_mt@assertion.cloud',
+          },
+        }],
+      }),
+    },
+    './browserSession': {
+      createIsolatedPortalContext: async () => {
+        contextCreateCount += 1;
+        return {
+          newPage: async () => fakePage,
+          close: async () => { contextCloseCount += 1; },
+        };
+      },
+    },
+    './emailMonitor': {
+      requestOtpFromMailbox: (_email, _afterMs, _waitSec, opts = {}) => new Promise((resolve) => {
+        otpSignals.push(opts.signal);
+        opts.signal?.addEventListener('abort', () => resolve(null), { once: true });
+      }),
+    },
+  };
+
+  const pCtx = vm.createContext({
+    require: (id) => pMocks[id] || realPortalReq(id),
+    module: { exports: {} },
+    exports: {},
+    process, console, Date, Set, Map, Promise, setTimeout, clearTimeout, AbortController,
+  });
+  pCtx.exports = pCtx.module.exports;
+  vm.runInContext(fs.readFileSync(portalPath, 'utf8'), pCtx);
+
+  const checkPromise = pCtx.module.exports.checkPortalIncidents(5, 2, 'poc_mt@assertion.cloud', { signal: ac.signal });
+  await new Promise((r) => setTimeout(r, 30));
+  ac.abort();
+
+  await assert.rejects(() => checkPromise, /cancelled/i);
+  assert.equal(contextCreateCount, 1, 'Retry attempt 2 must NEVER start after abort');
+  assert.ok(contextCloseCount >= 1, 'Isolated portal context must be closed on abort');
+  assert.equal(otpSignals[0]?.aborted, true);
+
+  // Verify /alarm.wav honors Safari HTTP Range probes (206 Partial Content)
+  const rangeRes = await simulateRequest('/alarm.wav', {
+    method: 'GET',
+    headers: { range: 'bytes=0-1' },
+  });
+  assert.equal(rangeRes.status, 206);
+  assert.equal(rangeRes.headers['Accept-Ranges'], 'bytes');
+  assert.match(String(rangeRes.headers['Content-Range']), /^bytes 0-1\/\d+$/);
+});

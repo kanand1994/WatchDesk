@@ -1,0 +1,26 @@
+[Unit]
+Description=Watch Desk 24x7 Incident Monitoring Control Plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=watchdesk
+Group=watchdesk
+WorkingDirectory=/opt/watch-desk
+EnvironmentFile=/opt/watch-desk/.env
+Environment=NODE_ENV=production
+Environment=HEADLESS=true
+Environment=TZ=Asia/Kolkata
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/watch-desk/.playwright-browsers
+ExecStart=/usr/bin/node /opt/watch-desk/src/server/apiServer.js
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=watch-desk
+
+[Install]
+WantedBy=multi-user.target

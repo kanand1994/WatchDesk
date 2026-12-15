@@ -1,0 +1,3083 @@
+'use strict';
+
+// ── State ────────────────────────────────────────────────────────────────────
+let currentUser = null;
+let authToken = localStorage.getItem('incident_auth_token');
+let eventSource = null;
+let autoScroll = true;
+let isAudioPlaying = false;
+let latestStatus = null;
+let shownIncomingHandoverId = null;
+let shownResultNotifId = null;
+let shownOverlapPromptKey = null;
+let originalSettings = null;
+let currentSettings = null;
+let currentWeekOffset = 0;
+let cachedActiveEngineers = [];
+const framesByTarget = new Map();
+let shiftTargetPicker = null;
+let handoverTargetPicker = null;
+
+const alarmAudio = document.getElementById('alarmAudio');
+if (alarmAudio) alarmAudio.volume = 0.45;
+
+function clampAlarmVolume(val, fallback = 45) {
+  const n = parseInt(val, 10);
+  if (isNaN(n)) return fallback;
+  return Math.min(100, Math.max(15, n));
+}
+
+function getMyAlarmVolume() {
+  return clampAlarmVolume(currentUser?.alarmVolumePercent, 45);
+}
+
+function syncBuzzerVolumeUi(vol) {
+  const v = clampAlarmVolume(vol, 45);
+  if (alarmAudio) alarmAudio.volume = v / 100;
+  const slider = document.getElementById('engineerVolumeSlider');
+  const readout = document.getElementById('engineerVolumeReadout');
+  const headerTag = document.getElementById('headerVolTag');
+  const metricTag = document.getElementById('metricBuzzerTag');
+  const metricSub = document.getElementById('metricBuzzerSub');
+  const enableBtn = document.getElementById('enableAudioBtn');
+  if (slider) slider.value = v;
+  if (readout) readout.textContent = `${v}%`;
+  if (headerTag) headerTag.textContent = `${v}%`;
+  if (metricTag) metricTag.textContent = `Buzzer ${v}%`;
+  if (metricSub) metricSub.textContent = `Calibrated at ${v}% personal volume`;
+  if (enableBtn) enableBtn.title = `Arm & test audio buzzer at ${v}% volume`;
+  const audioBadge = document.getElementById('engSettingAudioBadge');
+  if (audioBadge) audioBadge.textContent = `${v}% • ${isSoundArmed ? 'Armed' : 'Standby'}`;
+}
+
+// ── Clock ────────────────────────────────────────────────────────────────────
+function updateClock() {
+  const clockEl = document.getElementById('istClock');
+  if (clockEl) {
+    clockEl.textContent = new Date().toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true,
+    }) + ' IST';
+  }
+}
+setInterval(updateClock, 1000);
+updateClock();
+
+// ── API Fetch Helper ─────────────────────────────────────────────────────────
+async function apiRequest(endpoint, method = 'GET', body = null) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+
+  const res = await fetch(endpoint, {
+    method,
+    headers,
+    body: body ? JSON.stringify(body) : null,
+  });
+
+  const data = await res.json().catch(() => ({}));
+  const isCredentialEndpoint =
+    endpoint === '/api/auth/login' ||
+    endpoint === '/api/auth/forgot-password' ||
+    endpoint === '/api/auth/totp/disable';
+
+  if (!res.ok) {
+    if (res.status === 401 && authToken && !isCredentialEndpoint) {
+      handleLogout();
+    }
+    throw new Error(data.error || `HTTP error ${res.status}`);
+  }
+  return data;
+}
+
+// ── Auth Handling ────────────────────────────────────────────────────────────
+const DEFAULT_LOGIN_BTN_HTML = `
+  <span>Authenticate & Enter Console</span>
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+    <polyline points="9 18 15 12 9 6"></polyline>
+  </svg>
+`;
+
+function resetLoginTotpStep() {
+  const totpGroup = document.getElementById('totpLoginGroup');
+  const totpInput = document.getElementById('totpCode');
+  const submitBtn = document.getElementById('loginSubmitBtn');
+  if (totpGroup) totpGroup.classList.add('hidden');
+  if (totpInput) totpInput.value = '';
+  if (submitBtn) submitBtn.innerHTML = DEFAULT_LOGIN_BTN_HTML;
+}
+
+function resetLoginForm() {
+  const form = document.getElementById('loginForm');
+  if (form) form.reset();
+  const userEl = document.getElementById('username');
+  const passEl = document.getElementById('password');
+  const errEl = document.getElementById('loginError');
+  if (userEl) userEl.value = '';
+  if (passEl) passEl.value = '';
+  if (errEl) {
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+  resetLoginTotpStep();
+}
+
+async function initAuth() {
+  if (!authToken) {
+    showLoginModal();
+    return;
+  }
+
+  try {
+    const data = await apiRequest('/api/auth/me');
+    currentUser = data.user;
+    onAuthenticated();
+  } catch (_) {
+    localStorage.removeItem('incident_auth_token');
+    authToken = null;
+    currentUser = null;
+    showLoginModal();
+  }
+}
+
+function showLoginModal() {
+  resetLoginForm();
+  document.getElementById('loginModal').classList.remove('hidden');
+  document.getElementById('appContainer').classList.add('hidden');
+  document.getElementById('username')?.focus();
+}
+
+function update2faHeaderButton() {
+  if (!currentUser) return;
+  const enabled = Boolean(currentUser.totpEnabled);
+  const adminBadge = document.getElementById('adminSetting2faBadge');
+  const engBadge = document.getElementById('engSetting2faBadge');
+  if (adminBadge) {
+    adminBadge.textContent = enabled ? 'Enabled' : 'Not Setup';
+    adminBadge.className = `badge ${enabled ? 'badge-ok' : 'badge-idle'}`;
+  }
+  if (engBadge) {
+    engBadge.textContent = enabled ? '2FA Armed' : 'Setup Pending';
+    engBadge.className = `badge ${enabled ? 'badge-ok' : 'badge-warning'}`;
+  }
+}
+
+function onAuthenticated() {
+  document.getElementById('loginModal').classList.add('hidden');
+  document.getElementById('appContainer').classList.remove('hidden');
+
+  const displayName = (currentUser.name || currentUser.username || 'Operator').trim();
+  const shortName = displayName.split(/\s+/)[0] || displayName;
+  document.getElementById('headerUserName').textContent = shortName;
+  document.getElementById('headerUserRole').textContent = currentUser.role;
+  const railUser = document.querySelector('.rail-user');
+  if (railUser) railUser.title = `${displayName} (${currentUser.role})`;
+
+  const avatar = document.getElementById('userAvatar');
+  if (avatar) avatar.textContent = displayName.charAt(0).toUpperCase();
+
+  // Toggle admin-only elements
+  document.querySelectorAll('.admin-only').forEach((el) => {
+    if (currentUser.role === 'ADMIN') {
+      el.classList.remove('hidden');
+    } else {
+      el.classList.add('hidden');
+    }
+  });
+
+  // Toggle engineer-only elements BEFORE computing conditional banners like readiness
+  document.querySelectorAll('.engineer-only').forEach((el) => {
+    if (currentUser.role === 'ADMIN') {
+      el.classList.add('hidden');
+    } else {
+      el.classList.remove('hidden');
+    }
+  });
+
+  update2faHeaderButton();
+  updateReadinessUI();
+
+  if (currentUser.role === 'ADMIN') {
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
+    switchTab('adminDashboardTab');
+  } else {
+    syncBuzzerVolumeUi(getMyAlarmVolume());
+    initTargetPickers();
+    loadOperationalSettingsForEngineer();
+    initEventStream();
+    switchTab('liveTab');
+    updateOncallHeaderButton();
+    checkHandoverNotifications();
+  }
+
+  loadUsersForSelects();
+  loadWeeklyShifts();
+}
+
+function updateReadinessUI() {
+  const banner = document.getElementById('engineerReadinessBanner');
+  if (!currentUser || currentUser.role !== 'DUTY_ENGINEER') {
+    banner?.classList.add('hidden');
+    return;
+  }
+  const has2fa = Boolean(currentUser.totpEnabled);
+  const hasMs = Boolean(currentUser.microsoftConnected);
+
+  const msBtn = document.getElementById('openMicrosoftConnectBtn');
+  const msBtnText = document.getElementById('headerMsConnectText');
+  const engMsBadge = document.getElementById('engSettingMsBadge');
+  const msSubStatus = document.getElementById('msSubpageStatusText');
+  const msSubEmail = document.getElementById('msSubpageEmailText');
+  if (engMsBadge) {
+    engMsBadge.textContent = hasMs ? 'Connected' : 'Connection Required';
+    engMsBadge.className = `badge ${hasMs ? 'badge-ok' : 'badge-warning'}`;
+  }
+  if (msSubStatus) msSubStatus.textContent = hasMs ? 'Connected' : 'Not Connected';
+  if (msSubEmail) msSubEmail.textContent = currentUser.microsoftEmail || '—';
+
+  if (msBtn && msBtnText) {
+    if (hasMs) {
+      msBtnText.textContent = 'Reconnect / Manage Microsoft';
+      msBtn.classList.add('btn-success');
+      msBtn.classList.remove('btn-warning');
+      msBtn.title = currentUser.microsoftEmail
+        ? `Connected as ${currentUser.microsoftEmail}`
+        : 'Microsoft Outlook & Teams connected';
+    } else {
+      msBtnText.textContent = 'Connect Microsoft';
+      msBtn.classList.remove('btn-success');
+      msBtn.classList.add('btn-warning');
+      msBtn.title = 'Connect your personal Microsoft Outlook Web & Teams account';
+    }
+  }
+
+  const badge2fa = document.getElementById('readiness2faBadge');
+  const badgeMs = document.getElementById('readinessMsBadge');
+  if (badge2fa) {
+    badge2fa.textContent = has2fa ? '2FA: Ready' : '2FA: Required';
+    badge2fa.classList.toggle('tag-ok', has2fa);
+  }
+  if (badgeMs) {
+    badgeMs.textContent = hasMs
+      ? `Microsoft: Connected${currentUser.microsoftEmail ? ` (${currentUser.microsoftEmail})` : ''}`
+      : 'Microsoft: Connection Required';
+    badgeMs.classList.toggle('tag-ok', hasMs);
+  }
+  if (banner) {
+    banner.classList.toggle('hidden', has2fa && hasMs);
+  }
+
+  const handoverAlert = document.getElementById('handoverReadinessAlert');
+  const handoverText = document.getElementById('handoverReadinessText');
+  if (handoverAlert && handoverText) {
+    const missing = [];
+    if (!has2fa) missing.push('Microsoft Authenticator (2FA)');
+    if (!hasMs) missing.push('Microsoft Outlook & Teams login');
+    if (missing.length > 0) {
+      handoverText.textContent = `Mandatory prerequisite missing: ${missing.join(' and ')}. Complete setup before accepting handover.`;
+      handoverAlert.classList.remove('hidden');
+    } else {
+      handoverAlert.classList.add('hidden');
+    }
+  }
+}
+
+function updateOncallHeaderButton() {
+  if (!currentUser || currentUser.role !== 'DUTY_ENGINEER') return;
+  const armed = Boolean(currentUser.oncallConfigured || currentUser.oncallWebhookUrl);
+  const badge = document.getElementById('engSettingOncallBadge');
+  if (badge) {
+    badge.textContent = armed ? 'Configured' : 'Not Set';
+    badge.className = `badge ${armed ? 'badge-ok' : 'badge-warning'}`;
+  }
+}
+
+function handleLogout() {
+  stopMicrosoftConnectPolling(true);
+  localStorage.removeItem('incident_auth_token');
+  authToken = null;
+  currentUser = null;
+  latestStatus = null;
+  shownIncomingHandoverId = null;
+  shownResultNotifId = null;
+  shownOverlapPromptKey = null;
+  originalSettings = null;
+  currentSettings = null;
+  framesByTarget.clear();
+  if (eventSource) {
+    eventSource.close();
+    eventSource = null;
+  }
+  stopBuzzer();
+  clearClientDisconnectGuard();
+  resetSoundButtonUI();
+  document.querySelectorAll('.modal-overlay').forEach((m) => {
+    if (m.id !== 'loginModal') m.classList.add('hidden');
+  });
+  showLoginModal();
+}
+
+document.getElementById('logoutBtn')?.addEventListener('click', handleLogout);
+
+// Reset 2FA step if operator changes username or password during login
+['username', 'password'].forEach((fieldId) => {
+  document.getElementById(fieldId)?.addEventListener('input', () => {
+    const totpGroup = document.getElementById('totpLoginGroup');
+    const errorEl = document.getElementById('loginError');
+    if (errorEl) errorEl.classList.add('hidden');
+    if (totpGroup && !totpGroup.classList.contains('hidden')) {
+      resetLoginTotpStep();
+    }
+  });
+});
+
+// ── Login Form (Supports Password + Microsoft Authenticator 2FA) ─────────────
+document.getElementById('loginForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const username = document.getElementById('username').value.trim();
+  const password = document.getElementById('password').value;
+  const totpInput = document.getElementById('totpCode');
+  const totpGroup = document.getElementById('totpLoginGroup');
+  const submitBtn = document.getElementById('loginSubmitBtn');
+  const errorEl = document.getElementById('loginError');
+  errorEl.classList.add('hidden');
+
+  const isTotpStep = Boolean(totpGroup && !totpGroup.classList.contains('hidden'));
+  if (!isTotpStep && totpInput) {
+    totpInput.value = '';
+  }
+  const totpCode = isTotpStep ? (totpInput?.value?.trim() || '') : '';
+
+  try {
+    const data = await apiRequest('/api/auth/login', 'POST', { username, password, totpCode });
+
+    // Step 2: Microsoft Authenticator code required
+    if (data.totpRequired) {
+      if (totpInput) totpInput.value = '';
+      totpGroup.classList.remove('hidden');
+      totpInput?.focus();
+      if (submitBtn) submitBtn.textContent = 'Verify Authenticator & Enter Console';
+      return;
+    }
+
+    authToken = data.token;
+    localStorage.setItem('incident_auth_token', authToken);
+    currentUser = data.user;
+    resetLoginForm();
+
+    // Check if first-time login requires setting a new permanent password
+    if (data.mustChangePassword) {
+      document.getElementById('loginModal').classList.add('hidden');
+      document.getElementById('firstLoginModal').classList.remove('hidden');
+      return;
+    }
+
+    onAuthenticated();
+  } catch (err) {
+    errorEl.textContent = err.message;
+    errorEl.classList.remove('hidden');
+    if (isTotpStep && totpInput) {
+      totpInput.value = '';
+      totpInput.focus();
+    }
+  }
+});
+
+// ── Password Policy Helpers ──────────────────────────────────────────────────
+function validateStrongPasswordClient(pw) {
+  if (!pw || pw.length < 8) {
+    return 'Password must be at least 8 characters and include at least 1 uppercase letter, 1 lowercase letter, 1 number, and 1 special symbol.';
+  }
+  if (!/[A-Z]/.test(pw) || !/[a-z]/.test(pw) || !/[0-9]/.test(pw) || !/[^A-Za-z0-9\s]/.test(pw)) {
+    return 'Password must include at least 1 uppercase letter, 1 lowercase letter, 1 number, and 1 special symbol.';
+  }
+  return null;
+}
+
+function validateTempPasswordClient(pw) {
+  if (!pw || pw.length < 8 || pw.length > 20) {
+    return 'Temporary password must be between 8 and 20 characters.';
+  }
+  return null;
+}
+
+// ── First-Time Login Password Reset ──────────────────────────────────────────
+document.getElementById('firstLoginForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const newPass = document.getElementById('firstNewPassword').value;
+  const confirmPass = document.getElementById('firstConfirmPassword').value;
+  const errEl = document.getElementById('firstLoginError');
+  errEl.classList.add('hidden');
+
+  if (newPass !== confirmPass) {
+    errEl.textContent = 'Passwords do not match.';
+    errEl.classList.remove('hidden');
+    return;
+  }
+  const pwErr = validateStrongPasswordClient(newPass);
+  if (pwErr) {
+    errEl.textContent = pwErr;
+    errEl.classList.remove('hidden');
+    return;
+  }
+
+  try {
+    await apiRequest('/api/auth/change-password', 'POST', { newPassword: newPass });
+    document.getElementById('firstLoginModal').classList.add('hidden');
+    alert('Permanent password saved successfully! Welcome to the Watch Desk console.');
+    onAuthenticated();
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove('hidden');
+  }
+});
+
+// ── Forgot Password Modal ────────────────────────────────────────────────────
+document.getElementById('openForgotPasswordLink')?.addEventListener('click', (e) => {
+  e.preventDefault();
+  document.getElementById('forgotPasswordModal').classList.remove('hidden');
+});
+
+document.getElementById('forgotPasswordForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const username = document.getElementById('forgotUsername').value.trim();
+  const email = document.getElementById('forgotEmail').value.trim();
+  const totpCode = document.getElementById('forgotTotp').value.trim();
+  const newPassword = document.getElementById('forgotNewPassword').value;
+  const errEl = document.getElementById('forgotPasswordError');
+  errEl.classList.add('hidden');
+
+  const pwErr = validateStrongPasswordClient(newPassword);
+  if (pwErr) {
+    errEl.textContent = pwErr;
+    errEl.classList.remove('hidden');
+    return;
+  }
+
+  try {
+    const data = await apiRequest('/api/auth/forgot-password', 'POST', { username, email, totpCode, newPassword });
+    alert(data.message || 'Password reset successfully. You may now log in.');
+    document.getElementById('forgotPasswordModal').classList.add('hidden');
+    document.getElementById('forgotPasswordForm').reset();
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove('hidden');
+  }
+});
+
+// ── Personal Grafana Cloud OnCall Setup (Per-Engineer) ───────────────────────
+function populateMyOncallForm() {
+  const input = document.getElementById('myOncallWebhookInput');
+  const errEl = document.getElementById('myOncallError');
+  const okEl = document.getElementById('myOncallSuccess');
+  if (errEl) errEl.classList.add('hidden');
+  if (okEl) okEl.classList.add('hidden');
+  if (input && currentUser) {
+    input.value = currentUser.oncallWebhookUrl || '';
+  }
+}
+
+document.getElementById('myOncallForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const webhookUrl = document.getElementById('myOncallWebhookInput').value.trim();
+  const errEl = document.getElementById('myOncallError');
+  const okEl = document.getElementById('myOncallSuccess');
+  if (errEl) errEl.classList.add('hidden');
+  if (okEl) okEl.classList.add('hidden');
+
+  try {
+    const res = await apiRequest('/api/auth/oncall', 'PUT', { oncallWebhookUrl: webhookUrl });
+    if (currentUser) {
+      currentUser.oncallWebhookUrl = res.oncallWebhookUrl;
+      currentUser.oncallConfigured = res.oncallConfigured;
+    }
+    updateOncallHeaderButton();
+    if (okEl) {
+      okEl.textContent = res.oncallConfigured
+        ? 'Personal Grafana Cloud OnCall webhook saved! Your phone will ring for alerts during your shift.'
+        : 'Personal Grafana Cloud OnCall webhook cleared.';
+      okEl.classList.remove('hidden');
+    }
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  }
+});
+
+document.getElementById('testMyOncallBtn')?.addEventListener('click', async () => {
+  const btn = document.getElementById('testMyOncallBtn');
+  const webhookUrl = document.getElementById('myOncallWebhookInput').value.trim();
+  const errEl = document.getElementById('myOncallError');
+  const okEl = document.getElementById('myOncallSuccess');
+  if (errEl) errEl.classList.add('hidden');
+  if (okEl) okEl.classList.add('hidden');
+
+  try {
+    if (btn) { btn.disabled = true; btn.textContent = 'Sending Test...'; }
+    const res = await apiRequest('/api/oncall/test', 'POST', { webhookUrl });
+    if (okEl) {
+      okEl.textContent = res.message || 'Test alert sent to Grafana Cloud OnCall!';
+      okEl.classList.remove('hidden');
+    }
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Send Test Phone Alert'; }
+  }
+});
+
+// ── Microsoft Authenticator (TOTP) Setup ─────────────────────────────────────
+async function loadTotpEnrollmentQr() {
+  const data = await apiRequest('/api/auth/totp/setup', 'POST');
+  const qrContainer = document.getElementById('totpQrContainer');
+  const keyEl = document.getElementById('totpManualKey');
+  const titleEl = document.getElementById('totpModalTitle');
+  const subEl = document.getElementById('totpModalSubtitle');
+
+  if (qrContainer) qrContainer.innerHTML = data.qrSvg;
+  if (keyEl) keyEl.textContent = data.formattedKey;
+  if (titleEl) titleEl.textContent = 'Enroll Microsoft Authenticator';
+  if (subEl) subEl.textContent = 'Scan the QR code or enter the key manually into Microsoft Authenticator.';
+
+  document.getElementById('totpActivePanel')?.classList.add('hidden');
+  document.getElementById('totpEnrollPanel')?.classList.remove('hidden');
+  document.getElementById('totpSetupError')?.classList.add('hidden');
+  document.getElementById('verifyTotpSetupForm')?.reset();
+  document.getElementById('totpSetupCode')?.focus();
+}
+
+async function renderSecurity2faView() {
+  try {
+    if (currentUser?.totpEnabled) {
+      const titleEl = document.getElementById('totpModalTitle');
+      const subEl = document.getElementById('totpModalSubtitle');
+      if (titleEl) titleEl.textContent = 'Microsoft Authenticator Active';
+      if (subEl) subEl.textContent = 'Manage your two-factor authentication enrollment.';
+      document.getElementById('totpActivePanel')?.classList.remove('hidden');
+      document.getElementById('totpEnrollPanel')?.classList.add('hidden');
+      document.getElementById('totpDisableError')?.classList.add('hidden');
+      document.getElementById('disableTotpForm')?.reset();
+      return;
+    }
+    await loadTotpEnrollmentQr();
+  } catch (err) {
+    alert(`Failed to initialize Authenticator setup: ${err.message}`);
+  }
+}
+
+document.getElementById('startTotpRotateBtn')?.addEventListener('click', async () => {
+  try {
+    await loadTotpEnrollmentQr();
+  } catch (err) {
+    alert(`Failed to load new Authenticator QR: ${err.message}`);
+  }
+});
+
+document.getElementById('disableTotpForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const password = document.getElementById('disableTotpPassword')?.value || '';
+  const errEl = document.getElementById('totpDisableError');
+  errEl?.classList.add('hidden');
+
+  try {
+    const res = await apiRequest('/api/auth/totp/disable', 'POST', { password });
+    if (currentUser) currentUser.totpEnabled = false;
+    update2faHeaderButton();
+    updateReadinessUI();
+    document.getElementById('disableTotpForm')?.reset();
+    if (currentUser?.role === 'ADMIN') loadUsersTable();
+    await renderSecurity2faView();
+    alert(res.message || 'Microsoft Authenticator disabled.');
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  }
+});
+
+document.getElementById('verifyTotpSetupForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const code = document.getElementById('totpSetupCode').value.trim();
+  const errEl = document.getElementById('totpSetupError');
+  errEl.classList.add('hidden');
+
+  try {
+    const res = await apiRequest('/api/auth/totp/verify', 'POST', { code });
+    if (currentUser) currentUser.totpEnabled = true;
+    update2faHeaderButton();
+    updateReadinessUI();
+    document.getElementById('verifyTotpSetupForm').reset();
+    if (currentUser?.role === 'ADMIN') loadUsersTable();
+    await renderSecurity2faView();
+    alert(res.message || 'Microsoft Authenticator enrolled successfully!');
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove('hidden');
+  }
+});
+
+// ── Audio Buzzer (Per-Engineer Volume 15%–100%) ──────────────────────────────
+let isSoundArmed = false;
+let audioPreviewTimer = null;
+let fallbackAudioCtx = null;
+let fallbackSirenTimer = null;
+
+function unlockWebAudioContext() {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return false;
+  if (!fallbackAudioCtx) fallbackAudioCtx = new Ctx();
+  if (fallbackAudioCtx.state === 'suspended') fallbackAudioCtx.resume().catch(() => {});
+  return true;
+}
+
+function playFallbackTone(vol, durationMs = 600) {
+  if (!unlockWebAudioContext()) return false;
+
+  const now = fallbackAudioCtx.currentTime;
+  const gain = fallbackAudioCtx.createGain();
+  gain.gain.setValueAtTime(Math.max(0.05, (vol / 100) * 0.4), now);
+  gain.connect(fallbackAudioCtx.destination);
+
+  const osc = fallbackAudioCtx.createOscillator();
+  osc.type = 'sawtooth';
+  osc.frequency.setValueAtTime(880, now);
+  osc.frequency.setValueAtTime(660, now + durationMs / 2000);
+  osc.connect(gain);
+  osc.start(now);
+  osc.stop(now + durationMs / 1000);
+  return true;
+}
+
+function stopFallbackSiren() {
+  if (fallbackSirenTimer) {
+    clearInterval(fallbackSirenTimer);
+    fallbackSirenTimer = null;
+  }
+}
+
+function setAudioButtonUI(armed, vol = getMyAlarmVolume()) {
+  const btn = document.getElementById('enableAudioBtn');
+  if (!btn) return;
+  btn.classList.toggle('active', armed);
+  btn.setAttribute('aria-pressed', armed ? 'true' : 'false');
+  btn.innerHTML = `
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+      <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+      <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+    </svg>
+    <span>${armed ? 'Sound Armed' : 'Arm Sound'}</span>
+    <span id="headerVolTag" class="vol-tag">${vol}%</span>
+  `;
+  const audioBadge = document.getElementById('engSettingAudioBadge');
+  if (audioBadge) {
+    audioBadge.textContent = `${vol}% • ${armed ? 'Armed' : 'Standby'}`;
+    audioBadge.className = `badge ${armed ? 'badge-ok' : 'badge-idle'}`;
+  }
+}
+
+function resetSoundButtonUI() {
+  isSoundArmed = false;
+  if (audioPreviewTimer) {
+    clearTimeout(audioPreviewTimer);
+    audioPreviewTimer = null;
+  }
+  stopFallbackSiren();
+  setAudioButtonUI(false, getMyAlarmVolume());
+}
+
+function initAudio({ preview = false } = {}) {
+  const vol = getMyAlarmVolume();
+  syncBuzzerVolumeUi(vol);
+  unlockWebAudioContext();
+  if (!alarmAudio) return;
+
+  if (audioPreviewTimer) {
+    clearTimeout(audioPreviewTimer);
+    audioPreviewTimer = null;
+  }
+
+  alarmAudio.volume = vol / 100;
+  try {
+    alarmAudio.currentTime = 0;
+  } catch (_) {}
+
+  const p = alarmAudio.play();
+  if (p && typeof p.then === 'function') {
+    p.then(() => {
+      isSoundArmed = true;
+      setAudioButtonUI(true, vol);
+      if (preview) {
+        audioPreviewTimer = setTimeout(() => {
+          audioPreviewTimer = null;
+          if (!isAudioPlaying) {
+            alarmAudio.pause();
+            alarmAudio.currentTime = 0;
+          }
+        }, 1200);
+      } else if (!isAudioPlaying) {
+        alarmAudio.pause();
+        alarmAudio.currentTime = 0;
+      }
+    }).catch((err) => {
+      // Fallback to Web Audio API if browser blocks or rejects WAV codec/stream
+      if (playFallbackTone(vol, preview ? 800 : 10)) {
+        isSoundArmed = true;
+        setAudioButtonUI(true, vol);
+      } else if (preview) {
+        alert(`Browser blocked audio playback: ${err?.message || 'Enable sound permissions for this site.'}`);
+      }
+    });
+  }
+}
+
+document.getElementById('engineerVolumeSlider')?.addEventListener('input', (e) => {
+  const vol = clampAlarmVolume(e.target.value, 45);
+  syncBuzzerVolumeUi(vol);
+});
+
+document.getElementById('engineerVolumeSlider')?.addEventListener('change', async (e) => {
+  const vol = clampAlarmVolume(e.target.value, 45);
+  syncBuzzerVolumeUi(vol);
+  try {
+    const res = await apiRequest('/api/auth/alarm-volume', 'PUT', { alarmVolumePercent: vol });
+    if (currentUser) currentUser.alarmVolumePercent = res.alarmVolumePercent;
+    syncBuzzerVolumeUi(res.alarmVolumePercent);
+  } catch (err) {
+    alert(`Failed to save buzzer volume: ${err.message}`);
+  }
+});
+
+document.getElementById('enableAudioBtn')?.addEventListener('click', () => {
+  // Always unlock audio + play a single calibration beep and keep Sound Armed active
+  initAudio({ preview: true });
+});
+
+function isAssignedDutyEngineer() {
+  return Boolean(currentUser && latestStatus?.activeEngineer && currentUser.id === latestStatus.activeEngineer.id);
+}
+
+function playBuzzer() {
+  if (!alarmAudio || isAudioPlaying) return;
+  if (!isAssignedDutyEngineer()) return;
+  const vol = getMyAlarmVolume();
+  alarmAudio.volume = vol / 100;
+  isAudioPlaying = true;
+  alarmAudio.play().catch(() => {
+    stopFallbackSiren();
+    playFallbackTone(vol, 900);
+    fallbackSirenTimer = setInterval(() => {
+      if (isAudioPlaying) playFallbackTone(getMyAlarmVolume(), 900);
+    }, 1200);
+  });
+}
+
+function stopBuzzer() {
+  stopFallbackSiren();
+  if (alarmAudio) {
+    alarmAudio.pause();
+    try { alarmAudio.currentTime = 0; } catch (_) {}
+  }
+  isAudioPlaying = false;
+}
+
+// ── Client Laptop Disconnect Guard ───────────────────────────────────────────
+let clientDisconnectTimer = null;
+let clientDisconnectActive = false;
+let clientDisconnectSilenced = false;
+let isPageUnloading = false;
+
+function clearClientDisconnectGuard({ clearAlarm = true } = {}) {
+  if (clientDisconnectTimer) {
+    clearTimeout(clientDisconnectTimer);
+    clientDisconnectTimer = null;
+  }
+  if (clearAlarm) {
+    clientDisconnectActive = false;
+    clientDisconnectSilenced = false;
+  }
+}
+
+function triggerClientDisconnectAlarm() {
+  clientDisconnectTimer = null;
+  if (isPageUnloading || !authToken || !isAssignedDutyEngineer()) return;
+
+  clientDisconnectActive = true;
+  const netBadge = document.getElementById('internetStatusBadge');
+  if (netBadge) {
+    netBadge.innerHTML = '<span class="status-dot red-pulse"></span> OFFLINE (LAPTOP)';
+    netBadge.className = 'badge badge-down';
+  }
+  const alarmBanner = document.getElementById('alarmBanner');
+  const reasonEl = document.getElementById('alarmBannerReason');
+  if (alarmBanner) alarmBanner.classList.remove('hidden');
+  if (reasonEl) {
+    reasonEl.textContent = 'LAPTOP CONNECTION LOST — Your laptop lost internet or connection to the Watch Desk server!';
+  }
+  if (!clientDisconnectSilenced) {
+    playBuzzer();
+  }
+}
+
+function scheduleClientDisconnectCheck(delayMs = 6000) {
+  if (isPageUnloading || !authToken || !isAssignedDutyEngineer() || clientDisconnectActive) return;
+  if (clientDisconnectTimer) clearTimeout(clientDisconnectTimer);
+  clientDisconnectTimer = setTimeout(() => {
+    const sseDisconnected = !eventSource || eventSource.readyState !== EventSource.OPEN;
+    if (!navigator.onLine || sseDisconnected) {
+      triggerClientDisconnectAlarm();
+    } else {
+      clientDisconnectTimer = null;
+    }
+  }, delayMs);
+}
+
+function handleSseConnected() {
+  const wasDisconnected = clientDisconnectActive;
+  clearClientDisconnectGuard({ clearAlarm: true });
+  if (wasDisconnected && latestStatus) {
+    applyStatus(latestStatus);
+  }
+}
+
+window.addEventListener('beforeunload', () => {
+  isPageUnloading = true;
+  clearClientDisconnectGuard({ clearAlarm: true });
+});
+
+window.addEventListener('offline', () => {
+  scheduleClientDisconnectCheck(2500);
+});
+
+window.addEventListener('online', () => {
+  if (authToken && currentUser?.role === 'DUTY_ENGINEER' && (!eventSource || eventSource.readyState === EventSource.CLOSED)) {
+    initEventStream();
+  }
+});
+
+// ── Real-Time Event Stream (SSE) ─────────────────────────────────────────────
+function initEventStream() {
+  if (eventSource) eventSource.close();
+
+  eventSource = new EventSource(`/api/stream?token=${encodeURIComponent(authToken)}`);
+
+  eventSource.onopen = () => {
+    handleSseConnected();
+  };
+
+  eventSource.addEventListener('init', (e) => {
+    try {
+      const data = JSON.parse(e.data);
+      clearClientDisconnectGuard({ clearAlarm: true });
+      if (data.status) applyStatus(data.status);
+      if (data.history && Array.isArray(data.history)) {
+        const body = document.getElementById('terminalBody');
+        body.innerHTML = '';
+        data.history.forEach((entry) => appendLog(entry));
+      }
+      framesByTarget.clear();
+      if (Array.isArray(data.frames)) {
+        data.frames.forEach((f) => {
+          if (f && f.image) framesByTarget.set(f.targetId || f.pageName, f);
+        });
+      }
+      renderScreencastGrid();
+    } catch (_) { }
+  });
+
+  eventSource.addEventListener('log', (e) => {
+    try {
+      handleSseConnected();
+      const entry = JSON.parse(e.data);
+      if (entry.level === 'ticker') {
+        updateTicker(entry.message);
+      } else {
+        appendLog(entry);
+      }
+    } catch (_) { }
+  });
+
+  eventSource.addEventListener('status', (e) => {
+    try {
+      clearClientDisconnectGuard({ clearAlarm: true });
+      const status = JSON.parse(e.data);
+      applyStatus(status);
+    } catch (_) { }
+  });
+
+  eventSource.addEventListener('screencast', (e) => {
+    try {
+      const frame = JSON.parse(e.data);
+      applyScreencastFrame(frame);
+    } catch (_) { }
+  });
+
+  eventSource.addEventListener('screencast_clear', () => {
+    framesByTarget.clear();
+    renderScreencastGrid();
+  });
+
+  eventSource.addEventListener('settings_updated', (e) => {
+    try {
+      const updated = JSON.parse(e.data);
+      currentSettings = updated;
+      shiftTargetPicker?.setSettings(updated);
+      handoverTargetPicker?.setSettings(updated);
+    } catch (_) { }
+  });
+
+  eventSource.addEventListener('handover_window_opened', (e) => {
+    try {
+      const info = JSON.parse(e.data);
+      const endClock = info.endClockIst || new Date(info.endTime).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true });
+      appendLog({
+        timestamp: new Date().toLocaleTimeString(),
+        level: 'warn',
+        message: `[ACTION REQUIRED] Shift ending at ${endClock} IST — ${info.dutyEngineer.name} must hand over to the next duty engineer.`,
+      });
+      if (currentUser && info.dutyEngineer && currentUser.id === info.dutyEngineer.id) {
+        const promptKey = `${info.dutyEngineer.id}:${info.endTime}`;
+        showHandoverResultBanner({
+          id: `ho_due_${info.endTime}`,
+          type: 'warning',
+          title: 'Action Required: Hand Over Shift to Next Engineer',
+          message: `Your shift ends at ${endClock} IST. Please select the next duty engineer and request handover now.`,
+        });
+        if (shownOverlapPromptKey !== promptKey) {
+          shownOverlapPromptKey = promptKey;
+          openHandoverModal();
+        }
+      }
+    } catch (_) { }
+  });
+
+  eventSource.addEventListener('handover_requested', (e) => {
+    try {
+      const info = JSON.parse(e.data);
+      appendLog({
+        timestamp: new Date().toLocaleTimeString(),
+        level: 'warn',
+        message: `[HANDOVER] Handover requested from ${info.fromUser.name} to ${info.toUser.name}. Automation remains running until accepted.`,
+      });
+    } catch (_) { }
+  });
+
+  eventSource.addEventListener('handover_cancelled', (e) => {
+    try {
+      const info = JSON.parse(e.data);
+      document.getElementById('incomingHandoverModal')?.classList.add('hidden');
+      const verb = info.declined ? 'declined' : 'cancelled';
+      appendLog({
+        timestamp: new Date().toLocaleTimeString(),
+        level: 'warn',
+        message: `[HANDOVER] Handover request ${verb} by ${info.cancelledBy?.name || 'operator'}. Automation continues running.`,
+      });
+      if (info.declined && currentUser && info.previousRequest?.fromUser?.id === currentUser.id) {
+        showHandoverResultBanner({
+          id: `ho_dec_${Date.now()}`,
+          type: 'warning',
+          title: 'Handover Request Declined',
+          message: `${info.previousRequest.toUser.name} (@${info.previousRequest.toUser.username}) declined the handover request. Your automation is still running.`,
+        });
+      }
+    } catch (_) { }
+  });
+
+  eventSource.addEventListener('handover_complete', (e) => {
+    try {
+      const info = JSON.parse(e.data);
+      document.getElementById('incomingHandoverModal')?.classList.add('hidden');
+      document.getElementById('handoverModal')?.classList.add('hidden');
+
+      appendLog({
+        timestamp: new Date().toLocaleTimeString(),
+        level: 'success',
+        message: `[SUCCESS] Handover complete: automation stopped for ${info.previousEngineer?.name || 'previous engineer'} and started for ${info.activeEngineer.name}.`,
+      });
+
+      if (currentUser && info.previousEngineer && currentUser.id === info.previousEngineer.id) {
+        // Engineer A: stop any local alarm buzzer and show Handover Successful message
+        stopBuzzer();
+        showHandoverResultBanner({
+          id: info.id,
+          type: 'success',
+          title: 'Handover Successful',
+          message: `${info.activeEngineer.name} (@${info.activeEngineer.username}) accepted the handover. Automation has been stopped on your side and started under ${info.activeEngineer.name}.`,
+        });
+      } else if (currentUser && info.activeEngineer && currentUser.id === info.activeEngineer.id) {
+        // Engineer B: show Handover Successful message
+        showHandoverResultBanner({
+          id: info.id,
+          type: 'success',
+          title: 'Handover Successful',
+          message: `You accepted the handover from ${info.previousEngineer.name} (@${info.previousEngineer.username}). Automation has been stopped on ${info.previousEngineer.name}'s side and is now running under your control.`,
+        });
+      }
+    } catch (_) { }
+  });
+
+  eventSource.onerror = () => {
+    // Wait briefly for native SSE reconnect; alarm locally if active Duty Engineer stays disconnected
+    scheduleClientDisconnectCheck(6000);
+  };
+}
+
+// ── Log Rendering ────────────────────────────────────────────────────────────
+function appendLog(entry) {
+  const terminal = document.getElementById('terminalBody');
+  if (!terminal) return;
+
+  const div = document.createElement('div');
+  div.className = `log-entry log-${entry.level || 'info'}`;
+
+  // Clean ANSI sequences
+  const cleanMsg = (entry.message || '').replace(/\x1b\[[0-9;]*m/g, '');
+  div.textContent = `[${entry.timestamp || ''}] ${cleanMsg}`;
+
+  terminal.appendChild(div);
+
+  if (autoScroll) {
+    terminal.scrollTop = terminal.scrollHeight;
+  }
+}
+
+document.getElementById('autoScrollCheck')?.addEventListener('change', (e) => {
+  autoScroll = e.target.checked;
+});
+
+document.getElementById('clearLogsBtn')?.addEventListener('click', () => {
+  const terminal = document.getElementById('terminalBody');
+  if (terminal) terminal.innerHTML = '';
+});
+
+// ── Multi-Select Client Picker (Shared by Shift & Handover) ──────────────────
+function createClientPicker({ containerId, onSelectionChange } = {}) {
+  const state = {
+    settings: null,
+    selectedIds: new Set(),
+    locked: false,
+    open: false,
+  };
+
+  function getClients() {
+    return state.settings?.clients || [];
+  }
+
+  function getSelection() {
+    return getClients()
+      .filter((c) => c.supported && state.selectedIds.has(c.id))
+      .map((c) => c.id);
+  }
+
+  function render() {
+    const container = document.getElementById(containerId);
+    if (!container) return;
+
+    const clients = getClients();
+    const selectedClients = clients.filter((c) => c.supported && state.selectedIds.has(c.id));
+    const labelText = selectedClients.length === 0
+      ? 'Select client(s)...'
+      : selectedClients.length === 1
+        ? selectedClients[0].name
+        : `${selectedClients.length} clients selected`;
+
+    container.innerHTML = '';
+
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.className = 'multiselect-trigger';
+    trigger.disabled = state.locked;
+
+    const span = document.createElement('span');
+    span.className = 'multiselect-trigger-text';
+    span.textContent = labelText;
+    span.title = selectedClients.map((c) => c.name).join(', ');
+    trigger.appendChild(span);
+
+    const caret = document.createElement('span');
+    caret.textContent = state.open ? '▴' : '▾';
+    trigger.appendChild(caret);
+
+    trigger.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (state.locked) return;
+      state.open = !state.open;
+      render();
+    });
+    container.appendChild(trigger);
+
+    if (state.open && !state.locked) {
+      const menu = document.createElement('div');
+      menu.className = 'multiselect-menu';
+      menu.addEventListener('click', (e) => e.stopPropagation());
+
+      if (clients.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'multiselect-empty';
+        empty.textContent = 'No clients configured by Admin';
+        menu.appendChild(empty);
+      } else {
+        for (const client of clients) {
+          const isSupported = Boolean(client.supported && client.config);
+          const row = document.createElement('label');
+          row.className = `multiselect-option${isSupported ? '' : ' is-disabled'}`;
+
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = isSupported && state.selectedIds.has(client.id);
+          cb.disabled = !isSupported;
+          if (isSupported) {
+            cb.addEventListener('change', () => {
+              if (cb.checked) state.selectedIds.add(client.id);
+              else state.selectedIds.delete(client.id);
+              render();
+              if (onSelectionChange) onSelectionChange(getSelection());
+            });
+          }
+
+          const textWrap = document.createElement('div');
+          textWrap.className = 'multiselect-option-main';
+          const titleEl = document.createElement('span');
+          titleEl.textContent = client.name;
+          const hintEl = document.createElement('span');
+          hintEl.className = 'multiselect-option-hint';
+          hintEl.textContent = isSupported ? 'Active • Portal & Email Check' : 'Coming Soon';
+
+          textWrap.appendChild(titleEl);
+          textWrap.appendChild(hintEl);
+          row.appendChild(cb);
+          row.appendChild(textWrap);
+          menu.appendChild(row);
+        }
+      }
+      container.appendChild(menu);
+    }
+  }
+
+  document.addEventListener('click', () => {
+    if (state.open) {
+      state.open = false;
+      render();
+    }
+  });
+
+  return {
+    setSettings(settings) {
+      state.settings = settings;
+      const validIds = new Set(getClients().filter((c) => c.supported).map((c) => c.id));
+      for (const id of [...state.selectedIds]) {
+        if (!validIds.has(id)) state.selectedIds.delete(id);
+      }
+      render();
+    },
+    setSelection(selectedIds = []) {
+      const ids = Array.isArray(selectedIds) ? selectedIds : [];
+      state.selectedIds = new Set(ids.map((id) => String(id).toLowerCase()));
+      render();
+    },
+    resetBlank() {
+      state.selectedIds.clear();
+      state.open = false;
+      render();
+    },
+    setLocked(locked) {
+      state.locked = Boolean(locked);
+      if (state.locked) state.open = false;
+      render();
+    },
+    getSelection,
+    render,
+  };
+}
+
+function initTargetPickers() {
+  if (!shiftTargetPicker) {
+    shiftTargetPicker = createClientPicker({
+      containerId: 'shiftClientDropdown',
+    });
+  }
+  if (!handoverTargetPicker) {
+    handoverTargetPicker = createClientPicker({
+      containerId: 'handoverClientDropdown',
+    });
+  }
+}
+
+async function loadOperationalSettingsForEngineer() {
+  try {
+    const data = await apiRequest('/api/settings');
+    currentSettings = data.settings;
+    shiftTargetPicker?.setSettings(currentSettings);
+    handoverTargetPicker?.setSettings(currentSettings);
+  } catch (_) { }
+}
+
+// ── Multi-Target Screencast Rendering ────────────────────────────────────────
+function applyScreencastFrame(frame) {
+  if (!frame || !frame.image) return;
+  const key = frame.targetId || frame.pageName || 'default';
+  framesByTarget.set(key, frame);
+  renderScreencastGrid();
+}
+
+function getScreencastTargetType(targetId, pageName) {
+  const s = `${targetId || ''} ${pageName || ''}`.toLowerCase();
+  if (s.includes('portal')) return { label: 'PORTAL', cls: 'badge-running' };
+  if (s.includes('teams')) return { label: 'TEAMS', cls: 'badge-role' };
+  return { label: 'OUTLOOK', cls: 'badge-handover' };
+}
+
+function renderScreencastGrid() {
+  const grid = document.getElementById('screencastGrid');
+  const placeholder = document.getElementById('screencastPlaceholder');
+  const meta = document.getElementById('screencastMeta');
+  const badge = document.getElementById('screencastBadge');
+  if (!grid || !placeholder) return;
+
+  const frames = [...framesByTarget.values()];
+  if (frames.length === 0) {
+    grid.classList.add('hidden');
+    grid.innerHTML = '';
+    placeholder.classList.remove('hidden');
+    if (meta) meta.textContent = 'Simultaneous live captures across all active Outlook mailboxes, Assertion Portals, and Personal Teams';
+    if (badge) {
+      badge.textContent = 'Waiting for check execution...';
+      badge.className = 'badge badge-idle';
+    }
+    return;
+  }
+
+  placeholder.classList.add('hidden');
+  grid.classList.remove('hidden');
+  grid.innerHTML = '';
+
+  let latestTs = 0;
+  for (const frame of frames) {
+    if (frame.timestamp > latestTs) latestTs = frame.timestamp;
+    const typeInfo = getScreencastTargetType(frame.targetId, frame.pageName);
+    const timeStr = new Date(frame.timestamp).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' });
+
+    const card = document.createElement('div');
+    card.className = 'browser-mockup';
+
+    const bar = document.createElement('div');
+    bar.className = 'browser-bar';
+
+    const dots = document.createElement('div');
+    dots.className = 'traffic-dots';
+    dots.innerHTML = '<span class="traffic-dot red"></span><span class="traffic-dot yellow"></span><span class="traffic-dot green"></span>';
+
+    const typeBadge = document.createElement('span');
+    typeBadge.className = `badge ${typeInfo.cls}`;
+    typeBadge.textContent = typeInfo.label;
+
+    const addr = document.createElement('div');
+    addr.className = 'browser-address';
+    const addrText = document.createElement('span');
+    addrText.textContent = frame.pageName || frame.targetId;
+    addr.appendChild(addrText);
+
+    const timeTag = document.createElement('span');
+    timeTag.className = 'screencast-card-meta';
+    timeTag.textContent = `${timeStr} IST`;
+
+    bar.appendChild(dots);
+    bar.appendChild(typeBadge);
+    bar.appendChild(addr);
+    bar.appendChild(timeTag);
+
+    const viewer = document.createElement('div');
+    viewer.className = 'screencast-card-viewer';
+    const img = document.createElement('img');
+    img.className = 'screencast-card-img';
+    img.alt = frame.pageName || 'Live VM Browser Frame';
+    img.src = frame.image;
+    viewer.appendChild(img);
+
+    card.appendChild(bar);
+    card.appendChild(viewer);
+    grid.appendChild(card);
+  }
+
+  if (meta) {
+    const latestStr = latestTs ? new Date(latestTs).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' }) : '';
+    meta.textContent = `Showing ${frames.length} active browser panel(s)${latestStr ? ' • Last update ' + latestStr + ' IST' : ''}`;
+  }
+  if (badge) {
+    badge.innerHTML = `<span class="status-dot green-pulse"></span> Live (${frames.length} Active)`;
+    badge.className = 'badge badge-running';
+  }
+}
+
+// ── Status Application ───────────────────────────────────────────────────────
+function applyStatus(status) {
+  latestStatus = status;
+  const stateBadge = document.getElementById('globalStateBadge');
+  const activeEng = document.getElementById('activeEngineerName');
+  const netBadge = document.getElementById('internetStatusBadge');
+  const idleCtrls = document.getElementById('idleControls');
+  const runningCtrls = document.getElementById('runningControls');
+  const otherEngNotice = document.getElementById('otherEngineerRunningNotice');
+  const otherEngText = document.getElementById('otherEngineerRunningText');
+  const handoverBanner = document.getElementById('handoverBanner');
+  const alarmBanner = document.getElementById('alarmBanner');
+
+  // Counters
+  document.getElementById('metricEmailCount').textContent = status.emailCheckCount || 0;
+  document.getElementById('metricPortalCount').textContent = status.portalCheckCount || 0;
+  document.getElementById('metricTeamsCount').textContent = status.teamsMsgCount || 0;
+  document.getElementById('metricAlarmCount').textContent = status.alarmCount || 0;
+
+  if (status.lastEmailCheck) {
+    document.getElementById('metricEmailLast').textContent = `Last scan: ${new Date(status.lastEmailCheck).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })}`;
+  } else {
+    document.getElementById('metricEmailLast').textContent = 'Last: Standby';
+  }
+  if (status.lastPortalCheck) {
+    document.getElementById('metricPortalLast').textContent = `Last scan: ${new Date(status.lastPortalCheck).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })}`;
+  } else {
+    document.getElementById('metricPortalLast').textContent = 'Last: Standby';
+  }
+
+  // Network badge
+  if (status.internetStatus === 'DOWN') {
+    netBadge.innerHTML = '<span class="status-dot red-pulse"></span> OFFLINE';
+    netBadge.className = 'badge badge-down';
+  } else {
+    netBadge.innerHTML = '<span class="status-dot green"></span> ONLINE';
+    netBadge.className = 'badge badge-ok';
+  }
+
+  // State Badge & Role-Aware Shift Controls
+  const isScheduled = status.state === 'SCHEDULED';
+  const isShiftActive = status.state === 'RUNNING' || status.state === 'HANDOVER';
+  const isOccupied = isShiftActive || isScheduled;
+  const isOwner = Boolean(
+    currentUser && (status.activeEngineer && status.activeEngineer.id === currentUser.id)
+  );
+
+  if (status.state === 'SCHEDULED') {
+    const startIst = status.scheduledStartAt
+      ? new Date(status.scheduledStartAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true })
+      : '';
+    stateBadge.innerHTML = `<span class="status-dot amber-pulse"></span> SCHEDULED${startIst ? ' · ' + startIst : ''}`;
+    stateBadge.className = 'badge badge-handover';
+  } else if (status.state === 'RUNNING') {
+    if (status.pendingHandover) {
+      stateBadge.innerHTML = '<span class="status-dot amber-pulse"></span> RUNNING · HANDOVER PENDING';
+      stateBadge.className = 'badge badge-handover';
+    } else {
+      stateBadge.innerHTML = '<span class="status-dot green-pulse"></span> RUNNING';
+      stateBadge.className = 'badge badge-running';
+    }
+  } else if (status.state === 'HANDOVER') {
+    stateBadge.innerHTML = '<span class="status-dot amber-pulse"></span> HANDOVER OVERLAP';
+    stateBadge.className = 'badge badge-handover';
+  } else if (status.state === 'HALTED') {
+    stateBadge.innerHTML = '<span class="status-dot red-pulse"></span> SAFETY HALTED';
+    stateBadge.className = 'badge badge-halted';
+  } else {
+    stateBadge.innerHTML = '<span class="status-dot gray"></span> IDLE';
+    stateBadge.className = 'badge badge-idle';
+  }
+
+  const stopBtnSpan = document.querySelector('#stopShiftBtn span');
+  const openHoBtn = document.getElementById('openHandoverModalBtn');
+  const lockNote = document.getElementById('shiftSelectionLockNote');
+
+  if (isOccupied) {
+    if (shiftTargetPicker) {
+      shiftTargetPicker.setSelection(status.selectedClients || []);
+      shiftTargetPicker.setLocked(true);
+    }
+    lockNote?.classList.remove('hidden');
+    idleCtrls?.classList.add('hidden');
+    if (isOwner) {
+      runningCtrls?.classList.remove('hidden');
+      otherEngNotice?.classList.add('hidden');
+      if (stopBtnSpan) {
+        stopBtnSpan.textContent = isScheduled ? 'Cancel Scheduled Shift' : 'Emergency Stop Shift';
+      }
+      if (openHoBtn) {
+        if (isScheduled) {
+          openHoBtn.classList.add('hidden');
+        } else {
+          openHoBtn.classList.remove('hidden');
+          const hoBtnSpan = openHoBtn.querySelector('span');
+          if (hoBtnSpan) {
+            hoBtnSpan.textContent = status.pendingHandover ? 'Handover Pending...' : 'Shift Handover';
+          }
+        }
+      }
+    } else {
+      runningCtrls?.classList.add('hidden');
+      otherEngNotice?.classList.remove('hidden');
+      if (otherEngText && status.activeEngineer) {
+        if (isScheduled && status.scheduledStartAt) {
+          const startIst = new Date(status.scheduledStartAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true });
+          otherEngText.textContent = `8-hour shift scheduled under ${status.activeEngineer.name} (@${status.activeEngineer.username}) starting at ${startIst} IST.`;
+        } else {
+          otherEngText.textContent = `Automation is actively running under ${status.activeEngineer.name} (@${status.activeEngineer.username}).`;
+        }
+      }
+    }
+  } else {
+    shiftTargetPicker?.setLocked(false);
+    lockNote?.classList.add('hidden');
+    idleCtrls?.classList.remove('hidden');
+    runningCtrls?.classList.add('hidden');
+    otherEngNotice?.classList.add('hidden');
+    if (stopBtnSpan) stopBtnSpan.textContent = 'Emergency Stop Shift';
+    openHoBtn?.classList.remove('hidden');
+    updateTicker(status.state === 'HALTED' ? 'Halted — Safety stop triggered.' : 'Standby — Automation idle.');
+  }
+
+  // Active Engineer
+  if (status.activeEngineer) {
+    activeEng.textContent = `${status.activeEngineer.name} (@${status.activeEngineer.username})`;
+  } else {
+    activeEng.textContent = 'None (Idle)';
+  }
+
+  // Mirror status on Admin Dashboard card when present
+  const adminStateTag = document.getElementById('adminDashStateTag');
+  const adminRunnerEl = document.getElementById('adminDashRunner');
+  const adminRunnerSub = document.getElementById('adminDashRunnerSub');
+  if (adminStateTag) adminStateTag.textContent = status.state || 'IDLE';
+  if (adminRunnerEl) {
+    adminRunnerEl.textContent = status.activeEngineer
+      ? `${status.activeEngineer.name} (@${status.activeEngineer.username})`
+      : 'None (Idle)';
+  }
+  if (adminRunnerSub) {
+    const subMap = {
+      RUNNING: 'Active shift automation running',
+      SCHEDULED: 'Scheduled shift queued',
+      HANDOVER: '10-minute handover overlap active',
+      HALTED: 'Safety stop triggered',
+    };
+    adminRunnerSub.textContent = subMap[status.state] || 'No active monitoring shift';
+  }
+
+  // Handover Banner (Two-Phase Pending Request OR 10-Minute Overlap Window)
+  const bannerTitle = document.getElementById('handoverBannerTitle');
+  const bannerDesc = document.getElementById('handoverBannerDesc');
+  const selectContainer = document.getElementById('handoverSelectContainer');
+  const cancelBtn = document.getElementById('cancelHandoverBtn');
+  const declineBtn = document.getElementById('declineHandoverBtn');
+  const acceptBtn = document.getElementById('acceptHandoverBtn');
+  const claimBtn = document.getElementById('claimHandoverBtn');
+
+  selectContainer?.classList.add('hidden');
+  cancelBtn?.classList.add('hidden');
+  declineBtn?.classList.add('hidden');
+  acceptBtn?.classList.add('hidden');
+  claimBtn?.classList.add('hidden');
+  handoverBanner?.classList.remove('incoming-request');
+
+  if (status.pendingHandover && isShiftActive) {
+    const pending = status.pendingHandover;
+    handoverBanner?.classList.remove('hidden');
+
+    if (currentUser && currentUser.id === pending.toUser.id) {
+      // Duty Engineer B: Incoming Handover Request!
+      handoverBanner?.classList.add('incoming-request');
+      if (bannerTitle) bannerTitle.textContent = `Incoming Shift Handover Request from ${pending.fromUser.name}`;
+      if (bannerDesc) {
+        bannerDesc.textContent = `${pending.fromUser.name} (@${pending.fromUser.username}) requested to hand over the shift to you. Accepting will automatically stop automation on ${pending.fromUser.name}'s side and start it under your control.`;
+      }
+      acceptBtn?.classList.remove('hidden');
+      declineBtn?.classList.remove('hidden');
+
+      if (shownIncomingHandoverId !== pending.id) {
+        shownIncomingHandoverId = pending.id;
+        openIncomingHandoverModal(pending);
+      }
+    } else if (currentUser && currentUser.id === pending.fromUser.id) {
+      // Duty Engineer A: Request Sent, Automation Still Running
+      if (bannerTitle) bannerTitle.textContent = `Handover Requested — Automation Still Running`;
+      if (bannerDesc) {
+        bannerDesc.textContent = `Handover request sent to ${pending.toUser.name} (@${pending.toUser.username}). Automation is still running under ${pending.fromUser.name} until ${pending.toUser.name} accepts.`;
+      }
+      cancelBtn?.classList.remove('hidden');
+      document.getElementById('incomingHandoverModal')?.classList.add('hidden');
+    } else {
+      // Another observer
+      if (bannerTitle) bannerTitle.textContent = 'Shift Handover Pending Acceptance';
+      if (bannerDesc) {
+        bannerDesc.textContent = `${pending.fromUser.name} requested handover to ${pending.toUser.name}. Automation remains active under ${pending.fromUser.name} until accepted.`;
+      }
+      document.getElementById('incomingHandoverModal')?.classList.add('hidden');
+    }
+  } else if (status.handoverWindowActive && isShiftActive) {
+    // End-of-shift handover overlap window (no explicit pending request yet)
+    document.getElementById('incomingHandoverModal')?.classList.add('hidden');
+    handoverBanner?.classList.remove('hidden');
+    const endIst = status.endTime
+      ? new Date(status.endTime).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true })
+      : 'shortly';
+    if (bannerTitle) bannerTitle.textContent = 'Shift Ending Soon — Hand Over to Next Engineer';
+    if (bannerDesc) {
+      bannerDesc.textContent = `Current shift concludes at ${endIst} IST. Select the next duty engineer and click Request Handover to transfer monitoring.`;
+    }
+    if (currentUser && status.activeEngineer && currentUser.id !== status.activeEngineer.id) {
+      claimBtn?.classList.remove('hidden');
+    } else {
+      selectContainer?.classList.remove('hidden');
+    }
+  } else {
+    handoverBanner?.classList.add('hidden');
+    document.getElementById('incomingHandoverModal')?.classList.add('hidden');
+  }
+
+  // Alarm Banner & Audio Buzzer
+  if (status.alarmActive) {
+    alarmBanner?.classList.remove('hidden');
+    document.getElementById('alarmBannerReason').textContent = status.alarmReason || 'Active incident or critical failure detected!';
+    playBuzzer();
+  } else {
+    alarmBanner?.classList.add('hidden');
+    stopBuzzer();
+  }
+}
+
+// ── Handover Notification Helpers ────────────────────────────────────────────
+function formatShiftDuration(hours) {
+  const h = parseFloat(hours);
+  if (!h || isNaN(h)) return '8 Hours';
+  if (h < 1) {
+    const mins = Math.max(1, Math.round(h * 60));
+    return `${mins} Minute${mins === 1 ? '' : 's'}`;
+  }
+  return `${h} Hour${h === 1 ? '' : 's'}`;
+}
+
+async function openIncomingHandoverModal(pending) {
+  const modal = document.getElementById('incomingHandoverModal');
+  const fromEl = document.getElementById('incomingFromEngineer');
+  const durEl = document.getElementById('incomingShiftDuration');
+  const errEl = document.getElementById('incomingHandoverError');
+  if (!modal) return;
+
+  if (!currentSettings) {
+    await loadOperationalSettingsForEngineer();
+  }
+  handoverTargetPicker?.setSettings(currentSettings);
+  handoverTargetPicker?.resetBlank();
+
+  if (fromEl) fromEl.textContent = `${pending.fromUser.name} (@${pending.fromUser.username})`;
+  if (durEl) durEl.textContent = formatShiftDuration(pending.durationHours);
+  if (errEl) errEl.classList.add('hidden');
+  updateReadinessUI();
+
+  modal.classList.remove('hidden');
+}
+
+function showHandoverResultBanner(notif) {
+  if (!notif) return;
+  if (notif.id && shownResultNotifId === notif.id) return;
+  shownResultNotifId = notif.id || String(Date.now());
+
+  const banner = document.getElementById('handoverResultBanner');
+  const titleEl = document.getElementById('handoverResultTitle');
+  const descEl = document.getElementById('handoverResultDesc');
+  if (!banner) return;
+
+  banner.classList.remove('warning');
+  if (notif.type === 'warning') {
+    banner.classList.add('warning');
+  }
+
+  if (titleEl) titleEl.textContent = notif.title || 'Handover Update';
+  if (descEl) descEl.textContent = notif.message || '';
+  banner.classList.remove('hidden');
+}
+
+async function checkHandoverNotifications() {
+  try {
+    const data = await apiRequest('/api/status');
+    if (data.status) applyStatus(data.status);
+    if (data.handoverNotification) {
+      showHandoverResultBanner(data.handoverNotification);
+    }
+  } catch (_) { }
+}
+
+document.getElementById('dismissHandoverResultBtn')?.addEventListener('click', async () => {
+  document.getElementById('handoverResultBanner')?.classList.add('hidden');
+  try {
+    await apiRequest('/api/shift/handover/notification/dismiss', 'POST');
+  } catch (_) { }
+});
+
+// ── Ticker Handler ───────────────────────────────────────────────────────────
+function updateTicker(msg) {
+  const el = document.getElementById('liveTickerText');
+  if (el) el.textContent = msg;
+}
+
+// ── Shift Actions ────────────────────────────────────────────────────────────
+document.getElementById('startShiftBtn')?.addEventListener('click', async () => {
+  if (currentUser && !currentUser.totpEnabled) {
+    alert('Microsoft Authenticator (2FA) is mandatory before starting a shift. Open Settings → Two-Factor Authentication (2FA) first.');
+    return;
+  }
+  if (currentUser && !currentUser.microsoftConnected) {
+    alert('Connecting your Microsoft Outlook & Teams session is mandatory before starting a shift. Open Settings → Microsoft Account first.');
+    return;
+  }
+  const selectedClients = shiftTargetPicker ? shiftTargetPicker.getSelection() : [];
+  if (selectedClients.length === 0) {
+    alert('Please select at least one Client before starting the shift.');
+    return;
+  }
+  try {
+    await apiRequest('/api/shift/start', 'POST', {
+      mode: 'standard_8h',
+      selectedClients,
+    });
+    initAudio();
+  } catch (err) {
+    alert(`Could not start shift: ${err.message}`);
+  }
+});
+
+document.getElementById('stopShiftBtn')?.addEventListener('click', async () => {
+  const isScheduled = latestStatus?.state === 'SCHEDULED';
+  const promptMsg = isScheduled
+    ? 'Are you sure you want to cancel the scheduled 8-hour shift?'
+    : 'Are you sure you want to stop the incident monitoring shift?';
+  if (!confirm(promptMsg)) return;
+  try {
+    await apiRequest('/api/shift/stop', 'POST', {
+      reason: isScheduled ? 'Scheduled shift cancelled from UI' : 'Stopped by operator from UI',
+    });
+  } catch (err) {
+    alert(`Could not stop shift: ${err.message}`);
+  }
+});
+
+// ── Shift Handover Modal & Two-Phase Flow (Request -> Accept) ────────────────
+async function openHandoverModal() {
+  const modal = document.getElementById('handoverModal');
+  const targetSelect = document.getElementById('modalHandoverTargetSelect');
+  const activeRunnerDisplay = document.getElementById('modalActiveRunnerDisplay');
+  const errBox = document.getElementById('handoverModalError');
+  if (!modal || !targetSelect) return;
+
+  if (errBox) errBox.classList.add('hidden');
+
+  const activeEng = latestStatus?.activeEngineer;
+  if (!activeEng && (!latestStatus || latestStatus.state === 'IDLE')) {
+    alert('Automation is not currently running. Start an automation shift first before initiating a handover.');
+    return;
+  }
+
+  if (activeRunnerDisplay) {
+    if (activeEng) {
+      activeRunnerDisplay.textContent = `${activeEng.name} (@${activeEng.username})`;
+    } else {
+      activeRunnerDisplay.textContent = 'None (Idle)';
+    }
+  }
+
+  targetSelect.innerHTML = '<option value="">Loading eligible engineers...</option>';
+  try {
+    const data = await apiRequest('/api/users');
+    targetSelect.innerHTML = '<option value="">Select incoming Duty Engineer...</option>';
+    const eligible = data.users.filter((u) => u.active && u.role === 'DUTY_ENGINEER' && (!activeEng || u.id !== activeEng.id));
+    if (eligible.length === 0) {
+      targetSelect.innerHTML = '<option value="">No other active duty engineers found</option>';
+    } else {
+      eligible.forEach((u) => {
+        const opt = document.createElement('option');
+        opt.value = u.id;
+        opt.textContent = `${u.name} (@${u.username})`;
+        targetSelect.appendChild(opt);
+      });
+      if (latestStatus?.pendingHandover?.toUser?.id) {
+        targetSelect.value = latestStatus.pendingHandover.toUser.id;
+      } else if (eligible.length === 1) {
+        targetSelect.value = eligible[0].id;
+      }
+    }
+  } catch (err) {
+    targetSelect.innerHTML = `<option value="">Error loading users: ${err.message}</option>`;
+  }
+
+  modal.classList.remove('hidden');
+}
+
+document.getElementById('openHandoverModalBtn')?.addEventListener('click', openHandoverModal);
+
+document.getElementById('handoverModalForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const toUserId = document.getElementById('modalHandoverTargetSelect').value;
+  const confirmBtn = document.getElementById('confirmHandoverBtn');
+  const errBox = document.getElementById('handoverModalError');
+
+  if (errBox) errBox.classList.add('hidden');
+
+  if (!toUserId) {
+    if (errBox) {
+      errBox.textContent = 'Please select an incoming duty engineer.';
+      errBox.classList.remove('hidden');
+    }
+    return;
+  }
+
+  try {
+    if (confirmBtn) {
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = 'Sending Handover Request...';
+    }
+
+    const res = await apiRequest('/api/shift/handover/request', 'POST', {
+      toUserId: parseInt(toUserId, 10),
+      mode: 'standard_8h',
+    });
+
+    document.getElementById('handoverModal').classList.add('hidden');
+    document.getElementById('handoverResultBanner')?.classList.add('hidden');
+    if (res.pendingHandover && latestStatus) {
+      applyStatus({ ...latestStatus, pendingHandover: res.pendingHandover });
+    }
+  } catch (err) {
+    if (errBox) {
+      errBox.textContent = `Handover request failed: ${err.message}`;
+      errBox.classList.remove('hidden');
+    } else {
+      alert(`Handover request failed: ${err.message}`);
+    }
+  } finally {
+    if (confirmBtn) {
+      confirmBtn.disabled = false;
+      confirmBtn.innerHTML = `
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 15px; height: 15px; margin-right: 6px;">
+          <polyline points="23 4 23 10 17 10"></polyline>
+          <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+        </svg>
+        Request Shift Handover
+      `;
+    }
+  }
+});
+
+// Phase 1 via 10-min overlap banner inline select
+document.getElementById('executeHandoverBtn')?.addEventListener('click', async () => {
+  const toUserId = document.getElementById('handoverTargetSelect').value;
+  if (!toUserId) {
+    alert('Please select a duty engineer to request handover to.');
+    return;
+  }
+  try {
+    const res = await apiRequest('/api/shift/handover/request', 'POST', { toUserId: parseInt(toUserId, 10) });
+    document.getElementById('handoverResultBanner')?.classList.add('hidden');
+    if (res.pendingHandover && latestStatus) {
+      applyStatus({ ...latestStatus, pendingHandover: res.pendingHandover });
+    }
+  } catch (err) {
+    alert(`Handover request failed: ${err.message}`);
+  }
+});
+
+// Phase 2: Accept Handover (stops A's automation, starts B's automation, notifies both A & B)
+async function handleAcceptHandover(triggerBtn) {
+  const modal = document.getElementById('incomingHandoverModal');
+  if (modal && modal.classList.contains('hidden')) {
+    const pending = latestStatus?.pendingHandover || {
+      fromUser: latestStatus?.activeEngineer || { name: 'Outgoing Engineer', username: '' },
+      durationHours: 8,
+    };
+    await openIncomingHandoverModal(pending);
+    return;
+  }
+
+  const origHtml = triggerBtn ? triggerBtn.innerHTML : '';
+  const errEl = document.getElementById('incomingHandoverError');
+  if (errEl) errEl.classList.add('hidden');
+
+  const selectedClients = handoverTargetPicker ? handoverTargetPicker.getSelection() : [];
+  if (selectedClients.length === 0) {
+    if (errEl) {
+      errEl.textContent = 'Please select at least one Client to monitor during your shift.';
+      errEl.classList.remove('hidden');
+    }
+    return;
+  }
+
+  try {
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = 'Stopping Previous & Starting Automation...';
+    }
+
+    const res = await apiRequest('/api/shift/handover/accept', 'POST', {
+      selectedClients,
+    });
+    initAudio();
+    modal?.classList.add('hidden');
+
+    showHandoverResultBanner({
+      id: `ho_ok_${res.session?.startedAt || Date.now()}`,
+      type: 'success',
+      title: 'Handover Successful',
+      message: res.message || 'Handover accepted! Automation has been stopped on the previous engineer\'s side and started under your control.',
+    });
+  } catch (err) {
+    if (errEl && !modal?.classList.contains('hidden')) {
+      errEl.textContent = `Failed to accept handover: ${err.message}`;
+      errEl.classList.remove('hidden');
+    } else {
+      alert(`Failed to accept handover: ${err.message}`);
+    }
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.innerHTML = origHtml;
+    }
+  }
+}
+
+document.getElementById('acceptHandoverBtn')?.addEventListener('click', (e) => {
+  handleAcceptHandover(e.currentTarget);
+});
+
+document.getElementById('modalAcceptHandoverBtn')?.addEventListener('click', (e) => {
+  handleAcceptHandover(e.currentTarget);
+});
+
+document.getElementById('claimHandoverBtn')?.addEventListener('click', (e) => {
+  handleAcceptHandover(e.currentTarget);
+});
+
+// Cancel (by A/Admin) or Decline (by B) pending handover request
+async function handleCancelOrDeclineHandover() {
+  try {
+    await apiRequest('/api/shift/handover/cancel', 'POST');
+    document.getElementById('incomingHandoverModal')?.classList.add('hidden');
+  } catch (err) {
+    alert(`Failed to update handover request: ${err.message}`);
+  }
+}
+
+document.getElementById('cancelHandoverBtn')?.addEventListener('click', handleCancelOrDeclineHandover);
+document.getElementById('declineHandoverBtn')?.addEventListener('click', handleCancelOrDeclineHandover);
+document.getElementById('modalDeclineHandoverBtn')?.addEventListener('click', handleCancelOrDeclineHandover);
+
+// Silence alarm button
+document.getElementById('silenceAlarmBtn')?.addEventListener('click', async () => {
+  if (clientDisconnectActive) {
+    clientDisconnectSilenced = true;
+    stopBuzzer();
+    if (!latestStatus?.alarmActive) {
+      document.getElementById('alarmBanner')?.classList.add('hidden');
+      return;
+    }
+  }
+  try {
+    await apiRequest('/api/alarm/stop', 'POST');
+    stopBuzzer();
+  } catch (err) {
+    if (!clientDisconnectActive) {
+      alert(`Failed to silence alarm: ${err.message}`);
+    }
+  }
+});
+
+// ── Tabs Navigation & Settings Sub-Pages ─────────────────────────────────────
+const SETTINGS_VIEW_MAP = {
+  clients: { id: 'settingsViewClients', label: 'Client Monitoring' },
+  users: { id: 'settingsViewUsers', label: 'User Management' },
+  shiftDefaults: { id: 'settingsViewShiftDefaults', label: 'Shift Defaults' },
+  emailConfig: { id: 'settingsViewEmailConfig', label: 'Email Configuration' },
+  audits: { id: 'settingsViewAudits', label: 'Audit Trail' },
+  engMicrosoft: { id: 'settingsViewEngMicrosoft', label: 'Microsoft Account' },
+  engOncall: { id: 'settingsViewEngOncall', label: 'OnCall Phone Setup' },
+  security2fa: { id: 'settingsViewSecurity2fa', label: 'Two-Factor Authentication' },
+  engAudio: { id: 'settingsViewEngAudio', label: 'Buzzer & Audio Calibration' },
+};
+
+function openSettingsSubpage(viewName = 'main') {
+  const mainMenu = document.getElementById('settingsMainMenu');
+  const backBtn = document.getElementById('settingsBackBtn');
+  const crumbCurrent = document.getElementById('settingsBreadcrumbCurrent');
+  document.getElementById('settingsAlertSuccess')?.classList.add('hidden');
+  document.getElementById('settingsAlertError')?.classList.add('hidden');
+
+  document.querySelectorAll('.settings-subpage').forEach((sec) => {
+    sec.classList.add('hidden');
+  });
+
+  const entry = SETTINGS_VIEW_MAP[viewName];
+  if (!entry) {
+    mainMenu?.classList.remove('hidden');
+    backBtn?.classList.add('hidden');
+    if (crumbCurrent) crumbCurrent.textContent = 'main';
+    update2faHeaderButton();
+    updateReadinessUI();
+    updateOncallHeaderButton();
+    return;
+  }
+
+  mainMenu?.classList.add('hidden');
+  backBtn?.classList.remove('hidden');
+  if (crumbCurrent) crumbCurrent.textContent = entry.label;
+  document.getElementById(entry.id)?.classList.remove('hidden');
+
+  if (viewName === 'clients' || viewName === 'shiftDefaults' || viewName === 'emailConfig') {
+    loadSystemSettings();
+  } else if (viewName === 'users') {
+    loadUsersTable();
+  } else if (viewName === 'audits') {
+    loadAuditsTable();
+  } else if (viewName === 'engMicrosoft') {
+    updateReadinessUI();
+  } else if (viewName === 'engOncall') {
+    populateMyOncallForm();
+  } else if (viewName === 'security2fa') {
+    renderSecurity2faView();
+  } else if (viewName === 'engAudio') {
+    syncBuzzerVolumeUi(getMyAlarmVolume());
+  }
+}
+
+async function loadAdminDashboard() {
+  if (!currentUser || currentUser.role !== 'ADMIN') return;
+  try {
+    const [statusRes, usersRes, settingsRes, shiftsRes, auditsRes] = await Promise.all([
+      apiRequest('/api/status').catch(() => null),
+      apiRequest('/api/users').catch(() => null),
+      apiRequest('/api/settings').catch(() => null),
+      apiRequest('/api/shifts').catch(() => null),
+      apiRequest('/api/audits').catch(() => null),
+    ]);
+
+    if (statusRes?.status) applyStatus(statusRes.status);
+
+    if (usersRes?.users) {
+      const engineers = usersRes.users.filter((u) => u.role === 'DUTY_ENGINEER' && u.active);
+      const ready2fa = engineers.filter((u) => u.totp_enabled).length;
+      const readyOncall = engineers.filter((u) => u.oncall_configured).length;
+      const countEl = document.getElementById('adminDashEngCount');
+      const subEl = document.getElementById('adminDashEngSub');
+      if (countEl) countEl.textContent = String(engineers.length);
+      if (subEl) subEl.textContent = `${ready2fa} 2FA ready · ${readyOncall} OnCall set`;
+    }
+
+    if (settingsRes?.settings?.clients) {
+      const clients = settingsRes.settings.clients;
+      const activeNames = clients.filter((c) => c.supported).map((c) => c.name);
+      const countEl = document.getElementById('adminDashClientCount');
+      const tagEl = document.getElementById('adminDashClientTag');
+      const subEl = document.getElementById('adminDashClientSub');
+      if (countEl) countEl.textContent = String(clients.length);
+      if (tagEl) tagEl.textContent = activeNames.length ? `${activeNames.join(', ')} Active` : 'None Active';
+      if (subEl) subEl.textContent = `${activeNames.length} active · ${clients.length - activeNames.length} coming soon`;
+    }
+
+    if (shiftsRes?.shifts) {
+      const assigned = shiftsRes.shifts.filter((s) => s.engineer_id).length;
+      const covEl = document.getElementById('adminDashShiftCoverage');
+      const subEl = document.getElementById('adminDashShiftSub');
+      if (covEl) covEl.textContent = `${assigned} / 21`;
+      if (subEl) subEl.textContent = `${21 - assigned} open slots this week`;
+    }
+
+    const tbody = document.getElementById('adminDashAuditsBody');
+    if (tbody && auditsRes?.audits) {
+      const rows = auditsRes.audits.slice(0, 8);
+      if (!rows.length) {
+        tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--text-tertiary);">No recent operational audit events.</td></tr>';
+      } else {
+        tbody.innerHTML = '';
+        rows.forEach((a) => {
+          const tr = document.createElement('tr');
+          const timeStr = new Date(a.timestamp).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
+          tr.innerHTML = `
+            <td style="font-family:var(--font-mono);font-size:0.78rem;color:var(--text-tertiary);">${timeStr} IST</td>
+            <td><strong>${a.name || 'System'}</strong> <span style="color:var(--text-tertiary);font-size:0.78rem">(@${a.username || 'sys'})</span></td>
+            <td><span class="badge badge-idle">${a.action}</span></td>
+            <td style="font-size:0.8rem;color:var(--text-secondary);">${a.details || ''}</td>
+          `;
+          tbody.appendChild(tr);
+        });
+      }
+    }
+  } catch (_) {}
+}
+
+document.querySelectorAll('.open-settings-view-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    openSettingsSubpage(btn.getAttribute('data-settings-view'));
+  });
+});
+
+document.getElementById('settingsBackBtn')?.addEventListener('click', () => {
+  openSettingsSubpage('main');
+});
+
+document.getElementById('adminDashOpenClientsBtn')?.addEventListener('click', () => {
+  switchTab('settingsTab');
+  openSettingsSubpage('clients');
+});
+
+document.getElementById('adminDashOpenAuditsBtn')?.addEventListener('click', () => {
+  switchTab('settingsTab');
+  openSettingsSubpage('audits');
+});
+
+function switchTab(tabId) {
+  document.querySelectorAll('.tab-btn').forEach((b) => {
+    b.classList.toggle('active', b.getAttribute('data-tab') === tabId);
+  });
+  document.querySelectorAll('.tab-content').forEach((c) => {
+    c.classList.toggle('active', c.id === tabId);
+  });
+
+  if (tabId === 'adminDashboardTab') loadAdminDashboard();
+  if (tabId === 'scheduleTab') loadWeeklyShifts();
+  if (tabId === 'settingsTab') openSettingsSubpage('main');
+}
+
+document.querySelectorAll('.tab-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    switchTab(btn.getAttribute('data-tab'));
+  });
+});
+
+// ── User Management ──────────────────────────────────────────────────────────
+async function loadUsersForSelects() {
+  try {
+    const data = await apiRequest('/api/users');
+    const handoverSelect = document.getElementById('handoverTargetSelect');
+    const modalHandoverSelect = document.getElementById('modalHandoverTargetSelect');
+    const activeId = latestStatus?.activeEngineer?.id;
+
+    const eligible = data.users.filter((u) => u.active && u.role === 'DUTY_ENGINEER' && u.id !== activeId);
+    for (const [sel, placeholder] of [
+      [handoverSelect, 'Select Next Duty Engineer...'],
+      [modalHandoverSelect, 'Select incoming Duty Engineer...'],
+    ]) {
+      if (!sel) continue;
+      sel.innerHTML = `<option value="">${placeholder}</option>`;
+      eligible.forEach((u) => {
+        const opt = document.createElement('option');
+        opt.value = u.id;
+        opt.textContent = `${u.name} (@${u.username})`;
+        sel.appendChild(opt);
+      });
+    }
+  } catch (_) { }
+}
+
+async function loadUsersTable() {
+  const tbody = document.getElementById('usersTableBody');
+  if (!tbody) return;
+  tbody.innerHTML = '<tr><td colspan="9">Loading users...</td></tr>';
+
+  try {
+    const data = await apiRequest('/api/users');
+    tbody.innerHTML = '';
+    data.users.forEach((u, index) => {
+      const isEngineer = u.role === 'DUTY_ENGINEER';
+      const oncallBadge = !isEngineer
+        ? '<span style="color:var(--text-tertiary);font-size:0.78rem;">N/A</span>'
+        : u.oncall_configured
+          ? '<span class="badge badge-ok"><span class="status-dot green"></span>Configured</span>'
+          : `<span class="badge ${u.active ? 'badge-warning' : 'badge-idle'}"><span class="status-dot ${u.active ? 'amber' : 'gray'}"></span>Not Set</span>`;
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td style="font-family:var(--font-mono);font-size:0.78rem;color:var(--text-tertiary);">${index + 1}</td>
+        <td>
+          <strong>${u.username}</strong>
+          ${u.must_change_password ? '<br><span class="badge badge-warning" style="font-size:0.62rem;margin-top:2px;">PWD RESET REQ</span>' : ''}
+        </td>
+        <td>${u.name}</td>
+        <td style="color:var(--text-secondary);">${u.email}</td>
+        <td><span class="badge ${u.role === 'ADMIN' ? 'badge-role' : 'badge-ok'}">${u.role}</span></td>
+        <td>
+          <span class="badge ${u.totp_enabled ? 'badge-ok' : 'badge-idle'}">
+            <span class="status-dot ${u.totp_enabled ? 'green' : 'gray'}"></span>
+            ${u.totp_enabled ? 'Enabled' : 'Not Setup'}
+          </span>
+        </td>
+        <td>${oncallBadge}</td>
+        <td>
+          <span class="badge ${u.active ? 'badge-ok' : 'badge-down'}">
+            <span class="status-dot ${u.active ? 'green' : 'red'}"></span>
+            ${u.active ? 'ACTIVE' : 'INACTIVE'}
+          </span>
+        </td>
+        <td>
+          <div style="display:flex;gap:0.35rem;align-items:center;">
+            <button class="btn btn-xs btn-outline" onclick="adminResetPassword(${u.id}, '${u.username}')" title="Reset temporary password">
+              Reset Pwd
+            </button>
+            ${u.totp_enabled ? `
+              <button class="btn btn-xs btn-outline" onclick="adminReset2fa(${u.id}, '${u.username}')" title="Reset Microsoft Authenticator 2FA">
+                Reset 2FA
+              </button>
+            ` : ''}
+            ${u.id !== currentUser.id ? `
+              <button class="btn btn-xs ${u.active ? 'btn-outline-danger' : 'btn-outline'}" onclick="toggleUserStatus(${u.id}, ${u.active ? 0 : 1})">
+                ${u.active ? 'Deactivate' : 'Activate'}
+              </button>
+            ` : '<span class="text-muted" style="font-size:0.75rem">(You)</span>'}
+          </div>
+        </td>
+      `;
+      tbody.appendChild(tr);
+    });
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="9" class="alert-error">${err.message}</td></tr>`;
+  }
+}
+
+window.adminResetPassword = async function (userId, username) {
+  const tempPassword = prompt(`Enter temporary password (8–20 characters) for ${username} (or leave default "TempPass@123"):`, 'TempPass@123');
+  if (tempPassword === null) return;
+  const trimmed = tempPassword.trim();
+  const finalTemp = trimmed === '' ? undefined : tempPassword;
+  if (finalTemp !== undefined) {
+    const pwErr = validateTempPasswordClient(finalTemp);
+    if (pwErr) {
+      alert(pwErr);
+      return;
+    }
+  }
+  try {
+    const res = await apiRequest(`/api/users/${userId}/reset-password`, 'POST', {
+      tempPassword: finalTemp,
+    });
+    alert(res.message || 'Password reset successfully.');
+    loadUsersTable();
+  } catch (err) {
+    alert(`Failed to reset password: ${err.message}`);
+  }
+};
+
+window.adminReset2fa = async function (userId, username) {
+  if (!confirm(`Reset Microsoft Authenticator 2FA for ${username}? They will be able to log in with password and re-enroll 2FA.`)) return;
+  try {
+    const res = await apiRequest(`/api/users/${userId}/reset-2fa`, 'POST');
+    if (currentUser && currentUser.id === userId) {
+      currentUser.totpEnabled = false;
+      update2faHeaderButton();
+    }
+    alert(res.message || '2FA reset successfully.');
+    loadUsersTable();
+  } catch (err) {
+    alert(`Failed to reset 2FA: ${err.message}`);
+  }
+};
+
+window.toggleUserStatus = async function (userId, newStatus) {
+  try {
+    await apiRequest(`/api/users/${userId}`, 'PUT', { active: newStatus });
+    cachedActiveEngineers = [];
+    loadUsersTable();
+    loadUsersForSelects();
+  } catch (err) {
+    alert(`Failed to update user: ${err.message}`);
+  }
+};
+
+// Create User Modal
+document.getElementById('createUserModalBtn')?.addEventListener('click', () => {
+  document.getElementById('createUserModal').classList.remove('hidden');
+});
+
+document.getElementById('createUserForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const username = document.getElementById('newUsername').value.trim();
+  const name = document.getElementById('newName').value.trim();
+  const email = document.getElementById('newEmail').value.trim();
+  const role = document.getElementById('newRole').value;
+  const password = document.getElementById('newPassword').value;
+  const submitBtn = e.target.querySelector('button[type="submit"]');
+
+  const tempErr = validateTempPasswordClient(password);
+  if (tempErr) {
+    alert(tempErr);
+    return;
+  }
+
+  try {
+    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Creating & Sending Email...'; }
+    const res = await apiRequest('/api/users', 'POST', { username, name, email, role, password });
+    document.getElementById('createUserModal').classList.add('hidden');
+    document.getElementById('createUserForm').reset();
+    cachedActiveEngineers = [];
+    loadUsersTable();
+    loadUsersForSelects();
+    alert(res.message || 'User created successfully.');
+  } catch (err) {
+    alert(`Failed to create user: ${err.message}`);
+  } finally {
+    if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = 'Create User'; }
+  }
+});
+
+// ── Weekly Schedule Matrix Planner ──────────────────────────────────────────
+const SHIFT_SLOTS = [
+  {
+    slotIndex: 0,
+    startTime: '12:00',
+    endTime: '20:00',
+    headerLabel: '12 noon – 8 PM',
+  },
+  {
+    slotIndex: 1,
+    startTime: '20:00',
+    endTime: '04:00',
+    headerLabel: '8 PM – 4 AM (overnight)',
+  },
+  {
+    slotIndex: 2,
+    startTime: '04:00',
+    endTime: '12:00',
+    headerLabel: '4 AM – 12 noon (next day)',
+  },
+];
+
+function getWeekRange(offsetWeeks = 0) {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetWeeks * 7);
+  const day = d.getDay();
+  // Monday is start of week (day 1). If Sunday (0), diff is -6.
+  const diffToMonday = day === 0 ? -6 : 1 - day;
+  const monday = new Date(d);
+  monday.setDate(d.getDate() + diffToMonday);
+  monday.setHours(12, 0, 0, 0);
+
+  const nextMonday = new Date(monday);
+  nextMonday.setDate(monday.getDate() + 7);
+
+  const days = [];
+  const dayNames = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+  const dayIndices = [1, 2, 3, 4, 5, 6, 0];
+
+  const now = new Date();
+
+  for (let i = 0; i < 7; i++) {
+    const startDay = new Date(monday);
+    startDay.setDate(monday.getDate() + i);
+    const endDay = new Date(startDay);
+    endDay.setDate(startDay.getDate() + 1);
+
+    const startMonth = startDay.toLocaleString('en-US', { month: 'short' });
+    const endMonth = endDay.toLocaleString('en-US', { month: 'short' });
+    const startNum = startDay.getDate();
+    const endNum = endDay.getDate();
+
+    const dateLabel = `${startMonth} ${startNum} – ${endMonth} ${endNum} (${dayNames[i]})`;
+
+    days.push({
+      dayIndex: dayIndices[i],
+      dayName: dayNames[i],
+      dateLabel,
+      isToday: (now.toDateString() === startDay.toDateString()),
+    });
+  }
+
+  const startStr = `${monday.toLocaleString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })} (12 PM)`;
+  const endStr = `${nextMonday.toLocaleString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })} (12 PM)`;
+  const headerTitle = `Week: ${startStr} – ${endStr}`;
+
+  return { monday, nextMonday, headerTitle, days };
+}
+
+function showScheduleToast(msg) {
+  const toast = document.getElementById('scheduleSaveToast');
+  if (!toast) return;
+  toast.textContent = msg;
+  toast.classList.remove('hidden');
+  clearTimeout(toast._timeout);
+  toast._timeout = setTimeout(() => {
+    toast.classList.add('hidden');
+  }, 2000);
+}
+
+async function loadActiveDutyEngineers() {
+  if (!cachedActiveEngineers || cachedActiveEngineers.length === 0) {
+    const uData = await apiRequest('/api/users');
+    cachedActiveEngineers = (uData.users || []).filter((u) => u.active && u.role === 'DUTY_ENGINEER');
+  }
+  return cachedActiveEngineers;
+}
+
+async function loadWeeklyShifts() {
+  const tbody = document.getElementById('shiftMatrixBody');
+  const banner = document.getElementById('scheduleWeekHeading');
+  const titleEl = document.getElementById('scheduleTabTitle');
+  const subEl = document.getElementById('scheduleTabSubtitle');
+
+  const weekInfo = getWeekRange(currentWeekOffset);
+  if (banner) {
+    banner.textContent = weekInfo.headerTitle;
+  }
+
+  const isAdmin = currentUser?.role === 'ADMIN';
+
+  if (titleEl && subEl) {
+    if (isAdmin) {
+      titleEl.textContent = 'Weekly Shift Schedule Planner';
+      subEl.textContent = 'Assign duty engineers across daily 8-hour monitoring periods. Changes save instantly.';
+    } else {
+      titleEl.textContent = 'My Weekly Shift Schedule';
+      subEl.textContent = 'Your assigned shifts for the week. 10-minute handover overlaps occur prior to shift conclusion.';
+    }
+  }
+
+  if (!tbody) return;
+
+  try {
+    if (isAdmin) {
+      await loadActiveDutyEngineers();
+    }
+
+    const data = await apiRequest('/api/shifts');
+    const shifts = data.shifts || [];
+
+    tbody.innerHTML = '';
+
+    weekInfo.days.forEach((day) => {
+      const tr = document.createElement('tr');
+      if (day.isToday && currentWeekOffset === 0) {
+        tr.className = 'today-row';
+      }
+
+      // 1. Period column
+      const tdPeriod = document.createElement('td');
+      tdPeriod.className = 'period-cell';
+      tdPeriod.textContent = day.dateLabel;
+      tr.appendChild(tdPeriod);
+
+      // 2. 3 Shift slots
+      SHIFT_SLOTS.forEach((slot) => {
+        const td = document.createElement('td');
+        const shift = shifts.find(
+          (s) => s.day_of_week === day.dayIndex && s.start_time.startsWith(slot.startTime)
+        );
+
+        if (isAdmin) {
+          const select = document.createElement('select');
+          select.className = `shift-matrix-select ${shift ? 'assigned' : 'unassigned'}`;
+          select.setAttribute('data-day', day.dayIndex);
+          select.setAttribute('data-start', slot.startTime);
+          select.setAttribute('data-end', slot.endTime);
+
+          const defaultOpt = document.createElement('option');
+          defaultOpt.value = '';
+          defaultOpt.textContent = '— Unassigned —';
+          select.appendChild(defaultOpt);
+
+          cachedActiveEngineers.forEach((eng) => {
+            const opt = document.createElement('option');
+            opt.value = eng.id;
+            opt.textContent = eng.name;
+            if (shift && shift.user_id === eng.id) {
+              opt.selected = true;
+            }
+            select.appendChild(opt);
+          });
+
+          select.addEventListener('change', async () => {
+            const userId = select.value ? parseInt(select.value, 10) : null;
+            try {
+              select.classList.remove('saved-flash');
+              await apiRequest('/api/shifts/slot', 'PUT', {
+                dayOfWeek: day.dayIndex,
+                startTime: slot.startTime,
+                endTime: slot.endTime,
+                userId,
+              });
+              select.classList.toggle('assigned', Boolean(userId));
+              select.classList.toggle('unassigned', !userId);
+              select.classList.add('saved-flash');
+              showScheduleToast('✓ Shift saved');
+              setTimeout(() => select.classList.remove('saved-flash'), 800);
+            } catch (err) {
+              alert(`Failed to save shift: ${err.message}`);
+              loadWeeklyShifts();
+            }
+          });
+
+          td.appendChild(select);
+        } else {
+          const isMyShift = shift && shift.user_id === currentUser?.id;
+          if (isMyShift) {
+            td.innerHTML = `
+              <div class="duty-my-shift">
+                <span class="status-dot green"></span>
+                <span>${currentUser.name} (You)</span>
+              </div>
+            `;
+          } else {
+            td.innerHTML = '<div class="duty-empty-cell">—</div>';
+          }
+        }
+
+        tr.appendChild(td);
+      });
+
+      tbody.appendChild(tr);
+    });
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="4" class="alert-error" style="text-align:center;">Failed to load schedule: ${err.message}</td></tr>`;
+  }
+}
+
+// Week Navigation & Quick Actions
+document.getElementById('schedPrevWeekBtn')?.addEventListener('click', () => {
+  currentWeekOffset -= 1;
+  loadWeeklyShifts();
+});
+
+document.getElementById('schedCurrentWeekBtn')?.addEventListener('click', () => {
+  currentWeekOffset = 0;
+  loadWeeklyShifts();
+});
+
+document.getElementById('schedNextWeekBtn')?.addEventListener('click', () => {
+  currentWeekOffset += 1;
+  loadWeeklyShifts();
+});
+
+document.getElementById('schedAutoRotateBtn')?.addEventListener('click', async () => {
+  await loadActiveDutyEngineers();
+
+  if (cachedActiveEngineers.length === 0) {
+    alert('No active Duty Engineers found. Please create engineers under User Management first.');
+    return;
+  }
+
+  const names = cachedActiveEngineers.map((e) => e.name).join(', ');
+  if (!confirm(`Auto-assign active duty engineers (${names}) in rotation across all 21 shifts for the week?`)) {
+    return;
+  }
+
+  const assignments = [];
+  const dayIndices = [1, 2, 3, 4, 5, 6, 0];
+  let engIdx = 0;
+
+  for (const day of dayIndices) {
+    for (const slot of SHIFT_SLOTS) {
+      const eng = cachedActiveEngineers[engIdx % cachedActiveEngineers.length];
+      assignments.push({
+        dayOfWeek: day,
+        startTime: slot.startTime,
+        endTime: slot.endTime,
+        userId: eng.id,
+      });
+      engIdx++;
+    }
+  }
+
+  try {
+    await apiRequest('/api/shifts/batch', 'POST', { assignments });
+    showScheduleToast('✓ Full week auto-rotated');
+    loadWeeklyShifts();
+  } catch (err) {
+    alert(`Failed to auto-rotate week: ${err.message}`);
+  }
+});
+
+document.getElementById('schedClearAllBtn')?.addEventListener('click', async () => {
+  if (!confirm('Clear all shift assignments for the entire week?')) return;
+
+  const assignments = [];
+  const dayIndices = [1, 2, 3, 4, 5, 6, 0];
+  for (const day of dayIndices) {
+    for (const slot of SHIFT_SLOTS) {
+      assignments.push({
+        dayOfWeek: day,
+        startTime: slot.startTime,
+        endTime: slot.endTime,
+        userId: null,
+      });
+    }
+  }
+
+  try {
+    await apiRequest('/api/shifts/batch', 'POST', { assignments });
+    showScheduleToast('✓ Schedule cleared');
+    loadWeeklyShifts();
+  } catch (err) {
+    alert(`Failed to clear schedule: ${err.message}`);
+  }
+});
+
+
+// ── Audit Trail ──────────────────────────────────────────────────────────────
+async function loadAuditsTable() {
+  const tbody = document.getElementById('auditsTableBody');
+  if (!tbody) return;
+  tbody.innerHTML = '<tr><td colspan="4">Loading audit logs...</td></tr>';
+
+  try {
+    const data = await apiRequest('/api/audits');
+    tbody.innerHTML = '';
+    data.audits.forEach((a) => {
+      const tr = document.createElement('tr');
+      const timeStr = new Date(a.timestamp).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
+      tr.innerHTML = `
+        <td style="font-family:var(--font-mono);font-size:0.78rem;color:var(--text-tertiary);">${timeStr} IST</td>
+        <td><strong>${a.name || 'System'}</strong> <span style="color:var(--text-tertiary);font-size:0.78rem">(@${a.username || 'sys'})</span></td>
+        <td><span class="badge badge-idle">${a.action}</span></td>
+        <td style="font-size:0.8rem;color:var(--text-secondary);">${a.details || ''}</td>
+      `;
+      tbody.appendChild(tr);
+    });
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="4" class="alert-error">${err.message}</td></tr>`;
+  }
+}
+
+// Close Modals
+document.querySelectorAll('.closeModalBtn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.modal-overlay').forEach((m) => {
+      if (m.id !== 'loginModal') m.classList.add('hidden');
+    });
+  });
+});
+
+// ── Operational System Configuration (Admin Only) ───────────────────────────
+let draftClients = [];
+let selectedAdminClientId = 'mt';
+
+function slugifyClientIdClient(name) {
+  return String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+async function loadSystemSettings() {
+  const successAlert = document.getElementById('settingsAlertSuccess');
+  const errorAlert = document.getElementById('settingsAlertError');
+  if (successAlert) successAlert.classList.add('hidden');
+  if (errorAlert) errorAlert.classList.add('hidden');
+
+  try {
+    const data = await apiRequest('/api/settings');
+    originalSettings = data.settings;
+    populateSettingsForm(data.settings);
+  } catch (err) {
+    if (errorAlert) {
+      errorAlert.textContent = `Failed to load settings: ${err.message}`;
+      errorAlert.classList.remove('hidden');
+    }
+  }
+}
+
+function syncDraftMtFromInputs() {
+  const mt = draftClients.find((c) => c.id === 'mt');
+  if (!mt) return;
+  mt.config = {
+    portalUrl: document.getElementById('mtPortalUrl')?.value.trim() || '',
+    portalLoginEmail: document.getElementById('mtPortalLoginEmail')?.value.trim().toLowerCase() || '',
+    incidentViewerUrl: document.getElementById('mtIncidentViewerUrl')?.value.trim() || '',
+    portalCheckIntervalMinutes: parseInt(document.getElementById('mtPortalInterval')?.value, 10) || 5,
+    monitoredEmail: document.getElementById('mtMonitoredEmail')?.value.trim().toLowerCase() || '',
+    emailCheckIntervalMinutes: parseInt(document.getElementById('mtEmailInterval')?.value, 10) || 2,
+  };
+}
+
+function renderAdminClients() {
+  const tabsEl = document.getElementById('adminClientTabs');
+  const mtPanel = document.getElementById('mtClientConfigPanel');
+  const comingPanel = document.getElementById('comingSoonClientPanel');
+  const comingNameEl = document.getElementById('comingSoonClientName');
+
+  if (!draftClients.some((c) => c.id === selectedAdminClientId)) {
+    selectedAdminClientId = 'mt';
+  }
+
+  if (tabsEl) {
+    tabsEl.innerHTML = '';
+    draftClients.forEach((client) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `client-tab-pill${client.id === selectedAdminClientId ? ' active' : ''}`;
+
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = client.name;
+
+      const statusBadge = document.createElement('span');
+      statusBadge.className = client.supported ? 'badge badge-ok' : 'badge badge-warning';
+      statusBadge.textContent = client.supported ? 'Active' : 'Coming Soon';
+
+      btn.appendChild(nameSpan);
+      btn.appendChild(statusBadge);
+      btn.addEventListener('click', () => {
+        if (selectedAdminClientId === 'mt') syncDraftMtFromInputs();
+        selectedAdminClientId = client.id;
+        renderAdminClients();
+      });
+      tabsEl.appendChild(btn);
+    });
+  }
+
+  const activeClient = draftClients.find((c) => c.id === selectedAdminClientId);
+  if (activeClient && activeClient.id === 'mt' && activeClient.supported) {
+    mtPanel?.classList.remove('hidden');
+    comingPanel?.classList.add('hidden');
+    const cfg = activeClient.config || {};
+    const setVal = (id, val) => {
+      const el = document.getElementById(id);
+      if (el && val !== undefined && val !== null) el.value = val;
+    };
+    setVal('mtPortalUrl', cfg.portalUrl || '');
+    setVal('mtPortalLoginEmail', cfg.portalLoginEmail || '');
+    setVal('mtIncidentViewerUrl', cfg.incidentViewerUrl || '');
+    setVal('mtPortalInterval', cfg.portalCheckIntervalMinutes || 5);
+    setVal('mtMonitoredEmail', cfg.monitoredEmail || '');
+    setVal('mtEmailInterval', cfg.emailCheckIntervalMinutes || 2);
+  } else if (activeClient) {
+    mtPanel?.classList.add('hidden');
+    comingPanel?.classList.remove('hidden');
+    if (comingNameEl) comingNameEl.textContent = activeClient.name;
+  }
+}
+
+function populateSettingsForm(s) {
+  if (!s) return;
+  const setVal = (id, val) => {
+    const el = document.getElementById(id);
+    if (el && val !== undefined && val !== null) el.value = val;
+  };
+
+  if (!Array.isArray(s.clients)) {
+    const errorAlert = document.getElementById('settingsAlertError');
+    if (errorAlert) {
+      errorAlert.textContent = 'Running backend process is outdated — please restart Watch Desk server (npm start) to load and save Client Configuration.';
+      errorAlert.classList.remove('hidden');
+    }
+  }
+
+  draftClients = (s.clients || []).map((c) => ({
+    id: c.id,
+    name: c.name,
+    supported: Boolean(c.supported),
+    config: c.config ? { ...c.config } : null,
+  }));
+  if (!draftClients.some((c) => c.id === selectedAdminClientId)) {
+    selectedAdminClientId = 'mt';
+  }
+  renderAdminClients();
+
+  setVal('settingShiftDuration', s.shiftDurationHours);
+
+  setVal('settingSmtpHost', s.smtpHost || '');
+  setVal('settingSmtpPort', s.smtpPort || 587);
+  const secureEl = document.getElementById('settingSmtpSecure');
+  if (secureEl) secureEl.checked = Boolean(s.smtpSecure);
+  setVal('settingSmtpUser', s.smtpUser || '');
+  setVal('settingSmtpPass', '');
+  setVal('settingSmtpFrom', s.smtpFrom || '');
+  const smtpHint = document.getElementById('settingSmtpPassHint');
+  if (smtpHint) smtpHint.textContent = s.smtpPassConfigured ? 'Password saved (leave blank to keep)' : 'Not configured';
+
+  setVal('settingGraphTenantId', s.graphTenantId || '');
+  setVal('settingGraphClientId', s.graphClientId || '');
+  setVal('settingGraphClientSecret', '');
+  setVal('settingGraphSenderEmail', s.graphSenderEmail || '');
+  const graphHint = document.getElementById('settingGraphSecretHint');
+  if (graphHint) graphHint.textContent = s.graphClientSecretConfigured ? 'Client secret saved (leave blank to keep)' : 'Not configured';
+}
+
+document.getElementById('createClientBtn')?.addEventListener('click', () => {
+  const input = document.getElementById('newClientNameInput');
+  const name = (input?.value || '').trim();
+  const id = slugifyClientIdClient(name);
+  if (!name || !id) {
+    alert('Please enter a valid client name.');
+    return;
+  }
+  if (draftClients.some((c) => c.id === id || c.name.toLowerCase() === name.toLowerCase())) {
+    alert(`Client "${name}" already exists.`);
+    return;
+  }
+  if (selectedAdminClientId === 'mt') syncDraftMtFromInputs();
+  draftClients.push({
+    id,
+    name,
+    supported: false,
+    config: null,
+  });
+  if (input) input.value = '';
+  selectedAdminClientId = id;
+  renderAdminClients();
+});
+
+document.getElementById('deleteSelectedClientBtn')?.addEventListener('click', () => {
+  if (selectedAdminClientId === 'mt') return;
+  draftClients = draftClients.filter((c) => c.id !== selectedAdminClientId);
+  selectedAdminClientId = 'mt';
+  renderAdminClients();
+});
+
+document.querySelectorAll('.reset-settings-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    if (originalSettings) {
+      populateSettingsForm(originalSettings);
+      document.getElementById('settingsAlertSuccess')?.classList.add('hidden');
+      document.getElementById('settingsAlertError')?.classList.add('hidden');
+    }
+  });
+});
+
+async function saveAdminSettingsPatch(payload, saveBtn, defaultLabel) {
+  const successAlert = document.getElementById('settingsAlertSuccess');
+  const errorAlert = document.getElementById('settingsAlertError');
+  if (successAlert) successAlert.classList.add('hidden');
+  if (errorAlert) errorAlert.classList.add('hidden');
+
+  try {
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Saving Configuration...';
+    }
+    const res = await apiRequest('/api/settings', 'PUT', payload);
+    originalSettings = res.settings;
+    populateSettingsForm(res.settings);
+    if (successAlert) {
+      successAlert.textContent = 'Configuration saved and active in the monitoring engine!';
+      successAlert.classList.remove('hidden');
+    }
+  } catch (err) {
+    if (errorAlert) {
+      errorAlert.textContent = `Failed to save configuration: ${err.message}`;
+      errorAlert.classList.remove('hidden');
+    }
+  } finally {
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = defaultLabel;
+    }
+  }
+}
+
+document.getElementById('clientConfigForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  syncDraftMtFromInputs();
+  await saveAdminSettingsPatch(
+    { clients: draftClients },
+    document.getElementById('saveClientsBtn'),
+    'Save Client Monitoring',
+  );
+});
+
+document.getElementById('shiftDefaultsForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  await saveAdminSettingsPatch(
+    { shiftDurationHours: parseFloat(document.getElementById('settingShiftDuration').value) },
+    document.getElementById('saveShiftDefaultsBtn'),
+    'Save Shift Defaults',
+  );
+});
+
+document.getElementById('emailConfigForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const payload = {
+    smtpHost: document.getElementById('settingSmtpHost')?.value.trim() || '',
+    smtpPort: parseInt(document.getElementById('settingSmtpPort')?.value || '587', 10) || 587,
+    smtpSecure: Boolean(document.getElementById('settingSmtpSecure')?.checked),
+    smtpUser: document.getElementById('settingSmtpUser')?.value.trim() || '',
+    smtpFrom: document.getElementById('settingSmtpFrom')?.value.trim() || '',
+    graphTenantId: document.getElementById('settingGraphTenantId')?.value.trim() || '',
+    graphClientId: document.getElementById('settingGraphClientId')?.value.trim() || '',
+    graphSenderEmail: document.getElementById('settingGraphSenderEmail')?.value.trim() || '',
+  };
+  const smtpPassVal = document.getElementById('settingSmtpPass')?.value || '';
+  if (smtpPassVal) payload.smtpPass = smtpPassVal;
+  const graphSecretVal = document.getElementById('settingGraphClientSecret')?.value || '';
+  if (graphSecretVal) payload.graphClientSecret = graphSecretVal;
+
+  await saveAdminSettingsPatch(
+    payload,
+    document.getElementById('saveEmailConfigBtn'),
+    'Save Email Configuration',
+  );
+});
+
+document.getElementById('testSystemEmailBtn')?.addEventListener('click', async () => {
+  const btn = document.getElementById('testSystemEmailBtn');
+  const statusEl = document.getElementById('testSystemEmailStatus');
+  const to = document.getElementById('testSystemEmailAddress')?.value.trim() || currentUser?.email || '';
+  if (statusEl) {
+    statusEl.className = 'hidden';
+    statusEl.textContent = '';
+  }
+  try {
+    if (btn) { btn.disabled = true; btn.textContent = 'Sending...'; }
+    const res = await apiRequest('/api/settings/test-email', 'POST', { to });
+    if (statusEl) {
+      statusEl.className = 'alert-success';
+      statusEl.textContent = res.message || `Test email sent to ${to}`;
+    }
+  } catch (err) {
+    if (statusEl) {
+      statusEl.className = 'alert-error';
+      statusEl.textContent = err.message;
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Send Test Email'; }
+  }
+});
+
+// ── Per-Engineer Interactive Microsoft Connect Modal ─────────────────────────
+let msConnectTimer = null;
+let msFrameInFlight = false;
+let msObjectUrl = null;
+let msActiveTab = 'outlook';
+
+function setMsConnectTabUI(tab) {
+  msActiveTab = tab === 'teams' ? 'teams' : 'outlook';
+  const outlookBtn = document.getElementById('msTabOutlookBtn');
+  const teamsBtn = document.getElementById('msTabTeamsBtn');
+  if (outlookBtn) {
+    outlookBtn.classList.toggle('btn-primary', msActiveTab === 'outlook');
+    outlookBtn.classList.toggle('btn-outline', msActiveTab !== 'outlook');
+  }
+  if (teamsBtn) {
+    teamsBtn.classList.toggle('btn-primary', msActiveTab === 'teams');
+    teamsBtn.classList.toggle('btn-outline', msActiveTab !== 'teams');
+  }
+}
+
+function stopMicrosoftConnectPolling(notifyBackend = false) {
+  if (msConnectTimer) {
+    clearTimeout(msConnectTimer);
+    msConnectTimer = null;
+  }
+  if (msObjectUrl) {
+    URL.revokeObjectURL(msObjectUrl);
+    msObjectUrl = null;
+  }
+  if (notifyBackend && authToken) {
+    fetch('/api/microsoft/connect/close', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${authToken}` },
+    }).catch(() => {});
+  }
+}
+
+async function fetchMicrosoftConnectFrame() {
+  if (!authToken || msFrameInFlight) return;
+  const modal = document.getElementById('microsoftConnectModal');
+  if (!modal || modal.classList.contains('hidden')) return;
+
+  msFrameInFlight = true;
+  try {
+    const resp = await fetch(`/api/microsoft/connect/frame?t=${Date.now()}`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    if (!resp.ok) return;
+    const urlHeader = resp.headers.get('X-Microsoft-Url');
+    const tabHeader = resp.headers.get('X-Microsoft-Tab');
+    if (tabHeader) setMsConnectTabUI(tabHeader);
+    const urlLabel = document.getElementById('msCurrentUrlLabel');
+    if (urlLabel && urlHeader) urlLabel.textContent = urlHeader;
+
+    const blob = await resp.blob();
+    const img = document.getElementById('msViewportImg');
+    if (img) {
+      const nextUrl = URL.createObjectURL(blob);
+      img.src = nextUrl;
+      if (msObjectUrl) URL.revokeObjectURL(msObjectUrl);
+      msObjectUrl = nextUrl;
+    }
+  } catch (_) {
+  } finally {
+    msFrameInFlight = false;
+  }
+}
+
+function scheduleMicrosoftConnectPoll() {
+  if (msConnectTimer) clearTimeout(msConnectTimer);
+  const modal = document.getElementById('microsoftConnectModal');
+  if (!modal || modal.classList.contains('hidden')) return;
+  msConnectTimer = setTimeout(async () => {
+    await fetchMicrosoftConnectFrame();
+    scheduleMicrosoftConnectPoll();
+  }, 650);
+}
+
+async function openMicrosoftConnectModal() {
+  const modal = document.getElementById('microsoftConnectModal');
+  const errEl = document.getElementById('msConnectError');
+  const okEl = document.getElementById('msConnectSuccess');
+  if (!modal) return;
+  if (errEl) errEl.classList.add('hidden');
+  if (okEl) okEl.classList.add('hidden');
+
+  try {
+    const res = await apiRequest('/api/microsoft/connect/start', 'POST');
+    setMsConnectTabUI(res.activeTab || 'outlook');
+    const urlLabel = document.getElementById('msCurrentUrlLabel');
+    if (urlLabel) urlLabel.textContent = res.url || 'Opening Microsoft Outlook Web...';
+    modal.classList.remove('hidden');
+    await fetchMicrosoftConnectFrame();
+    scheduleMicrosoftConnectPoll();
+  } catch (err) {
+    alert(`Cannot open Microsoft Connect: ${err.message}`);
+  }
+}
+
+async function sendMicrosoftInput(payload) {
+  await apiRequest('/api/microsoft/connect/input', 'POST', payload);
+  await fetchMicrosoftConnectFrame();
+}
+
+document.getElementById('openMicrosoftConnectBtn')?.addEventListener('click', openMicrosoftConnectModal);
+document.getElementById('readinessOpenMsBtn')?.addEventListener('click', openMicrosoftConnectModal);
+document.getElementById('handoverConnectMsBtn')?.addEventListener('click', () => {
+  document.getElementById('incomingHandoverModal')?.classList.add('hidden');
+  openMicrosoftConnectModal();
+});
+document.getElementById('readinessOpen2faBtn')?.addEventListener('click', () => {
+  switchTab('settingsTab');
+  openSettingsSubpage('security2fa');
+});
+document.getElementById('handoverSetup2faBtn')?.addEventListener('click', () => {
+  document.getElementById('incomingHandoverModal')?.classList.add('hidden');
+  switchTab('settingsTab');
+  openSettingsSubpage('security2fa');
+});
+
+document.getElementById('msTabOutlookBtn')?.addEventListener('click', async () => {
+  const errEl = document.getElementById('msConnectError');
+  if (errEl) errEl.classList.add('hidden');
+  try {
+    const res = await apiRequest('/api/microsoft/connect/navigate', 'POST', { target: 'outlook' });
+    setMsConnectTabUI(res.activeTab);
+    await fetchMicrosoftConnectFrame();
+  } catch (err) {
+    if (errEl) { errEl.textContent = err.message; errEl.classList.remove('hidden'); }
+  }
+});
+
+document.getElementById('msTabTeamsBtn')?.addEventListener('click', async () => {
+  const errEl = document.getElementById('msConnectError');
+  if (errEl) errEl.classList.add('hidden');
+  try {
+    const res = await apiRequest('/api/microsoft/connect/navigate', 'POST', { target: 'teams' });
+    setMsConnectTabUI(res.activeTab);
+    await fetchMicrosoftConnectFrame();
+  } catch (err) {
+    if (errEl) { errEl.textContent = err.message; errEl.classList.remove('hidden'); }
+  }
+});
+
+document.getElementById('msReloadTabBtn')?.addEventListener('click', async () => {
+  try {
+    await apiRequest('/api/microsoft/connect/navigate', 'POST', { target: msActiveTab, reload: true });
+    await fetchMicrosoftConnectFrame();
+  } catch (_) {}
+});
+
+document.getElementById('msViewportWrapper')?.addEventListener('click', async (e) => {
+  const img = document.getElementById('msViewportImg');
+  if (!img) return;
+  const rect = img.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const x = Math.round(((e.clientX - rect.left) / rect.width) * 1400);
+  const y = Math.round(((e.clientY - rect.top) / rect.height) * 900);
+  try {
+    await sendMicrosoftInput({ type: 'click', x, y });
+  } catch (_) {}
+});
+
+document.getElementById('msViewportWrapper')?.addEventListener('wheel', async (e) => {
+  e.preventDefault();
+  try {
+    await sendMicrosoftInput({ type: 'wheel', deltaY: e.deltaY });
+  } catch (_) {}
+}, { passive: false });
+
+document.getElementById('msViewportWrapper')?.addEventListener('keydown', async (e) => {
+  const specialKeys = ['Enter', 'Tab', 'Backspace', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Delete'];
+  if (specialKeys.includes(e.key)) {
+    e.preventDefault();
+    await sendMicrosoftInput({ type: 'key', key: e.key }).catch(() => {});
+  } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
+    e.preventDefault();
+    await sendMicrosoftInput({ type: 'type', text: e.key }).catch(() => {});
+  }
+});
+
+async function submitMsTypeInput() {
+  const input = document.getElementById('msTypeInput');
+  const text = input?.value || '';
+  if (!text) return;
+  try {
+    await sendMicrosoftInput({ type: 'type', text });
+    input.value = '';
+  } catch (err) {
+    const errEl = document.getElementById('msConnectError');
+    if (errEl) { errEl.textContent = err.message; errEl.classList.remove('hidden'); }
+  }
+}
+
+document.getElementById('msSendTextBtn')?.addEventListener('click', submitMsTypeInput);
+document.getElementById('msTypeInput')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    submitMsTypeInput();
+  }
+});
+document.getElementById('msSendEnterBtn')?.addEventListener('click', () => sendMicrosoftInput({ type: 'key', key: 'Enter' }).catch(() => {}));
+document.getElementById('msSendBackspaceBtn')?.addEventListener('click', () => sendMicrosoftInput({ type: 'key', key: 'Backspace' }).catch(() => {}));
+document.getElementById('msSendTabBtn')?.addEventListener('click', () => sendMicrosoftInput({ type: 'key', key: 'Tab' }).catch(() => {}));
+
+document.getElementById('msCloseModalBtn')?.addEventListener('click', () => {
+  stopMicrosoftConnectPolling(true);
+  document.getElementById('microsoftConnectModal')?.classList.add('hidden');
+});
+
+document.getElementById('msVerifySaveBtn')?.addEventListener('click', async () => {
+  const btn = document.getElementById('msVerifySaveBtn');
+  const errEl = document.getElementById('msConnectError');
+  const okEl = document.getElementById('msConnectSuccess');
+  if (errEl) errEl.classList.add('hidden');
+  if (okEl) okEl.classList.add('hidden');
+
+  try {
+    if (btn) { btn.disabled = true; btn.textContent = 'Verifying Outlook & Teams...'; }
+    const res = await apiRequest('/api/microsoft/connect/verify', 'POST');
+    if (res.user) currentUser = res.user;
+    updateReadinessUI();
+    stopMicrosoftConnectPolling(false);
+    if (okEl) {
+      okEl.textContent = res.message || 'Microsoft Outlook & Teams connected!';
+      okEl.classList.remove('hidden');
+    }
+    setTimeout(() => {
+      document.getElementById('microsoftConnectModal')?.classList.add('hidden');
+    }, 900);
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+    await fetchMicrosoftConnectFrame();
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Verify & Save Connection'; }
+  }
+});
+
+// ── Initialize App ───────────────────────────────────────────────────────────
+initAuth();

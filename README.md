@@ -1,0 +1,134 @@
+# Watch Desk — Enterprise Incident Monitoring Control System
+
+Safety-critical, 24/7 incident monitoring platform designed to run on a Cloud Server / VM (or workstation) with the platform-independent **Watch Desk** Web Control Console (accessible on macOS and Windows).
+
+---
+
+## Key Capabilities
+
+1. **Centralized Cloud Server Execution & Multi-Target Live Screencast**:
+   - Playwright browser automation runs continuously behind the Outlook Fluent + Assertion `#2a2ca1` **Watch Desk** Web Control Console (`Activity & Telemetry` and `Live Browser View`).
+   - **Multi-Browser Screencast Grid**: Displays simultaneous, labeled live JPEG captures for every active Outlook monitored mailbox, Assertion Cloud portal account, and Microsoft Teams personal delivery.
+   - **24×7 Stability & Immediate Emergency Stop**: Shift loops use a per-run `AbortController` (`signal`) so **Emergency Stop Shift** and handover immediately abort in-flight portal checks, retry loops, Outlook email checks, OTP polling, and Teams delivery while closing active browser contexts cleanly. Outlook Web tabs reload every 60 minutes to flush SPA memory, and `docker-compose.yml` mounts `./Logs:/app/Logs` and `./browser-sessions:/app/browser-sessions` with `json-file` log rotation (`20m` × `5`).
+
+2. **Client-Based Monitoring Configuration (`MT` + Extensible Clients)**:
+   - **Admin Client Management (`System Configuration`)**: Default active client **`MT`** is configured with its **Assertion Portal Check** (Portal Sign-in URL, Portal Login & OTP Email, Incident Viewer URL, check interval) and **Email Check** (Monitored Email, check interval). Admins can create additional client entries, which display **Coming Soon** until custom client portal workflows are implemented.
+   - **Duty Engineer Client Dropdown**: Duty Engineers simply select one or more active clients (e.g., `MT`) from a multi-select dropdown when starting a shift or accepting a handover (Coming Soon clients are shown as disabled). Selection is locked while a shift is running or scheduled, and resets blank on incoming handovers.
+   - **Automatic OTP Delivery & Isolated Portal Contexts**: Each portal login email retrieves its 6-character verification OTP from its own Outlook shared mailbox via a single multiplexed OTP polling tab (`requestOtpFromMailbox`), and portal checks run inside isolated Playwright `BrowserContext` sessions.
+
+3. **Personal Microsoft Teams `(You)` Hourly Reporting**:
+   - Automatically locates the signed-in Duty Engineer's personal self-chat matching `(You)` (supporting both `Name (You)` and `Name (CTR) (You)`).
+   - **Always-Send Clock-Hour Summary (`:00`)**: Dispatches one message per active selected client in a single Teams visit:
+     - `0` incidents: `01:00AM, 10 Oct 26 No Incident reported (MT)`
+     - `n` incidents: `01:00AM, 10 Oct 26 2 Incidents reported (MT)`
+   - **Deduplicated Incident Counting**: Counts distinct portal `Event ID`s (excluding duplicate GMT Timeline markers) and correlates that client's email alerts within ±5 minutes so each real incident counts strictly once. Transient check failures alert immediately via buzzer and Grafana Cloud OnCall without blocking end-of-hour reporting.
+
+4. **Per-Engineer Browser Buzzer, Offline Guard & Grafana Cloud OnCall**:
+   - **Per-Engineer Buzzer (`15%`–`100%`, default `45%`)**: Each Duty Engineer sets their own volume and clicks **Arm Sound** (unlocked automatically on click/Shift Start) to test and arm both `/alarm.wav` (served with HTTP `206 Partial Content` byte-range support for Safari/Chrome) and a local Web Audio API siren fallback. Audio buzzers ring **only on the active assigned Duty Engineer's session**.
+   - **Laptop Disconnect Buzzer Guard**: If the active Duty Runner's laptop loses Wi-Fi/internet or drops SSE for >2.5–6 seconds while Watch Desk stays open, Watch Desk flags `OFFLINE (LAPTOP)` and sounds the local Web Audio buzzer offline until acknowledged or reconnected.
+   - **Per-Engineer Grafana Cloud OnCall Routing**: Duty Engineers configure their own personal **OnCall Setup** Formatted Webhook URLs (Admins do not configure OnCall webhooks for engineers in the UI, and there is no Admin/system fallback). Alerts ring only the active Duty Engineer's phone over cellular/mobile data even when the laptop is offline or closed (with automatic `state: "ok"` resolution upon acknowledgment and a bounded 15-minute / 20-alert retry queue on network loss).
+
+5. **Per-Engineer Microsoft Isolation, Mandatory Security Gates & Role-Based Control**:
+   - **Per-Engineer Microsoft Sessions (`browser-sessions/<username>/`)**: Every Duty Engineer signs into their own personal Microsoft Outlook Web and Teams account right inside the Watch Desk **Connect Microsoft** modal. Email checks, portal OTP retrieval, and hourly Teams `(You)` messages run strictly under the active Duty Engineer's isolated browser profile — never a shared session.
+   - **Mandatory Shift Prerequisites**: Duty Engineers **must** complete both **Microsoft Authenticator (2FA)** enrollment and **Connect Microsoft** (Outlook Web + Teams Web verified) before starting a shift or accepting a handover.
+   - **Strict Password Policy & Credential Emails (SMTP + Microsoft Graph Fallback)**: Permanent passwords require at least 8 characters with 1 uppercase letter, 1 lowercase letter, 1 number, and 1 special symbol. Admin-assigned temporary passwords (8–20 characters) on user creation or password reset are emailed via **SMTP** (with automatic fallback to **Microsoft Graph API** if SMTP fails or is unconfigured).
+   - **Admin Console**: Manage users (**Serial No.** view, password resets, 2FA resets, activation), weekly shift rotation matrix, audit trail, System Email Delivery (SMTP + Microsoft Graph API + Test Email), and live **Assertion Portal Check** / **Email Check** / **Shift Defaults** settings without restarting the server. Admins cannot start shifts, receive handovers, or configure Duty Engineers' OnCall webhooks in the UI.
+   - **Duty Engineer Console**: Connect personal Microsoft session, enroll 2FA, configure personal Grafana OnCall webhook, arm audio buzzer, choose monitoring targets, start shifts (`Standard 8h`, `Until Specific Time`, or `Scheduled Start`), monitor live telemetry/activity stream/screencast/real-time `Alarms Detonated` count, and perform two-phase shift handovers (with 10-minute overlap window and missed-handover safety halt).
+   - **30-Day Per-Engineer Shift Logs (`Logs/`)**: Automatically maintains `Logs/<Engineer Name (username)>/<YYYY-MM-DD>, <Start Time> to <End Time>.log` containing all shift events (excluding 5s countdown ticks) and automatically deletes `.log` files older than 30 days.
+
+---
+
+## Quick Start (Watch Desk Web App)
+
+### 1. Install & Verify
+```bash
+npm ci
+npx playwright install chromium
+npm run doctor
+npm test
+```
+
+### 2. Configure Server Environment (`.env`)
+```bash
+cp .env.example .env
+```
+Set `PORT` (default `3000`) and `JWT_SECRET` in `.env` (plus optional `APP_URL`, SMTP, or Microsoft Graph settings). All operational and mail settings can also be managed live inside Admin → **System Settings** and persisted in SQLite (`data/automation.db`).
+
+### 3. Launch Watch Desk Control Server
+```bash
+npm start
+```
+Visit **http://localhost:3000** in any modern browser.
+- **Admin** logs in to configure System Settings (SMTP / Microsoft Graph API for onboarding emails, monitored mailboxes, portal URLs) and Duty Engineer accounts.
+- Each **Duty Engineer** logs in, changes their temporary password, sets up **2FA Setup** (Microsoft Authenticator), and clicks **Connect Microsoft** inside Watch Desk to sign into their personal Outlook Web & Teams session before starting or accepting a shift.
+
+### 4. Default Seed Credentials
+- **Admin**: `admin` / `Admin@123`
+- **Duty Engineer 1**: `engineer1` / `Engineer@123`
+- **Duty Engineer 2**: `engineer2` / `Engineer@123`
+
+*(Change default passwords, enroll 2FA, and connect Microsoft inside the Web Console.)*
+
+---
+
+## Command Reference
+
+| Command | Purpose |
+|---|---|
+| `npm start` | Starts the Watch Desk Web Control Center & REST API server (port `3000`) |
+| `npm run start:server` | Alias to start the Watch Desk server |
+| `npm run setup -- --user <username>` | Optional local CLI helper to log into an engineer's Microsoft profile on desktop |
+| `npm test` | Runs full verification suite (`node --test` integration checks + OTP extraction cases) |
+| `npm run doctor` | Verifies India timezone, desktop audio dependencies, writable paths, and Chromium launch |
+| `npm run stop:alarm` | Externally cancels active local desktop alarms and resets volume to 25% |
+| `npm run start:cli` | Runs legacy standalone CLI mode |
+
+---
+
+## Architecture Overview
+
+```text
+├── index.js                         # Legacy standalone CLI runner
+├── browser-sessions/                # Per-Duty-Engineer isolated Chromium profiles (<username>/)
+├── Logs/                            # Auto-created 30-day per-Duty-Engineer shift log folders
+├── src/
+│   ├── config.js                    # Live settings provider & paired selection normalization
+│   ├── mailService.js               # Zero-dependency SMTP primary + Microsoft Graph API fallback emailer
+│   ├── shiftLogStore.js             # 30-day per-engineer shift log writer & auto-pruner
+│   ├── db/
+│   │   └── database.js              # SQLite persistence, password policy, Microsoft flags, shifts & settings
+│   ├── server/
+│   │   ├── apiServer.js             # HTTP REST API, 206 byte-range audio server, SSE & crash handlers
+│   │   ├── auth.js                  # HMAC-SHA256 JWT token generation & verification
+│   │   ├── totp.js                  # RFC 6238 TOTP 2FA engine (issuer: Watch Desk)
+│   │   ├── qrEncoder.js             # Zero-dependency ISO/IEC 18004 QR SVG generator
+│   │   ├── broadcaster.js           # Server-Sent Events (SSE) logs, status & multi-target frames
+│   │   ├── microsoftConnect.js      # Isolated headless Chromium manager for interactive Connect Microsoft UI
+│   │   ├── handoverManager.js       # Single-runner mutex, mandatory 2FA/MS gates, 3 shift modes & handover
+│   │   └── automationWorker.js      # Concurrent monitoring, AbortController shutdown & :00 Teams reports
+│   ├── browserSession.js            # Per-engineer Chromium profile loader & isolated portal BrowserContexts
+│   ├── emailMonitor.js              # Abort-safe multi-mailbox Outlook scanner, 60m tab refresh & OTP poller
+│   ├── portalChecker.js             # Abort-safe multi-portal checker & Event ID / timeline parser
+│   ├── teamsNotifier.js             # Abort-safe personal "(You)" Teams hourly status reporter
+│   ├── alarmPlayer.js               # Per-engineer desktop audio buzzer & bounded Grafana OnCall router
+│   ├── desktopAudio.js              # Cross-platform desktop audio commands (macOS, Linux, Windows)
+│   ├── networkMonitor.js            # Parallel TCP/DNS/HTTPS 3-stage connectivity probe
+│   ├── preflight.js                 # Desktop audio, timezone & Chromium preflight validator
+│   ├── setup.js                     # Optional CLI Outlook/Teams login helper (--user <username>)
+│   ├── scheduler.js                 # CLI startup scheduling helper
+│   ├── emailCoverage.js             # Minute-resolution email coverage ledger (used by legacy CLI)
+│   └── logger.js                    # Formatted console logger with live SSE subscriber broadcast
+├── public/
+│   ├── index.html                   # Watch Desk Control Center UI (Fluent layout & Connect Microsoft modal)
+│   ├── style.css                    # Outlook Fluent light theme with #2a2ca1 Assertion purple accents
+│   └── app.js                       # Client state, target pickers, Web Audio fallback & disconnect buzzer guard
+└── scripts/
+    ├── test_enterprise.js           # RBAC, 2FA, Microsoft gates, mail fallback, handover & abort tests
+    ├── test_parity.js               # Timezone, Teams (You) formatting & portal deduplication tests
+    ├── test_reporting.js            # Legacy CLI gated reporting tests
+    ├── test_otp_extraction.js       # Assertion Cloud OTP format regression tests
+    ├── test_portal_incident_age.js  # Live portal incident age diagnostic utility
+    ├── doctor.js                    # Environment sanity check script
+    ├── stop_alarm.js                # External alarm kill utility
+    └── generate_nuclear_alarm.py    # Script to regenerate sounds/alarm.wav
+```
