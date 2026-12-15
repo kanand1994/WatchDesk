@@ -19,23 +19,16 @@ Safety-critical, 24/7 incident monitoring platform designed to run on a Cloud Se
 
 ---
 
-### Step 1 — Get Watch Desk onto the Server (`/tmp` or `git clone`)
+### Step 1 — Download Watch Desk from GitHub Releases onto the Server
 
-- **From GitHub Releases `.tar.gz` (Recommended):**
-  ```bash
-  cd /tmp
-  # If the repository is Public:
-  curl -fLO https://github.com/kanand1994/WatchDesk/releases/download/v1.0.0/watch-desk-1.0.0.tar.gz
-  # (If Private, download watch-desk-1.0.0.tar.gz from GitHub Releases in a browser and scp it to /tmp/)
-  tar -xzf watch-desk-1.0.0.tar.gz
-  cd watch-desk-1.0.0
-  ```
-- **Or directly from `git clone`:**
-  ```bash
-  sudo dnf install -y git
-  git clone https://github.com/kanand1994/WatchDesk.git
-  cd WatchDesk
-  ```
+```bash
+cd /tmp
+# If the repository is Public:
+curl -fLO https://github.com/kanand1994/WatchDesk/releases/download/v1.0.0/watch-desk-1.0.0.tar.gz
+# (If Private, download watch-desk-1.0.0.tar.gz from GitHub Releases in a browser and scp it to /tmp/)
+tar -xzf watch-desk-1.0.0.tar.gz
+cd watch-desk-1.0.0
+```
 
 ---
 
@@ -44,11 +37,7 @@ Safety-critical, 24/7 incident monitoring platform designed to run on a Cloud Se
 #### Case 1: Domain Is NOT Available Yet (HTTP via Server IP)
 Use this when no DNS domain exists yet (for example during initial testing):
 ```bash
-# If installing from the extracted .tar.gz directory:
 sudo ./install.sh
-
-# If installing from the git clone directory:
-sudo ./deploy/install.sh
 ```
 1. When prompted **`Dedicated domain (...):`**, just press **Enter** to leave it blank.
 2. Find your server IP (`hostname -I | awk '{print $1}'`) and open **`http://<server-ip>`** in any browser.
@@ -56,11 +45,7 @@ sudo ./deploy/install.sh
 #### Case 2: Domain IS Available (Dedicated Website with HTTPS)
 Before running, create a DNS **`A`** record pointing your domain (e.g., `watchdesk.yourdomain.com`) to the server's public IP, and confirm it resolves (`dig +short watchdesk.yourdomain.com`). Then run:
 ```bash
-# If installing from the extracted .tar.gz directory:
 sudo ./install.sh --domain watchdesk.yourdomain.com --email admin@yourdomain.com --enable-https
-
-# If installing from the git clone directory:
-sudo ./deploy/install.sh --domain watchdesk.yourdomain.com --email admin@yourdomain.com --enable-https
 ```
 Open **`https://watchdesk.yourdomain.com`** in any browser.
 
