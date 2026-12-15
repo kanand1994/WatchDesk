@@ -1,6 +1,76 @@
 # Watch Desk — Enterprise Incident Monitoring Control System
 
-Safety-critical, 24/7 incident monitoring platform designed to run on a Cloud Server / VM (or workstation) with the platform-independent **Watch Desk** Web Control Console (accessible on macOS and Windows).
+Safety-critical, 24/7 incident monitoring platform designed to run on a Cloud Server / VM (or workstation) with the platform-independent **Watch Desk** Web Control Console (accessible from any computer).
+
+---
+
+## Server Installation & Testing (RHEL 9.x `x86_64`)
+
+### Prerequisites on the Server
+- Fresh or existing **RHEL 9.x (`x86_64`)** server with internet access and active `dnf` repositories.
+- Open inbound TCP ports **`80`** and **`443`** in your cloud/network firewall.
+- *(For HTTPS with Let's Encrypt)* A DNS **`A`** record pointing your domain (e.g., `watchdesk.assertion.cloud`) to the server's public IP.
+
+### 1. Install Watch Desk 24×7
+
+#### Option A — From GitHub Releases `.tar.gz` (Recommended)
+1. Download `watch-desk-1.0.0.tar.gz` from **[Releases](https://github.com/kanand1994/WatchDesk/releases)** onto the server `/tmp/`:
+   ```bash
+   cd /tmp
+   # If the repository is Public:
+   curl -fLO https://github.com/kanand1994/WatchDesk/releases/download/v1.0.0/watch-desk-1.0.0.tar.gz
+   ```
+   *(If the repository is Private, download `watch-desk-1.0.0.tar.gz` from the Releases page in a browser and upload it to `/tmp/` via `scp` / WinSCP.)*
+2. Extract and run the installer:
+   ```bash
+   tar -xzf watch-desk-1.0.0.tar.gz
+   cd watch-desk-1.0.0
+   # With domain + free Let's Encrypt HTTPS:
+   sudo ./install.sh --domain watchdesk.yourdomain.com --email admin@yourdomain.com --enable-https
+   # Or run HTTP-only by server IP first (press Enter at the domain prompt):
+   sudo ./install.sh
+   ```
+
+#### Option B — Directly from `git clone`
+```bash
+sudo dnf install -y git
+git clone https://github.com/kanand1994/WatchDesk.git
+cd WatchDesk
+sudo ./deploy/install.sh --domain watchdesk.yourdomain.com --email admin@yourdomain.com --enable-https
+# Or omit flags and press Enter to bind over HTTP by server IP
+```
+
+`install.sh` automatically installs **Node.js 22 LTS** (`node:sqlite`), **Nginx**, **Playwright Chromium** + OS dependencies, creates non-root user `watchdesk`, sets up `/opt/watch-desk/.env` with a generated `JWT_SECRET`, configures SELinux + `firewalld`, and starts `watch-desk.service` 24×7.
+
+### 2. Verify Server Health
+```bash
+sudo systemctl status watch-desk
+curl -fsS http://127.0.0.1:3000/api/health
+curl -s http://127.0.0.1 | grep -i title   # Expected: <title>Watch Desk — Control Center</title>
+sudo journalctl -u watch-desk -f
+```
+*(Useful later: `sudo certbot --nginx -d <your-domain> --redirect` once DNS points to the server; `cd /opt/watch-desk && sudo ./uninstall.sh` removes the service while keeping data/`.env`.)*
+
+### 3. Run & Test in a Browser (From Any Computer)
+
+Open **`https://watchdesk.yourdomain.com`** (or **`http://<server-ip>`**).
+
+#### Step A — Admin Setup (`admin` / `Admin@123`)
+1. Log in as **`admin`** / **`Admin@123`** *(change the Admin password immediately)*.
+2. Open **Settings → Two-Factor Authentication (2FA) → View** to enroll Microsoft Authenticator.
+3. Open **Settings → Client Monitoring → View** and confirm default client **`MT`** is pre-populated (`status-monitor@assertion.cloud`, `poc_mt@assertion.cloud`, portal URLs, and check intervals).
+4. *(Optional)* Open **Settings → Email Configuration → View** to configure SMTP or Microsoft Graph API credentials and verify via **Send Test Email**.
+5. Open **Settings → User Management → View** to manage Duty Engineer accounts (or use seeded accounts `engineer1` / `Engineer@123`, `engineer2` / `Engineer@123`).
+
+#### Step B — Duty Engineer Shift & Live Monitoring Test (`engineer1` / `Engineer@123`)
+1. Open the same URL in another browser or incognito window and log in as **`engineer1`** / **`Engineer@123`**.
+2. Complete mandatory prerequisites inside **Settings**:
+   - **Two-Factor Authentication (2FA) → View**: Enroll Microsoft Authenticator (6-digit code).
+   - **Microsoft Account → View → Connect Microsoft**: Sign into Outlook Web and Microsoft Teams in the remote interactive browser window, then click **Verify & Save Connection**.
+   - *(Optional)* **OnCall Phone Setup → View**: Save a Grafana Cloud OnCall webhook URL and click **Send Test Phone Alert**.
+   - **Buzzer & Audio Calibration → View**: Set alarm volume (`15%–100%`) and click **Arm Sound**.
+3. Return to **Dashboard** (left rail), select **`MT`** from the **Client(s)** dropdown, and click **Start 8h Shift**.
+4. Verify live Outlook scans, Assertion Portal OTP login & incident checks, and hourly `:00` Teams reporting via **Live Activity Stream** (Dashboard) and **Live View** (left rail).
 
 ---
 
@@ -12,7 +82,7 @@ Safety-critical, 24/7 incident monitoring platform designed to run on a Cloud Se
    - **24×7 Stability & Immediate Emergency Stop**: Shift loops use a per-run `AbortController` (`signal`) so **Emergency Stop Shift** and handover immediately abort in-flight portal checks, retry loops, Outlook email checks, OTP polling, and Teams delivery while closing active browser contexts cleanly. Outlook Web tabs reload every 60 minutes to flush SPA memory, and `docker-compose.yml` mounts `./Logs:/app/Logs` and `./browser-sessions:/app/browser-sessions` with `json-file` log rotation (`20m` × `5`).
 
 2. **Client-Based Monitoring Configuration (`MT` + Extensible Clients)**:
-   - **Admin Client Management (`System Configuration`)**: Default active client **`MT`** is configured with its **Assertion Portal Check** (Portal Sign-in URL, Portal Login & OTP Email, Incident Viewer URL, check interval) and **Email Check** (Monitored Email, check interval). Admins can create additional client entries, which display **Coming Soon** until custom client portal workflows are implemented.
+   - **Admin Client Management (`Settings → Client Monitoring`)**: Default active client **`MT`** is configured with its **Assertion Portal Check** (Portal Sign-in URL, Portal Login & OTP Email, Incident Viewer URL, check interval) and **Email Check** (Monitored Email, check interval). Admins can create additional client entries, which display **Coming Soon** until custom client portal workflows are implemented.
    - **Duty Engineer Client Dropdown**: Duty Engineers simply select one or more active clients (e.g., `MT`) from a multi-select dropdown when starting a shift or accepting a handover (Coming Soon clients are shown as disabled). Selection is locked while a shift is running or scheduled, and resets blank on incoming handovers.
    - **Automatic OTP Delivery & Isolated Portal Contexts**: Each portal login email retrieves its 6-character verification OTP from its own Outlook shared mailbox via a single multiplexed OTP polling tab (`requestOtpFromMailbox`), and portal checks run inside isolated Playwright `BrowserContext` sessions.
 
@@ -32,8 +102,8 @@ Safety-critical, 24/7 incident monitoring platform designed to run on a Cloud Se
    - **Per-Engineer Microsoft Sessions (`browser-sessions/<username>/`)**: Every Duty Engineer signs into their own personal Microsoft Outlook Web and Teams account right inside the Watch Desk **Connect Microsoft** modal. Email checks, portal OTP retrieval, and hourly Teams `(You)` messages run strictly under the active Duty Engineer's isolated browser profile — never a shared session.
    - **Mandatory Shift Prerequisites**: Duty Engineers **must** complete both **Microsoft Authenticator (2FA)** enrollment and **Connect Microsoft** (Outlook Web + Teams Web verified) before starting a shift or accepting a handover.
    - **Strict Password Policy & Credential Emails (SMTP + Microsoft Graph Fallback)**: Permanent passwords require at least 8 characters with 1 uppercase letter, 1 lowercase letter, 1 number, and 1 special symbol. Admin-assigned temporary passwords (8–20 characters) on user creation or password reset are emailed via **SMTP** (with automatic fallback to **Microsoft Graph API** if SMTP fails or is unconfigured).
-   - **Admin Console**: Manage users (**Serial No.** view, password resets, 2FA resets, activation), weekly shift rotation matrix, audit trail, System Email Delivery (SMTP + Microsoft Graph API + Test Email), and live **Assertion Portal Check** / **Email Check** / **Shift Defaults** settings without restarting the server. Admins cannot start shifts, receive handovers, or configure Duty Engineers' OnCall webhooks in the UI.
-   - **Duty Engineer Console**: Connect personal Microsoft session, enroll 2FA, configure personal Grafana OnCall webhook, arm audio buzzer, choose monitoring targets, start shifts (`Standard 8h`, `Until Specific Time`, or `Scheduled Start`), monitor live telemetry/activity stream/screencast/real-time `Alarms Detonated` count, and perform two-phase shift handovers (with 10-minute overlap window and missed-handover safety halt).
+   - **Admin Console**: Manage users (**Serial No.** view, password resets, 2FA resets, activation), weekly shift rotation matrix, audit trail, System Email Delivery (SMTP + Microsoft Graph API + Test Email), and live **Assertion Portal Check** / **Email Check** / **Shift Defaults** settings under **Settings** without restarting the server. Admins cannot start shifts, receive handovers, or configure Duty Engineers' OnCall webhooks in the UI.
+   - **Duty Engineer Console**: Connect personal Microsoft session, enroll 2FA, configure personal Grafana OnCall webhook, arm audio buzzer, select monitoring client(s), start standard **8h shifts** (`Start 8h Shift`), monitor live telemetry/activity stream/screencast/real-time `Alarms Detonated` count, and perform two-phase shift handovers (with 10-minute overlap window and missed-handover safety halt).
    - **30-Day Per-Engineer Shift Logs (`Logs/`)**: Automatically maintains `Logs/<Engineer Name (username)>/<YYYY-MM-DD>, <Start Time> to <End Time>.log` containing all shift events (excluding 5s countdown ticks) and automatically deletes `.log` files older than 30 days.
 
 ---
