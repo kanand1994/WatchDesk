@@ -8,52 +8,84 @@ Safety-critical, 24/7 incident monitoring platform designed to run on a Cloud Se
 
 ### Prerequisites on the Server
 - Fresh or existing **RHEL 9.x (`x86_64`)** server with internet access and active `dnf` repositories.
-- Open inbound TCP ports **`80`** and **`443`** in your cloud/network firewall.
-- *(For HTTPS with Let's Encrypt)* A DNS **`A`** record pointing your domain (e.g., `watchdesk.assertion.cloud`) to the server's public IP.
+- Open inbound TCP ports **`80`** (HTTP) and **`443`** (HTTPS) in your cloud/network firewall.
 
-### 1. Install Watch Desk 24×7
+### Why a Dedicated Domain Is Needed (and When You Can Skip It)
+- **Why a domain is needed for production:**
+  1. **Trusted HTTPS (Let's Encrypt SSL)**: Let's Encrypt only issues free TLS certificates for real DNS domain names—not raw IP addresses.
+  2. **Encrypted credentials & live browser streams**: Over `https://`, Duty Engineer logins, 2FA codes, JWT tokens, and remote Microsoft Outlook/Teams screencasts are encrypted across the internet.
+  3. **Browser & email links**: Onboarding/reset emails (`APP_URL`) link to your console domain, and modern browsers apply standard HTTPS audio permissions (`Arm Sound`).
+- **Currently don't have a domain?** Use **Case 1 (IP / HTTP)** below to install and test everything right now at `http://<server-ip>`. Once you purchase/assign a domain later, switch to **HTTPS** in one step without losing data.
 
-#### Option A — From GitHub Releases `.tar.gz` (Recommended)
-1. Download `watch-desk-1.0.0.tar.gz` from **[Releases](https://github.com/kanand1994/WatchDesk/releases)** onto the server `/tmp/`:
-   ```bash
-   cd /tmp
-   # If the repository is Public:
-   curl -fLO https://github.com/kanand1994/WatchDesk/releases/download/v1.0.0/watch-desk-1.0.0.tar.gz
-   ```
-   *(If the repository is Private, download `watch-desk-1.0.0.tar.gz` from the Releases page in a browser and upload it to `/tmp/` via `scp` / WinSCP.)*
-2. Extract and run the installer:
-   ```bash
-   tar -xzf watch-desk-1.0.0.tar.gz
-   cd watch-desk-1.0.0
-   # With domain + free Let's Encrypt HTTPS:
-   sudo ./install.sh --domain watchdesk.yourdomain.com --email admin@yourdomain.com --enable-https
-   # Or run HTTP-only by server IP first (press Enter at the domain prompt):
-   sudo ./install.sh
-   ```
+---
 
-#### Option B — Directly from `git clone`
+### Step 1 — Get Watch Desk onto the Server (`/tmp` or `git clone`)
+
+- **From GitHub Releases `.tar.gz` (Recommended):**
+  ```bash
+  cd /tmp
+  # If the repository is Public:
+  curl -fLO https://github.com/kanand1994/WatchDesk/releases/download/v1.0.0/watch-desk-1.0.0.tar.gz
+  # (If Private, download watch-desk-1.0.0.tar.gz from GitHub Releases in a browser and scp it to /tmp/)
+  tar -xzf watch-desk-1.0.0.tar.gz
+  cd watch-desk-1.0.0
+  ```
+- **Or directly from `git clone`:**
+  ```bash
+  sudo dnf install -y git
+  git clone https://github.com/kanand1994/WatchDesk.git
+  cd WatchDesk
+  ```
+
+---
+
+### Step 2 — Run the Installer (Pick Case 1 or Case 2)
+
+#### Case 1: Domain Is NOT Available Yet (HTTP via Server IP)
+Use this when no DNS domain exists yet (for example during initial testing):
 ```bash
-sudo dnf install -y git
-git clone https://github.com/kanand1994/WatchDesk.git
-cd WatchDesk
-sudo ./deploy/install.sh --domain watchdesk.yourdomain.com --email admin@yourdomain.com --enable-https
-# Or omit flags and press Enter to bind over HTTP by server IP
+# If installing from the extracted .tar.gz directory:
+sudo ./install.sh
+
+# If installing from the git clone directory:
+sudo ./deploy/install.sh
 ```
+1. When prompted **`Dedicated domain (...):`**, just press **Enter** to leave it blank.
+2. Find your server IP (`hostname -I | awk '{print $1}'`) and open **`http://<server-ip>`** in any browser.
+
+#### Case 2: Domain IS Available (Dedicated Website with HTTPS)
+Before running, create a DNS **`A`** record pointing your domain (e.g., `watchdesk.yourdomain.com`) to the server's public IP, and confirm it resolves (`dig +short watchdesk.yourdomain.com`). Then run:
+```bash
+# If installing from the extracted .tar.gz directory:
+sudo ./install.sh --domain watchdesk.yourdomain.com --email admin@yourdomain.com --enable-https
+
+# If installing from the git clone directory:
+sudo ./deploy/install.sh --domain watchdesk.yourdomain.com --email admin@yourdomain.com --enable-https
+```
+Open **`https://watchdesk.yourdomain.com`** in any browser.
+
+> **Already installed with Case 1 (IP) and got a domain later?**
+> Point DNS `A` record to the server IP, then re-run `sudo ./install.sh --domain watchdesk.yourdomain.com --email admin@yourdomain.com --enable-https` (preserves `data/` and `.env`), or run:
+> ```bash
+> sudo sed -i 's/server_name .*/server_name watchdesk.yourdomain.com;/' /etc/nginx/conf.d/watch-desk.conf
+> sudo certbot --nginx -d watchdesk.yourdomain.com --redirect
+> sudo systemctl enable --now certbot-renew.timer
+> ```
 
 `install.sh` automatically installs **Node.js 22 LTS** (`node:sqlite`), **Nginx**, **Playwright Chromium** + OS dependencies, creates non-root user `watchdesk`, sets up `/opt/watch-desk/.env` with a generated `JWT_SECRET`, configures SELinux + `firewalld`, and starts `watch-desk.service` 24×7.
 
-### 2. Verify Server Health
+### Step 3 — Verify Server Health
 ```bash
 sudo systemctl status watch-desk
 curl -fsS http://127.0.0.1:3000/api/health
 curl -s http://127.0.0.1 | grep -i title   # Expected: <title>Watch Desk — Control Center</title>
 sudo journalctl -u watch-desk -f
 ```
-*(Useful later: `sudo certbot --nginx -d <your-domain> --redirect` once DNS points to the server; `sudo /opt/watch-desk/uninstall.sh` removes everything installed, or pass `--keep-data` to keep `data/` and `.env`.)*
+*(To completely uninstall everything installed on the server later: `sudo /opt/watch-desk/uninstall.sh`, or pass `--keep-data` to keep `data/` and `.env`.)*
 
-### 3. Run & Test in a Browser (From Any Computer)
+### Step 4 — Run & Test in a Browser (From Any Computer)
 
-Open **`https://watchdesk.yourdomain.com`** (or **`http://<server-ip>`**).
+Open **`http://<server-ip>`** (Case 1) or **`https://watchdesk.yourdomain.com`** (Case 2).
 
 #### Step A — Admin Setup (`admin` / `Admin@123`)
 1. Log in as **`admin`** / **`Admin@123`** *(change the Admin password immediately)*.
