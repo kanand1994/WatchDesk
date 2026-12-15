@@ -230,15 +230,30 @@ curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1 || die "Watch De
 
 # 10. Configure Nginx reverse proxy + SELinux + firewalld
 log "Configuring Nginx reverse proxy (${NGINX_CONF})..."
+STATE_FILE="${INSTALL_DIR}/.install-state"
+if [[ -f "${STATE_FILE}" ]]; then
+  # shellcheck disable=SC1090
+  source "${STATE_FILE}" || true
+fi
+NGINX_WAS_ENABLED="${NGINX_WAS_ENABLED:-$(systemctl is-enabled nginx >/dev/null 2>&1 && echo true || echo false)}"
+SET_SEBOOL_HTTPD="${SET_SEBOOL_HTTPD:-false}"
+CREATED_FIREWALL_HTTP="${CREATED_FIREWALL_HTTP:-false}"
+CREATED_FIREWALL_HTTPS="${CREATED_FIREWALL_HTTPS:-false}"
+ENABLED_CERTBOT_TIMER="${ENABLED_CERTBOT_TIMER:-false}"
+
 mkdir -p "$(dirname "${NGINX_CONF}")"
-# Ensure RHEL's default nginx.conf server block does not hijack port 80 default_server
+# Backup original /etc/nginx/nginx.conf once and ensure its default block does not hijack port 80
 if [[ -f /etc/nginx/nginx.conf ]] && grep -q "default_server" /etc/nginx/nginx.conf; then
+  [[ ! -f /etc/nginx/nginx.conf.watchdesk.bak ]] && cp -p /etc/nginx/nginx.conf /etc/nginx/nginx.conf.watchdesk.bak
   sed -i 's/ default_server//g' /etc/nginx/nginx.conf
 fi
 sed -e "s|__SERVER_NAME__|${SERVER_NAME}|g" -e "s|__PORT__|${PORT}|g" \
   "${INSTALL_DIR}/nginx-watch-desk.conf.template" > "${NGINX_CONF}"
 
 if command -v getenforce >/dev/null 2>&1 && [[ "$(getenforce)" != "Disabled" ]]; then
+  if command -v getsebool >/dev/null 2>&1 && getsebool httpd_can_network_connect 2>/dev/null | grep -q "off$"; then
+    SET_SEBOOL_HTTPD="true"
+  fi
   log "Allowing Nginx -> localhost proxy under SELinux..."
   setsebool -P httpd_can_network_connect 1 >> "${LOG_FILE}" 2>&1
 fi
@@ -249,8 +264,12 @@ systemctl restart nginx
 
 if systemctl is-active --quiet firewalld 2>/dev/null; then
   log "Opening HTTP/HTTPS in firewalld..."
-  firewall-cmd --permanent --add-service=http >> "${LOG_FILE}" 2>&1 || true
-  firewall-cmd --permanent --add-service=https >> "${LOG_FILE}" 2>&1 || true
+  if ! firewall-cmd --permanent --query-service=http >/dev/null 2>&1; then
+    firewall-cmd --permanent --add-service=http >> "${LOG_FILE}" 2>&1 && CREATED_FIREWALL_HTTP="true" || true
+  fi
+  if ! firewall-cmd --permanent --query-service=https >/dev/null 2>&1; then
+    firewall-cmd --permanent --add-service=https >> "${LOG_FILE}" 2>&1 && CREATED_FIREWALL_HTTPS="true" || true
+  fi
   firewall-cmd --reload >> "${LOG_FILE}" 2>&1 || true
 fi
 
@@ -265,6 +284,9 @@ if [[ "${ENABLE_HTTPS}" == "true" && -n "${DOMAIN}" ]]; then
   dnf install -y certbot python3-certbot-nginx >> "${LOG_FILE}" 2>&1 || true
   if command -v certbot >/dev/null 2>&1 && [[ -n "${EMAIL}" ]]; then
     if certbot --nginx --non-interactive --agree-tos -m "${EMAIL}" -d "${DOMAIN}" --redirect >> "${LOG_FILE}" 2>&1; then
+      if ! systemctl is-enabled certbot-renew.timer >/dev/null 2>&1; then
+        ENABLED_CERTBOT_TIMER="true"
+      fi
       systemctl enable --now certbot-renew.timer >> "${LOG_FILE}" 2>&1 || true
       HTTPS_STATUS="HTTPS active via Let's Encrypt (${DOMAIN})"
     else
@@ -276,6 +298,16 @@ if [[ "${ENABLE_HTTPS}" == "true" && -n "${DOMAIN}" ]]; then
     log "WARNING: Certbot or email missing. Run later: sudo certbot --nginx -d ${DOMAIN}"
   fi
 fi
+
+cat > "${STATE_FILE}" <<EOF
+INSTALL_DOMAIN='${DOMAIN:-${INSTALL_DOMAIN:-}}'
+NGINX_WAS_ENABLED='${NGINX_WAS_ENABLED}'
+SET_SEBOOL_HTTPD='${SET_SEBOOL_HTTPD}'
+CREATED_FIREWALL_HTTP='${CREATED_FIREWALL_HTTP}'
+CREATED_FIREWALL_HTTPS='${CREATED_FIREWALL_HTTPS}'
+ENABLED_CERTBOT_TIMER='${ENABLED_CERTBOT_TIMER}'
+EOF
+chmod 600 "${STATE_FILE}"
 
 mv -f "${LOG_FILE}" "${INSTALL_DIR}/install.log" 2>/dev/null || true
 

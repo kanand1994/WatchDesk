@@ -49,7 +49,7 @@ curl -fsS http://127.0.0.1:3000/api/health
 curl -s http://127.0.0.1 | grep -i title   # Expected: <title>Watch Desk — Control Center</title>
 sudo journalctl -u watch-desk -f
 ```
-*(Useful later: `sudo certbot --nginx -d <your-domain> --redirect` once DNS points to the server; `cd /opt/watch-desk && sudo ./uninstall.sh` removes the service while keeping data/`.env`.)*
+*(Useful later: `sudo certbot --nginx -d <your-domain> --redirect` once DNS points to the server; `sudo /opt/watch-desk/uninstall.sh` removes everything installed, or pass `--keep-data` to keep `data/` and `.env`.)*
 
 ### 3. Run & Test in a Browser (From Any Computer)
 
