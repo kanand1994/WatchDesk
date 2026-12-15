@@ -18,6 +18,15 @@ ENABLE_HTTPS="false"
 SKIP_VERIFY="false"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEPLOY_DIR="${SCRIPT_DIR}"
+if [[ -f "${SCRIPT_DIR}/index.js" ]]; then
+  SOURCE_DIR="${SCRIPT_DIR}"
+elif [[ -f "${SCRIPT_DIR}/../index.js" ]]; then
+  SOURCE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+else
+  echo "ERROR: Cannot locate Watch Desk application files from ${SCRIPT_DIR}" >&2
+  exit 1
+fi
 LOG_FILE="/tmp/${APP_NAME}-install.log"
 
 log() {
@@ -68,12 +77,12 @@ if [[ -n "${DOMAIN}" && "${ENABLE_HTTPS}" == "false" && -t 0 ]]; then
   fi
 fi
 
-log "Starting ${APP_NAME} installation from ${SCRIPT_DIR}..."
+log "Starting ${APP_NAME} installation from ${SOURCE_DIR}..."
 
-# 1. Verify bundle integrity if integrity.sha256 is present
-if [[ "${SKIP_VERIFY}" == "false" && -f "${SCRIPT_DIR}/integrity.sha256" ]]; then
+# 1. Verify bundle integrity if integrity.sha256 is present (release tarballs)
+if [[ "${SKIP_VERIFY}" == "false" && -f "${SOURCE_DIR}/integrity.sha256" ]]; then
   log "Verifying package integrity (integrity.sha256)..."
-  (cd "${SCRIPT_DIR}" && sha256sum -c integrity.sha256 --quiet) || die "Package integrity verification failed."
+  (cd "${SOURCE_DIR}" && sha256sum -c integrity.sha256 --quiet) || die "Package integrity verification failed."
 fi
 
 # 2. Ensure RHEL 9 core packages + Nginx (fail loudly if nginx cannot install)
@@ -134,22 +143,26 @@ fi
 
 # 6. Copy application code into /opt/watch-desk (strictly preserve .env, data/, browser-sessions/, Logs/)
 log "Deploying application files to ${INSTALL_DIR}..."
-cp -f "${SCRIPT_DIR}/VERSION" "${INSTALL_DIR}/VERSION"
-cp -f "${SCRIPT_DIR}/index.js" "${INSTALL_DIR}/index.js"
-cp -f "${SCRIPT_DIR}/package.json" "${INSTALL_DIR}/package.json"
-cp -f "${SCRIPT_DIR}/package-lock.json" "${INSTALL_DIR}/package-lock.json"
-cp -f "${SCRIPT_DIR}/.env.example" "${INSTALL_DIR}/.env.example"
-cp -f "${SCRIPT_DIR}/README.md" "${INSTALL_DIR}/README.md"
-cp -f "${SCRIPT_DIR}/install.sh" "${INSTALL_DIR}/install.sh"
-cp -f "${SCRIPT_DIR}/uninstall.sh" "${INSTALL_DIR}/uninstall.sh"
-cp -f "${SCRIPT_DIR}/watch-desk.service" "${INSTALL_DIR}/watch-desk.service"
-cp -f "${SCRIPT_DIR}/nginx-watch-desk.conf.template" "${INSTALL_DIR}/nginx-watch-desk.conf.template"
-[[ -f "${SCRIPT_DIR}/integrity.sha256" ]] && cp -f "${SCRIPT_DIR}/integrity.sha256" "${INSTALL_DIR}/integrity.sha256"
+if [[ -f "${SOURCE_DIR}/VERSION" ]]; then
+  cp -f "${SOURCE_DIR}/VERSION" "${INSTALL_DIR}/VERSION"
+else
+  (cd "${SOURCE_DIR}" && node -p "require('./package.json').version" > "${INSTALL_DIR}/VERSION")
+fi
+cp -f "${SOURCE_DIR}/index.js" "${INSTALL_DIR}/index.js"
+cp -f "${SOURCE_DIR}/package.json" "${INSTALL_DIR}/package.json"
+cp -f "${SOURCE_DIR}/package-lock.json" "${INSTALL_DIR}/package-lock.json"
+cp -f "${SOURCE_DIR}/.env.example" "${INSTALL_DIR}/.env.example"
+cp -f "${SOURCE_DIR}/README.md" "${INSTALL_DIR}/README.md"
+cp -f "${DEPLOY_DIR}/install.sh" "${INSTALL_DIR}/install.sh"
+cp -f "${DEPLOY_DIR}/uninstall.sh" "${INSTALL_DIR}/uninstall.sh"
+cp -f "${DEPLOY_DIR}/watch-desk.service" "${INSTALL_DIR}/watch-desk.service"
+cp -f "${DEPLOY_DIR}/nginx-watch-desk.conf.template" "${INSTALL_DIR}/nginx-watch-desk.conf.template"
+[[ -f "${SOURCE_DIR}/integrity.sha256" ]] && cp -f "${SOURCE_DIR}/integrity.sha256" "${INSTALL_DIR}/integrity.sha256"
 chmod 755 "${INSTALL_DIR}/install.sh" "${INSTALL_DIR}/uninstall.sh"
 
 for dir in src public sounds scripts; do
   rm -rf "${INSTALL_DIR:?}/${dir}"
-  cp -r "${SCRIPT_DIR}/${dir}" "${INSTALL_DIR}/${dir}"
+  cp -r "${SOURCE_DIR}/${dir}" "${INSTALL_DIR}/${dir}"
 done
 
 # 7. Create .env on first install only (never overwrite existing customer settings/secrets)
