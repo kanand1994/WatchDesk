@@ -41,6 +41,44 @@ function validateTemporaryPassword(password) {
   return { valid: true };
 }
 
+const ROSTER_SLOTS = [
+  { slotIndex: 0, startTime: '12:00', endTime: '20:00', label: '12 noon – 8 PM' },
+  { slotIndex: 1, startTime: '20:00', endTime: '04:00', label: '8 PM – 4 AM (overnight)' },
+  { slotIndex: 2, startTime: '04:00', endTime: '12:00', label: '4 AM – 12 noon (next day)' },
+];
+
+function isValidIsoDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const d = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+}
+
+function getIstDateString(nowMs = Date.now()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date(nowMs));
+  const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  return `${map.year}-${map.month}-${map.day}`;
+}
+
+function addDaysToIsoDate(isoDate, days) {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return dt.toISOString().slice(0, 10);
+}
+
+function getMondayOfIsoDate(isoDate) {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const dow = dt.getUTCDay();
+  const diffToMonday = dow === 0 ? -6 : 1 - dow;
+  dt.setUTCDate(dt.getUTCDate() + diffToMonday);
+  return dt.toISOString().slice(0, 10);
+}
+
 function slugifyClientId(name) {
   return String(name || '')
     .trim()
@@ -220,6 +258,20 @@ class AutomationDb {
         value TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         updated_by INTEGER REFERENCES users(id)
+      );
+
+      CREATE TABLE IF NOT EXISTS roster_overrides (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        shift_date TEXT NOT NULL,
+        day_of_week INTEGER NOT NULL CHECK(day_of_week BETWEEN 0 AND 6),
+        start_time TEXT NOT NULL,
+        end_time TEXT NOT NULL,
+        user_id INTEGER REFERENCES users(id),
+        original_user_id INTEGER REFERENCES users(id),
+        reason TEXT,
+        updated_by INTEGER REFERENCES users(id),
+        updated_at TEXT NOT NULL,
+        UNIQUE(shift_date, start_time)
       );
     `);
 
@@ -405,11 +457,33 @@ class AutomationDb {
     this.db.prepare('UPDATE users SET active = 0 WHERE id = ?').run(id);
   }
 
+  permanentlyDeleteUser(id) {
+    const existing = this.getUserById(id);
+    if (!existing) return false;
+
+    this.db.exec('BEGIN TRANSACTION');
+    try {
+      this.db.prepare('DELETE FROM shifts WHERE user_id = ?').run(id);
+      this.db.prepare('UPDATE roster_overrides SET original_user_id = NULL WHERE original_user_id = ?').run(id);
+      this.db.prepare('UPDATE roster_overrides SET updated_by = NULL WHERE updated_by = ?').run(id);
+      this.db.prepare('DELETE FROM roster_overrides WHERE user_id = ?').run(id);
+      this.db.prepare('UPDATE shift_executions SET handover_to_user_id = NULL WHERE handover_to_user_id = ?').run(id);
+      this.db.prepare('DELETE FROM shift_executions WHERE duty_engineer_id = ?').run(id);
+      this.db.prepare('UPDATE system_settings SET updated_by = NULL WHERE updated_by = ?').run(id);
+      const res = this.db.prepare('DELETE FROM users WHERE id = ?').run(id);
+      this.db.exec('COMMIT');
+      return Number(res.changes || 0) > 0;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   listShifts(userId = null) {
     if (userId) {
       const stmt = this.db.prepare(`
         SELECT s.id, s.day_of_week, s.start_time, s.end_time, s.user_id, s.active,
-               u.name as user_name, u.username, u.role
+               u.name as user_name, u.username, u.role, u.active as user_active
         FROM shifts s
         JOIN users u ON s.user_id = u.id
         WHERE s.active = 1 AND s.user_id = ?
@@ -419,7 +493,7 @@ class AutomationDb {
     }
     const stmt = this.db.prepare(`
       SELECT s.id, s.day_of_week, s.start_time, s.end_time, s.user_id, s.active,
-             u.name as user_name, u.username, u.role
+             u.name as user_name, u.username, u.role, u.active as user_active
       FROM shifts s
       JOIN users u ON s.user_id = u.id
       WHERE s.active = 1
@@ -479,6 +553,185 @@ class AutomationDb {
 
   deleteShift(id) {
     this.db.prepare('UPDATE shifts SET active = 0 WHERE id = ?').run(id);
+  }
+
+  getRosterForWeek(weekStartInput = null) {
+    const baseDate = weekStartInput ? String(weekStartInput).trim() : getIstDateString();
+    if (!isValidIsoDate(baseDate)) {
+      throw new Error('Invalid weekStart date. Expected YYYY-MM-DD.');
+    }
+    const weekStart = getMondayOfIsoDate(baseDate);
+    const weekEnd = addDaysToIsoDate(weekStart, 7);
+    const todayIst = getIstDateString();
+
+    const templateShifts = this.listShifts();
+    const overrideRows = this.db.prepare(`
+      SELECT ro.id, ro.shift_date, ro.day_of_week, ro.start_time, ro.end_time,
+             ro.user_id, ro.original_user_id, ro.reason, ro.updated_at,
+             u.name as user_name, u.username, u.active as user_active,
+             ou.name as original_user_name, ou.username as original_username
+      FROM roster_overrides ro
+      LEFT JOIN users u ON ro.user_id = u.id
+      LEFT JOIN users ou ON ro.original_user_id = ou.id
+      WHERE ro.shift_date >= ? AND ro.shift_date < ?
+    `).all(weekStart, weekEnd);
+
+    const overrideMap = new Map();
+    for (const row of overrideRows) {
+      overrideMap.set(`${row.shift_date}|${row.start_time}`, row);
+    }
+
+    const dayIndices = [1, 2, 3, 4, 5, 6, 0];
+    const dayNames = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+    const days = [];
+    const slots = [];
+
+    for (let i = 0; i < 7; i++) {
+      const shiftDate = addDaysToIsoDate(weekStart, i);
+      const nextDate = addDaysToIsoDate(shiftDate, 1);
+      const dayOfWeek = dayIndices[i];
+      const dayName = dayNames[i];
+
+      const dayObj = {
+        shiftDate,
+        nextDate,
+        dayOfWeek,
+        dayName,
+        isToday: shiftDate === todayIst,
+        slots: [],
+      };
+
+      for (const slot of ROSTER_SLOTS) {
+        const override = overrideMap.get(`${shiftDate}|${slot.startTime}`);
+        const template = templateShifts.find(
+          (s) => s.day_of_week === dayOfWeek && String(s.start_time || '').startsWith(slot.startTime)
+        );
+
+        let entry;
+        if (override) {
+          entry = {
+            shiftDate,
+            dayOfWeek,
+            slotIndex: slot.slotIndex,
+            startTime: slot.startTime,
+            endTime: slot.endTime,
+            userId: override.user_id || null,
+            userName: override.user_name || null,
+            username: override.username || null,
+            userActive: override.user_id ? Boolean(override.user_active) : false,
+            isOverride: true,
+            originalUserId: override.original_user_id || null,
+            originalUserName: override.original_user_name || null,
+            reason: override.reason || '',
+            updatedAt: override.updated_at || null,
+          };
+        } else if (template) {
+          entry = {
+            shiftDate,
+            dayOfWeek,
+            slotIndex: slot.slotIndex,
+            startTime: slot.startTime,
+            endTime: slot.endTime,
+            userId: template.user_id,
+            userName: template.user_name,
+            username: template.username,
+            userActive: Boolean(template.user_active),
+            isOverride: false,
+            originalUserId: null,
+            originalUserName: null,
+            reason: '',
+            updatedAt: null,
+          };
+        } else {
+          entry = {
+            shiftDate,
+            dayOfWeek,
+            slotIndex: slot.slotIndex,
+            startTime: slot.startTime,
+            endTime: slot.endTime,
+            userId: null,
+            userName: null,
+            username: null,
+            userActive: false,
+            isOverride: false,
+            originalUserId: null,
+            originalUserName: null,
+            reason: '',
+            updatedAt: null,
+          };
+        }
+
+        dayObj.slots.push(entry);
+        slots.push(entry);
+      }
+
+      days.push(dayObj);
+    }
+
+    return { weekStart, weekEnd, todayIst, days, slots };
+  }
+
+  assignRosterOverride({ shiftDate, dayOfWeek, startTime, endTime, userId, reason = '', updatedBy = null }) {
+    if (!isValidIsoDate(shiftDate)) {
+      throw new Error('Invalid shiftDate. Expected YYYY-MM-DD.');
+    }
+    const derivedDow = new Date(`${shiftDate}T00:00:00Z`).getUTCDay();
+    const effectiveDow = dayOfWeek !== undefined && dayOfWeek !== null ? Number(dayOfWeek) : derivedDow;
+    if (effectiveDow !== derivedDow) {
+      throw new Error('dayOfWeek does not match shiftDate.');
+    }
+
+    const existingOverride = this.db.prepare(
+      'SELECT original_user_id FROM roster_overrides WHERE shift_date = ? AND start_time = ?'
+    ).all(shiftDate, startTime)[0];
+    const template = this.db.prepare(
+      'SELECT user_id FROM shifts WHERE day_of_week = ? AND start_time = ? AND active = 1 ORDER BY id DESC LIMIT 1'
+    ).all(effectiveDow, startTime)[0];
+
+    const originalUserId = existingOverride?.original_user_id ?? template?.user_id ?? null;
+    const now = new Date().toISOString();
+
+    this.db.prepare(`
+      INSERT INTO roster_overrides (shift_date, day_of_week, start_time, end_time, user_id, original_user_id, reason, updated_by, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(shift_date, start_time) DO UPDATE SET
+        day_of_week = excluded.day_of_week,
+        end_time = excluded.end_time,
+        user_id = excluded.user_id,
+        original_user_id = COALESCE(roster_overrides.original_user_id, excluded.original_user_id),
+        reason = excluded.reason,
+        updated_by = excluded.updated_by,
+        updated_at = excluded.updated_at
+    `).run(shiftDate, effectiveDow, startTime, endTime, userId || null, originalUserId, String(reason || '').trim(), updatedBy || null, now);
+  }
+
+  clearRosterOverride(shiftDate, startTime) {
+    if (!isValidIsoDate(shiftDate)) {
+      throw new Error('Invalid shiftDate. Expected YYYY-MM-DD.');
+    }
+    const res = this.db.prepare('DELETE FROM roster_overrides WHERE shift_date = ? AND start_time = ?').run(shiftDate, startTime);
+    return Number(res.changes || 0) > 0;
+  }
+
+  batchAssignRosterWeek(assignments, updatedBy = null) {
+    this.db.exec('BEGIN TRANSACTION');
+    try {
+      for (const item of assignments) {
+        this.assignRosterOverride({
+          shiftDate: item.shiftDate,
+          dayOfWeek: item.dayOfWeek,
+          startTime: item.startTime,
+          endTime: item.endTime,
+          userId: item.userId || null,
+          reason: item.reason || '',
+          updatedBy,
+        });
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   logAudit(userId, action, details) {
@@ -696,4 +949,9 @@ module.exports = {
   slugifyClientId,
   normalizeMtConfig,
   normalizeClients,
+  ROSTER_SLOTS,
+  isValidIsoDate,
+  getIstDateString,
+  addDaysToIsoDate,
+  getMondayOfIsoDate,
 };

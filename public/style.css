@@ -1379,10 +1379,11 @@ select.select-control:focus {
 }
 
 .schedule-week-heading {
-  font-size: 1.05rem;
-  font-weight: 600;
+  font-size: 1.12rem;
+  font-weight: 700;
   color: var(--text-primary);
-  margin-bottom: 0.85rem;
+  margin-bottom: 0.75rem;
+  letter-spacing: -0.01em;
 }
 
 .shift-matrix-container {
@@ -1397,12 +1398,13 @@ select.select-control:focus {
   width: 100%;
   border-collapse: collapse;
   text-align: left;
+  table-layout: fixed;
 }
 
 .shift-matrix-table th,
 .shift-matrix-table td {
   border: 1px solid var(--border-subtle);
-  padding: 0.8rem 0.95rem;
+  padding: 0.85rem 1.05rem;
   vertical-align: middle;
 }
 
@@ -1413,22 +1415,34 @@ select.select-control:focus {
   font-weight: 600;
   font-size: 0.88rem;
   line-height: 1.35;
-  text-align: center;
+  text-align: left;
+  vertical-align: top;
+}
+
+.shift-matrix-table th .slot-sub {
+  font-weight: 500;
+  opacity: 0.92;
 }
 
 .shift-matrix-table th.period-col {
-  text-align: left;
   width: 25%;
-  font-size: 0.88rem;
+}
+
+.shift-matrix-table th.slot-col {
+  width: 25%;
 }
 
 .shift-matrix-table td.period-cell {
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text-primary);
   background: var(--bg-surface-elevated);
-  white-space: nowrap;
   font-size: 0.88rem;
+  line-height: 1.4;
   width: 25%;
+}
+
+.shift-matrix-table td.period-cell .period-day {
+  color: var(--text-secondary);
 }
 
 .shift-matrix-table tr.today-row td.period-cell {
@@ -1437,69 +1451,79 @@ select.select-control:focus {
   background: var(--accent-primary-subtle);
 }
 
+.shift-matrix-table tr.today-row td.period-cell .period-day {
+  color: var(--accent-primary);
+}
+
 .shift-matrix-table tbody tr:hover {
   background: #faf9f8;
 }
 
-.shift-matrix-select {
-  width: 100%;
-  background: var(--bg-input);
-  border: 1px solid var(--border-default);
+.roster-cell {
+  position: relative;
+  font-size: 0.9rem;
   color: var(--text-primary);
-  font-family: var(--font-sans);
-  font-size: 0.88rem;
+  transition: background-color 0.12s ease;
+}
+
+.roster-cell-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.roster-cell-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 0;
+}
+
+.roster-assignee {
   font-weight: 500;
-  padding: 0.48rem 0.7rem;
-  border-radius: var(--radius-sm);
-  outline: none;
-  cursor: pointer;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  color: var(--text-primary);
 }
 
-.shift-matrix-select:hover {
-  border-color: var(--accent-primary);
-}
-
-.shift-matrix-select:focus {
-  border-color: var(--accent-primary);
-  box-shadow: 0 0 0 1px var(--accent-primary);
-}
-
-.shift-matrix-select.assigned {
-  background: var(--accent-primary-subtle);
-  border-color: var(--indigo-border);
+.roster-assignee.is-self {
+  font-weight: 700;
   color: var(--accent-primary);
-  font-weight: 600;
 }
 
-.shift-matrix-select.unassigned {
+.roster-assignee.is-unassigned {
   color: var(--text-tertiary);
   font-style: italic;
+  font-weight: 400;
 }
 
-.shift-matrix-select.saved-flash {
-  border-color: var(--emerald) !important;
-  background: var(--emerald-subtle) !important;
+.roster-override-note {
+  font-size: 0.72rem;
+  color: var(--amber-text);
+  font-weight: 500;
 }
 
-.duty-my-shift {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
-  padding: 0.4rem 0.75rem;
-  background: var(--accent-primary-subtle);
-  border: 1px solid var(--indigo-border);
-  border-radius: var(--radius-sm);
+.roster-edit-icon {
+  display: none;
+  font-size: 0.82rem;
   color: var(--accent-primary);
-  font-weight: 600;
-  font-size: 0.88rem;
+  opacity: 0.8;
+  flex-shrink: 0;
 }
 
-.duty-empty-cell {
-  color: var(--text-disabled);
-  text-align: center;
-  font-size: 1rem;
-  user-select: none;
+.shift-matrix-table.is-edit-mode .roster-cell {
+  cursor: pointer;
+}
+
+.shift-matrix-table.is-edit-mode .roster-cell:hover {
+  background: var(--accent-primary-subtle);
+}
+
+.shift-matrix-table.is-edit-mode .roster-edit-icon {
+  display: inline-flex;
+}
+
+.roster-cell.saved-flash {
+  background: var(--emerald-subtle) !important;
 }
 
 .schedule-toast {

@@ -13,7 +13,11 @@ let shownOverlapPromptKey = null;
 let originalSettings = null;
 let currentSettings = null;
 let currentWeekOffset = 0;
+let isRosterEditMode = false;
+let currentRosterData = null;
+let activeEditingSlot = null;
 let cachedActiveEngineers = [];
+const cachedUsersById = new Map();
 const framesByTarget = new Map();
 let shiftTargetPicker = null;
 let handoverTargetPicker = null;
@@ -305,6 +309,12 @@ function handleLogout() {
   shownOverlapPromptKey = null;
   originalSettings = null;
   currentSettings = null;
+  currentWeekOffset = 0;
+  isRosterEditMode = false;
+  currentRosterData = null;
+  activeEditingSlot = null;
+  cachedActiveEngineers = [];
+  cachedUsersById.clear();
   framesByTarget.clear();
   if (eventSource) {
     eventSource.close();
@@ -1953,11 +1963,11 @@ function openSettingsSubpage(viewName = 'main') {
 async function loadAdminDashboard() {
   if (!currentUser || currentUser.role !== 'ADMIN') return;
   try {
-    const [statusRes, usersRes, settingsRes, shiftsRes, auditsRes] = await Promise.all([
+    const [statusRes, usersRes, settingsRes, rosterRes, auditsRes] = await Promise.all([
       apiRequest('/api/status').catch(() => null),
       apiRequest('/api/users').catch(() => null),
       apiRequest('/api/settings').catch(() => null),
-      apiRequest('/api/shifts').catch(() => null),
+      apiRequest('/api/roster').catch(() => null),
       apiRequest('/api/audits').catch(() => null),
     ]);
 
@@ -1984,8 +1994,8 @@ async function loadAdminDashboard() {
       if (subEl) subEl.textContent = `${activeNames.length} active · ${clients.length - activeNames.length} coming soon`;
     }
 
-    if (shiftsRes?.shifts) {
-      const assigned = shiftsRes.shifts.filter((s) => s.engineer_id).length;
+    if (rosterRes?.roster?.slots) {
+      const assigned = rosterRes.roster.slots.filter((s) => Boolean(s.userId)).length;
       const covEl = document.getElementById('adminDashShiftCoverage');
       const subEl = document.getElementById('adminDashShiftSub');
       if (covEl) covEl.textContent = `${assigned} / 21`;
@@ -2079,6 +2089,15 @@ async function loadUsersForSelects() {
   } catch (_) { }
 }
 
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 async function loadUsersTable() {
   const tbody = document.getElementById('usersTableBody');
   if (!tbody) return;
@@ -2086,8 +2105,10 @@ async function loadUsersTable() {
 
   try {
     const data = await apiRequest('/api/users');
+    cachedUsersById.clear();
     tbody.innerHTML = '';
     data.users.forEach((u, index) => {
+      cachedUsersById.set(u.id, u);
       const isEngineer = u.role === 'DUTY_ENGINEER';
       const oncallBadge = !isEngineer
         ? '<span style="color:var(--text-tertiary);font-size:0.78rem;">N/A</span>'
@@ -2098,12 +2119,12 @@ async function loadUsersTable() {
       tr.innerHTML = `
         <td style="font-family:var(--font-mono);font-size:0.78rem;color:var(--text-tertiary);">${index + 1}</td>
         <td>
-          <strong>${u.username}</strong>
+          <strong>${escapeHtml(u.username)}</strong>
           ${u.must_change_password ? '<br><span class="badge badge-warning" style="font-size:0.62rem;margin-top:2px;">PWD RESET REQ</span>' : ''}
         </td>
-        <td>${u.name}</td>
-        <td style="color:var(--text-secondary);">${u.email}</td>
-        <td><span class="badge ${u.role === 'ADMIN' ? 'badge-role' : 'badge-ok'}">${u.role}</span></td>
+        <td>${escapeHtml(u.name)}</td>
+        <td style="color:var(--text-secondary);">${escapeHtml(u.email)}</td>
+        <td><span class="badge ${u.role === 'ADMIN' ? 'badge-role' : 'badge-ok'}">${escapeHtml(u.role)}</span></td>
         <td>
           <span class="badge ${u.totp_enabled ? 'badge-ok' : 'badge-idle'}">
             <span class="status-dot ${u.totp_enabled ? 'green' : 'gray'}"></span>
@@ -2118,18 +2139,21 @@ async function loadUsersTable() {
           </span>
         </td>
         <td>
-          <div style="display:flex;gap:0.35rem;align-items:center;">
-            <button class="btn btn-xs btn-outline" onclick="adminResetPassword(${u.id}, '${u.username}')" title="Reset temporary password">
+          <div style="display:flex;gap:0.35rem;align-items:center;flex-wrap:wrap;">
+            <button type="button" class="btn btn-xs btn-outline" data-user-action="reset-pwd" data-user-id="${u.id}" title="Reset temporary password">
               Reset Pwd
             </button>
             ${u.totp_enabled ? `
-              <button class="btn btn-xs btn-outline" onclick="adminReset2fa(${u.id}, '${u.username}')" title="Reset Microsoft Authenticator 2FA">
+              <button type="button" class="btn btn-xs btn-outline" data-user-action="reset-2fa" data-user-id="${u.id}" title="Reset Microsoft Authenticator 2FA">
                 Reset 2FA
               </button>
             ` : ''}
             ${u.id !== currentUser.id ? `
-              <button class="btn btn-xs ${u.active ? 'btn-outline-danger' : 'btn-outline'}" onclick="toggleUserStatus(${u.id}, ${u.active ? 0 : 1})">
+              <button type="button" class="btn btn-xs ${u.active ? 'btn-outline-danger' : 'btn-outline'}" data-user-action="toggle-active" data-user-id="${u.id}" data-next-active="${u.active ? 0 : 1}">
                 ${u.active ? 'Deactivate' : 'Activate'}
+              </button>
+              <button type="button" class="btn btn-xs btn-danger" data-user-action="delete" data-user-id="${u.id}" title="Permanently delete user">
+                Delete
               </button>
             ` : '<span class="text-muted" style="font-size:0.75rem">(You)</span>'}
           </div>
@@ -2138,9 +2162,45 @@ async function loadUsersTable() {
       tbody.appendChild(tr);
     });
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="9" class="alert-error">${err.message}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="9" class="alert-error">${escapeHtml(err.message)}</td></tr>`;
   }
 }
+
+document.getElementById('usersTableBody')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-user-action]');
+  if (!btn) return;
+  const userId = parseInt(btn.getAttribute('data-user-id'), 10);
+  const u = cachedUsersById.get(userId);
+  if (!u) return;
+  const action = btn.getAttribute('data-user-action');
+  if (action === 'reset-pwd') {
+    window.adminResetPassword(u.id, u.username);
+  } else if (action === 'reset-2fa') {
+    window.adminReset2fa(u.id, u.username);
+  } else if (action === 'toggle-active') {
+    const nextActive = parseInt(btn.getAttribute('data-next-active'), 10);
+    window.toggleUserStatus(u.id, nextActive);
+  } else if (action === 'delete') {
+    window.adminDeleteUser(u.id, u.username, u.name);
+  }
+});
+
+window.adminDeleteUser = async function (userId, username, name) {
+  if (!confirm(`Permanently delete ${name} (@${username})?\n\nThis will remove their account, saved Microsoft browser session, and shift assignments. This action cannot be undone.`)) {
+    return;
+  }
+  try {
+    const res = await apiRequest(`/api/users/${userId}`, 'DELETE');
+    cachedActiveEngineers = [];
+    await loadUsersTable();
+    loadUsersForSelects();
+    loadWeeklyShifts();
+    loadAdminDashboard();
+    alert(res.message || `User ${username} deleted permanently.`);
+  } catch (err) {
+    alert(`Failed to delete user: ${err.message}`);
+  }
+};
 
 window.adminResetPassword = async function (userId, username) {
   const tempPassword = prompt(`Enter temporary password (8–20 characters) for ${username} (or leave default "TempPass@123"):`, 'TempPass@123');
@@ -2249,51 +2309,43 @@ const SHIFT_SLOTS = [
   },
 ];
 
-function getWeekRange(offsetWeeks = 0) {
-  const d = new Date();
-  d.setDate(d.getDate() + offsetWeeks * 7);
-  const day = d.getDay();
-  // Monday is start of week (day 1). If Sunday (0), diff is -6.
-  const diffToMonday = day === 0 ? -6 : 1 - day;
-  const monday = new Date(d);
-  monday.setDate(d.getDate() + diffToMonday);
-  monday.setHours(12, 0, 0, 0);
+function getIstTodayIso() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+  const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  return `${map.year}-${map.month}-${map.day}`;
+}
 
-  const nextMonday = new Date(monday);
-  nextMonday.setDate(monday.getDate() + 7);
+function addDaysIso(isoDate, days) {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+}
 
-  const days = [];
-  const dayNames = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
-  const dayIndices = [1, 2, 3, 4, 5, 6, 0];
+function getMondayIso(isoDate) {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const dow = dt.getUTCDay();
+  dt.setUTCDate(dt.getUTCDate() + (dow === 0 ? -6 : 1 - dow));
+  return dt.toISOString().slice(0, 10);
+}
 
-  const now = new Date();
+function formatMonthDayLong(isoDate) {
+  const dt = new Date(`${isoDate}T00:00:00Z`);
+  return dt.toLocaleString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' });
+}
 
-  for (let i = 0; i < 7; i++) {
-    const startDay = new Date(monday);
-    startDay.setDate(monday.getDate() + i);
-    const endDay = new Date(startDay);
-    endDay.setDate(startDay.getDate() + 1);
+function formatMonthDayShort(isoDate) {
+  const dt = new Date(`${isoDate}T00:00:00Z`);
+  return dt.toLocaleString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+}
 
-    const startMonth = startDay.toLocaleString('en-US', { month: 'short' });
-    const endMonth = endDay.toLocaleString('en-US', { month: 'short' });
-    const startNum = startDay.getDate();
-    const endNum = endDay.getDate();
-
-    const dateLabel = `${startMonth} ${startNum} – ${endMonth} ${endNum} (${dayNames[i]})`;
-
-    days.push({
-      dayIndex: dayIndices[i],
-      dayName: dayNames[i],
-      dateLabel,
-      isToday: (now.toDateString() === startDay.toDateString()),
-    });
-  }
-
-  const startStr = `${monday.toLocaleString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })} (12 PM)`;
-  const endStr = `${nextMonday.toLocaleString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })} (12 PM)`;
-  const headerTitle = `Week: ${startStr} – ${endStr}`;
-
-  return { monday, nextMonday, headerTitle, days };
+function getTargetWeekStart(offsetWeeks = 0) {
+  const currentMonday = getMondayIso(getIstTodayIso());
+  return addDaysIso(currentMonday, offsetWeeks * 7);
 }
 
 function showScheduleToast(msg) {
@@ -2307,135 +2359,313 @@ function showScheduleToast(msg) {
   }, 2000);
 }
 
-async function loadActiveDutyEngineers() {
-  if (!cachedActiveEngineers || cachedActiveEngineers.length === 0) {
+async function loadActiveDutyEngineers(force = false) {
+  if (force || !cachedActiveEngineers || cachedActiveEngineers.length === 0) {
     const uData = await apiRequest('/api/users');
     cachedActiveEngineers = (uData.users || []).filter((u) => u.active && u.role === 'DUTY_ENGINEER');
   }
   return cachedActiveEngineers;
 }
 
-async function loadWeeklyShifts() {
-  const tbody = document.getElementById('shiftMatrixBody');
-  const banner = document.getElementById('scheduleWeekHeading');
-  const titleEl = document.getElementById('scheduleTabTitle');
-  const subEl = document.getElementById('scheduleTabSubtitle');
+function syncRosterEditControls() {
+  const isAdmin = currentUser?.role === 'ADMIN';
+  const table = document.getElementById('shiftMatrixTable');
+  const editBtn = document.getElementById('schedEditModeBtn');
+  const rotateBtn = document.getElementById('schedAutoRotateBtn');
+  const clearBtn = document.getElementById('schedClearAllBtn');
 
-  const weekInfo = getWeekRange(currentWeekOffset);
-  if (banner) {
-    banner.textContent = weekInfo.headerTitle;
+  if (!isAdmin) {
+    isRosterEditMode = false;
   }
 
+  table?.classList.toggle('is-edit-mode', Boolean(isAdmin && isRosterEditMode));
+  if (editBtn) {
+    editBtn.textContent = isRosterEditMode ? '✓ Done Editing' : '✎ Edit Roster';
+    editBtn.classList.toggle('btn-success', isRosterEditMode);
+    editBtn.classList.toggle('btn-primary', !isRosterEditMode);
+  }
+  rotateBtn?.classList.toggle('hidden', !(isAdmin && isRosterEditMode));
+  clearBtn?.classList.toggle('hidden', !(isAdmin && isRosterEditMode));
+}
+
+function renderRosterTable(roster, flashKey = null) {
+  const tbody = document.getElementById('shiftMatrixBody');
+  const banner = document.getElementById('scheduleWeekHeading');
+  if (!roster) return;
+  currentRosterData = roster;
+
+  if (banner) {
+    banner.textContent = `${formatMonthDayLong(roster.weekStart)} – ${formatMonthDayLong(roster.weekEnd)}`;
+  }
+
+  if (!tbody) return;
+  tbody.innerHTML = '';
+
+  const isAdmin = currentUser?.role === 'ADMIN';
+  syncRosterEditControls();
+
+  (roster.days || []).forEach((day) => {
+    const tr = document.createElement('tr');
+    if (day.isToday && currentWeekOffset === 0) {
+      tr.className = 'today-row';
+    }
+
+    // 1. Monitoring period column: "Dec 14 – Dec 15" / "(Monday)"
+    const tdPeriod = document.createElement('td');
+    tdPeriod.className = 'period-cell';
+    tdPeriod.innerHTML = `
+      <div class="period-dates">${formatMonthDayShort(day.shiftDate)} – ${formatMonthDayShort(day.nextDate)}</div>
+      <div class="period-day">(${escapeHtml(day.dayName)})</div>
+    `;
+    tr.appendChild(tdPeriod);
+
+    // 2. 3 Shift slots
+    SHIFT_SLOTS.forEach((slotDef) => {
+      const slot = (day.slots || []).find((s) => s.startTime === slotDef.startTime) || {
+        shiftDate: day.shiftDate,
+        dayOfWeek: day.dayOfWeek,
+        startTime: slotDef.startTime,
+        endTime: slotDef.endTime,
+        userId: null,
+        userName: null,
+        isOverride: false,
+        originalUserName: null,
+        reason: '',
+      };
+
+      const td = document.createElement('td');
+      td.className = 'roster-cell';
+      const cellKey = `${day.shiftDate}|${slotDef.startTime}`;
+      if (flashKey && flashKey === cellKey) {
+        td.classList.add('saved-flash');
+        setTimeout(() => td.classList.remove('saved-flash'), 900);
+      }
+
+      const inner = document.createElement('div');
+      inner.className = 'roster-cell-inner';
+
+      const main = document.createElement('div');
+      main.className = 'roster-cell-main';
+
+      const assigneeSpan = document.createElement('span');
+      const isSelf = Boolean(currentUser && slot.userId && slot.userId === currentUser.id);
+      if (slot.userName) {
+        assigneeSpan.className = `roster-assignee${isSelf ? ' is-self' : ''}`;
+        assigneeSpan.textContent = slot.userName;
+      } else {
+        assigneeSpan.className = 'roster-assignee is-unassigned';
+        assigneeSpan.textContent = '— Unassigned —';
+      }
+      main.appendChild(assigneeSpan);
+
+      if (slot.isOverride) {
+        const note = document.createElement('span');
+        note.className = 'roster-override-note';
+        if (slot.originalUserName && slot.originalUserName !== slot.userName) {
+          note.textContent = slot.userName
+            ? `Reassigned (was ${slot.originalUserName})`
+            : `Unassigned (was ${slot.originalUserName})`;
+        } else if (slot.reason) {
+          note.textContent = slot.reason;
+        } else {
+          note.textContent = 'Reassigned';
+        }
+        main.appendChild(note);
+
+        const tooltipParts = [];
+        if (slot.originalUserName && slot.originalUserName !== slot.userName) {
+          tooltipParts.push(`Originally scheduled: ${slot.originalUserName}`);
+        }
+        if (slot.reason) {
+          tooltipParts.push(`Reason: ${slot.reason}`);
+        }
+        if (tooltipParts.length) td.title = tooltipParts.join(' · ');
+      }
+
+      inner.appendChild(main);
+
+      if (isAdmin) {
+        const editIcon = document.createElement('span');
+        editIcon.className = 'roster-edit-icon';
+        editIcon.textContent = '✎';
+        editIcon.title = 'Reassign / Edit shift';
+        inner.appendChild(editIcon);
+
+        td.addEventListener('click', () => {
+          if (!isRosterEditMode) return;
+          openEditShiftModal(day, slot, slotDef);
+        });
+      }
+
+      td.appendChild(inner);
+      tr.appendChild(td);
+    });
+
+    tbody.appendChild(tr);
+  });
+}
+
+async function openEditShiftModal(day, slot, slotDef) {
+  const modal = document.getElementById('editShiftModal');
+  if (!modal) return;
+
+  await loadActiveDutyEngineers(true);
+  activeEditingSlot = { day, slot, slotDef };
+
+  const periodText = `${formatMonthDayShort(day.shiftDate)} – ${formatMonthDayShort(day.nextDate)} (${day.dayName})`;
+  document.getElementById('editShiftPeriodText').textContent = periodText;
+  document.getElementById('editShiftSlotText').textContent = slotDef.headerLabel;
+  document.getElementById('editShiftCurrentText').textContent = slot.userName
+    ? `${slot.userName}${slot.isOverride ? ' (Reassigned)' : ''}`
+    : 'Unassigned';
+
+  const engSelect = document.getElementById('editShiftEngineerSelect');
+  engSelect.innerHTML = '<option value="">— Unassigned —</option>';
+  cachedActiveEngineers.forEach((eng) => {
+    const opt = document.createElement('option');
+    opt.value = eng.id;
+    opt.textContent = `${eng.name} (@${eng.username})`;
+    if (slot.userId === eng.id) opt.selected = true;
+    engSelect.appendChild(opt);
+  });
+
+  const scopeSelect = document.getElementById('editShiftScopeSelect');
+  const dateOpt = document.getElementById('editShiftScopeDateOpt');
+  const templateOpt = document.getElementById('editShiftScopeTemplateOpt');
+  if (dateOpt) dateOpt.textContent = `This shift date only (${formatMonthDayShort(day.shiftDate)} – ${formatMonthDayShort(day.nextDate)})`;
+  if (templateOpt) templateOpt.textContent = `Weekly recurring template (All ${day.dayName}s)`;
+  if (scopeSelect) scopeSelect.value = 'date';
+
+  const reasonGroup = document.getElementById('editShiftReasonGroup');
+  const reasonInput = document.getElementById('editShiftReasonInput');
+  if (reasonInput) reasonInput.value = slot.reason || '';
+  if (reasonGroup) reasonGroup.classList.remove('hidden');
+
+  const revertBtn = document.getElementById('revertShiftOverrideBtn');
+  revertBtn?.classList.toggle('hidden', !slot.isOverride);
+
+  document.getElementById('editShiftError')?.classList.add('hidden');
+  modal.classList.remove('hidden');
+}
+
+document.getElementById('editShiftScopeSelect')?.addEventListener('change', (e) => {
+  const reasonGroup = document.getElementById('editShiftReasonGroup');
+  if (reasonGroup) {
+    reasonGroup.classList.toggle('hidden', e.target.value !== 'date');
+  }
+});
+
+document.getElementById('editShiftForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!activeEditingSlot) return;
+  const { day, slotDef } = activeEditingSlot;
+  const errEl = document.getElementById('editShiftError');
+  const saveBtn = document.getElementById('saveEditShiftBtn');
+  errEl?.classList.add('hidden');
+
+  const rawUserId = document.getElementById('editShiftEngineerSelect')?.value;
+  const userId = rawUserId ? parseInt(rawUserId, 10) : null;
+  const scope = document.getElementById('editShiftScopeSelect')?.value || 'date';
+  const reason = scope === 'date' ? (document.getElementById('editShiftReasonInput')?.value.trim() || '') : '';
+
+  try {
+    if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Saving...'; }
+    const res = await apiRequest('/api/roster/slot', 'PUT', {
+      shiftDate: day.shiftDate,
+      dayOfWeek: day.dayOfWeek,
+      startTime: slotDef.startTime,
+      userId,
+      scope,
+      reason,
+    });
+    document.getElementById('editShiftModal')?.classList.add('hidden');
+    activeEditingSlot = null;
+    if (res.roster) {
+      renderRosterTable(res.roster, `${day.shiftDate}|${slotDef.startTime}`);
+    } else {
+      await loadWeeklyShifts();
+    }
+    showScheduleToast(scope === 'template' ? '✓ Weekly template updated' : '✓ Shift reassigned');
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  } finally {
+    if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Save Assignment'; }
+  }
+});
+
+document.getElementById('revertShiftOverrideBtn')?.addEventListener('click', async () => {
+  if (!activeEditingSlot) return;
+  const { day, slotDef } = activeEditingSlot;
+  const errEl = document.getElementById('editShiftError');
+  errEl?.classList.add('hidden');
+  try {
+    const res = await apiRequest('/api/roster/slot', 'PUT', {
+      shiftDate: day.shiftDate,
+      startTime: slotDef.startTime,
+      revertToTemplate: true,
+    });
+    document.getElementById('editShiftModal')?.classList.add('hidden');
+    activeEditingSlot = null;
+    if (res.roster) {
+      renderRosterTable(res.roster, `${day.shiftDate}|${slotDef.startTime}`);
+    } else {
+      await loadWeeklyShifts();
+    }
+    showScheduleToast('✓ Reverted to weekly template');
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  }
+});
+
+async function loadWeeklyShifts() {
+  const tbody = document.getElementById('shiftMatrixBody');
+  const titleEl = document.getElementById('scheduleTabTitle');
+  const subEl = document.getElementById('scheduleTabSubtitle');
   const isAdmin = currentUser?.role === 'ADMIN';
 
   if (titleEl && subEl) {
     if (isAdmin) {
-      titleEl.textContent = 'Weekly Shift Schedule Planner';
-      subEl.textContent = 'Assign duty engineers across daily 8-hour monitoring periods. Changes save instantly.';
+      titleEl.textContent = 'Weekly Shift Roster';
+      subEl.textContent = isRosterEditMode
+        ? 'Edit Mode active — click any shift cell to reassign an unavailable engineer or update the weekly template.'
+        : '24/7 duty roster. Click "Edit Roster" to reassign a shift when a duty engineer is unavailable.';
     } else {
-      titleEl.textContent = 'My Weekly Shift Schedule';
-      subEl.textContent = 'Your assigned shifts for the week. 10-minute handover overlaps occur prior to shift conclusion.';
+      titleEl.textContent = 'Weekly Shift Roster';
+      subEl.textContent = '24/7 team monitoring roster. Your shifts are highlighted; 10-minute handover overlaps occur before each shift ends.';
     }
   }
 
   if (!tbody) return;
 
   try {
+    const targetWeekStart = getTargetWeekStart(currentWeekOffset);
     if (isAdmin) {
       await loadActiveDutyEngineers();
     }
-
-    const data = await apiRequest('/api/shifts');
-    const shifts = data.shifts || [];
-
-    tbody.innerHTML = '';
-
-    weekInfo.days.forEach((day) => {
-      const tr = document.createElement('tr');
-      if (day.isToday && currentWeekOffset === 0) {
-        tr.className = 'today-row';
-      }
-
-      // 1. Period column
-      const tdPeriod = document.createElement('td');
-      tdPeriod.className = 'period-cell';
-      tdPeriod.textContent = day.dateLabel;
-      tr.appendChild(tdPeriod);
-
-      // 2. 3 Shift slots
-      SHIFT_SLOTS.forEach((slot) => {
-        const td = document.createElement('td');
-        const shift = shifts.find(
-          (s) => s.day_of_week === day.dayIndex && s.start_time.startsWith(slot.startTime)
-        );
-
-        if (isAdmin) {
-          const select = document.createElement('select');
-          select.className = `shift-matrix-select ${shift ? 'assigned' : 'unassigned'}`;
-          select.setAttribute('data-day', day.dayIndex);
-          select.setAttribute('data-start', slot.startTime);
-          select.setAttribute('data-end', slot.endTime);
-
-          const defaultOpt = document.createElement('option');
-          defaultOpt.value = '';
-          defaultOpt.textContent = '— Unassigned —';
-          select.appendChild(defaultOpt);
-
-          cachedActiveEngineers.forEach((eng) => {
-            const opt = document.createElement('option');
-            opt.value = eng.id;
-            opt.textContent = eng.name;
-            if (shift && shift.user_id === eng.id) {
-              opt.selected = true;
-            }
-            select.appendChild(opt);
-          });
-
-          select.addEventListener('change', async () => {
-            const userId = select.value ? parseInt(select.value, 10) : null;
-            try {
-              select.classList.remove('saved-flash');
-              await apiRequest('/api/shifts/slot', 'PUT', {
-                dayOfWeek: day.dayIndex,
-                startTime: slot.startTime,
-                endTime: slot.endTime,
-                userId,
-              });
-              select.classList.toggle('assigned', Boolean(userId));
-              select.classList.toggle('unassigned', !userId);
-              select.classList.add('saved-flash');
-              showScheduleToast('✓ Shift saved');
-              setTimeout(() => select.classList.remove('saved-flash'), 800);
-            } catch (err) {
-              alert(`Failed to save shift: ${err.message}`);
-              loadWeeklyShifts();
-            }
-          });
-
-          td.appendChild(select);
-        } else {
-          const isMyShift = shift && shift.user_id === currentUser?.id;
-          if (isMyShift) {
-            td.innerHTML = `
-              <div class="duty-my-shift">
-                <span class="status-dot green"></span>
-                <span>${currentUser.name} (You)</span>
-              </div>
-            `;
-          } else {
-            td.innerHTML = '<div class="duty-empty-cell">—</div>';
-          }
-        }
-
-        tr.appendChild(td);
-      });
-
-      tbody.appendChild(tr);
-    });
+    const data = await apiRequest(`/api/roster?weekStart=${encodeURIComponent(targetWeekStart)}`);
+    renderRosterTable(data.roster);
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="4" class="alert-error" style="text-align:center;">Failed to load schedule: ${err.message}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="4" class="alert-error" style="text-align:center;">Failed to load roster: ${escapeHtml(err.message)}</td></tr>`;
   }
 }
+
+document.getElementById('schedEditModeBtn')?.addEventListener('click', () => {
+  if (currentUser?.role !== 'ADMIN') return;
+  isRosterEditMode = !isRosterEditMode;
+  syncRosterEditControls();
+  const subEl = document.getElementById('scheduleTabSubtitle');
+  if (subEl) {
+    subEl.textContent = isRosterEditMode
+      ? 'Edit Mode active — click any shift cell to reassign an unavailable engineer or update the weekly template.'
+      : '24/7 duty roster. Click "Edit Roster" to reassign a shift when a duty engineer is unavailable.';
+  }
+});
 
 // Week Navigation & Quick Actions
 document.getElementById('schedPrevWeekBtn')?.addEventListener('click', () => {
@@ -2454,64 +2684,77 @@ document.getElementById('schedNextWeekBtn')?.addEventListener('click', () => {
 });
 
 document.getElementById('schedAutoRotateBtn')?.addEventListener('click', async () => {
-  await loadActiveDutyEngineers();
+  await loadActiveDutyEngineers(true);
 
   if (cachedActiveEngineers.length === 0) {
     alert('No active Duty Engineers found. Please create engineers under User Management first.');
     return;
   }
 
+  const weekLabel = document.getElementById('scheduleWeekHeading')?.textContent || 'this week';
   const names = cachedActiveEngineers.map((e) => e.name).join(', ');
-  if (!confirm(`Auto-assign active duty engineers (${names}) in rotation across all 21 shifts for the week?`)) {
+  if (!confirm(`Auto-assign active duty engineers (${names}) in rotation across all 21 shifts for ${weekLabel}?`)) {
     return;
   }
 
-  const assignments = [];
-  const dayIndices = [1, 2, 3, 4, 5, 6, 0];
-  let engIdx = 0;
+  const weekStart = currentRosterData?.weekStart || getTargetWeekStart(currentWeekOffset);
+  const days = currentRosterData?.days || Array.from({ length: 7 }, (_, i) => ({
+    shiftDate: addDaysIso(weekStart, i),
+  }));
 
-  for (const day of dayIndices) {
+  const assignments = [];
+  let engIdx = 0;
+  for (const day of days) {
     for (const slot of SHIFT_SLOTS) {
       const eng = cachedActiveEngineers[engIdx % cachedActiveEngineers.length];
       assignments.push({
-        dayOfWeek: day,
+        shiftDate: day.shiftDate,
         startTime: slot.startTime,
         endTime: slot.endTime,
         userId: eng.id,
+        reason: 'Auto-rotated',
       });
       engIdx++;
     }
   }
 
   try {
-    await apiRequest('/api/shifts/batch', 'POST', { assignments });
-    showScheduleToast('✓ Full week auto-rotated');
-    loadWeeklyShifts();
+    const res = await apiRequest('/api/roster/batch', 'POST', { weekStart, assignments, scope: 'week' });
+    showScheduleToast('✓ Week auto-rotated');
+    if (res.roster) renderRosterTable(res.roster);
+    else loadWeeklyShifts();
   } catch (err) {
     alert(`Failed to auto-rotate week: ${err.message}`);
   }
 });
 
 document.getElementById('schedClearAllBtn')?.addEventListener('click', async () => {
-  if (!confirm('Clear all shift assignments for the entire week?')) return;
+  const weekLabel = document.getElementById('scheduleWeekHeading')?.textContent || 'this week';
+  if (!confirm(`Clear all shift assignments for ${weekLabel}?`)) return;
+
+  const weekStart = currentRosterData?.weekStart || getTargetWeekStart(currentWeekOffset);
+  const days = currentRosterData?.days || Array.from({ length: 7 }, (_, i) => ({
+    shiftDate: addDaysIso(weekStart, i),
+  }));
 
   const assignments = [];
-  const dayIndices = [1, 2, 3, 4, 5, 6, 0];
-  for (const day of dayIndices) {
+  for (const day of days) {
     for (const slot of SHIFT_SLOTS) {
       assignments.push({
-        dayOfWeek: day,
+        shiftDate: day.shiftDate,
         startTime: slot.startTime,
         endTime: slot.endTime,
         userId: null,
+        reason: 'Cleared for week',
       });
     }
   }
 
   try {
-    await apiRequest('/api/shifts/batch', 'POST', { assignments });
-    showScheduleToast('✓ Schedule cleared');
-    loadWeeklyShifts();
+    const res = await apiRequest('/api/roster/batch', 'POST', { weekStart, assignments, scope: 'week' });
+    showScheduleToast('✓ Week cleared');
+    if (res.roster) renderRosterTable(res.roster);
+    else loadWeeklyShifts();
   } catch (err) {
     alert(`Failed to clear schedule: ${err.message}`);
   }

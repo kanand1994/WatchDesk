@@ -2047,3 +2047,153 @@ test('abort signal stops in-flight portal check and OTP polling immediately with
   assert.equal(rangeRes.headers['Accept-Ranges'], 'bytes');
   assert.match(String(rangeRes.headers['Content-Range']), /^bytes 0-1\/\d+$/);
 });
+
+test('permanent user deletion and date-aware weekly roster reassignment + template editing', async () => {
+  const { getHandoverManager } = require('../src/server/handoverManager');
+  const hm = getHandoverManager();
+  const origStart = hm.onStartAutomation;
+  const origStop = hm.onStopAutomation;
+  hm.setAutomationHooks({ start: () => {}, stop: async () => {} });
+
+  const db = getDb();
+  const adminRow = db.getUserByUsername('admin');
+  const adminTotp = (adminRow && adminRow.totp_enabled && adminRow.totp_secret) ? generateTotp(adminRow.totp_secret) : undefined;
+  const adminLogin = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: 'admin', password: 'Admin@123', totpCode: adminTotp },
+  });
+  const adminToken = adminLogin.body.token;
+
+  const eng1Login = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: 'engineer1', password: 'Engineer@123' },
+  });
+  const eng1Token = eng1Login.body.token;
+  const eng1 = db.getUserByUsername('engineer1');
+  const eng2 = db.getUserByUsername('engineer2');
+
+  // 1. Create a temporary engineer, give them a browser session dir and roster assignment, then test deletion guards & permanent delete
+  const tempUname = 'del_test_' + Date.now();
+  const createRes = await simulateRequest('/api/users', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${adminToken}` },
+    body: { username: tempUname, name: 'Temp Engineer', email: `${tempUname}@assertion.cloud`, role: 'DUTY_ENGINEER', password: 'TempPass@1' },
+  });
+  assert.equal(createRes.status, 201);
+  const tempUserId = createRes.body.id;
+
+  const tempSessionDir = getEngineerSessionDir(tempUname);
+  fs.mkdirSync(path.join(tempSessionDir, 'Default'), { recursive: true });
+  fs.writeFileSync(path.join(tempSessionDir, 'Default', 'Cookies'), 'cookie');
+
+  // Duty engineer cannot delete users
+  const engDeleteForbidden = await simulateRequest(`/api/users/${tempUserId}`, {
+    method: 'DELETE',
+    headers: { authorization: `Bearer ${eng1Token}` },
+  });
+  assert.equal(engDeleteForbidden.status, 403);
+
+  // Admin cannot delete themselves
+  const selfDeleteErr = await simulateRequest(`/api/users/${adminRow.id}`, {
+    method: 'DELETE',
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(selfDeleteErr.status, 400);
+
+  // Cannot delete a user who has an active shift
+  const readyTemp = makeEngineerReady(db, tempUname);
+  hm.startShift(readyTemp, { durationHours: 8 });
+  const activeDeleteErr = await simulateRequest(`/api/users/${tempUserId}`, {
+    method: 'DELETE',
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(activeDeleteErr.status, 400);
+  await hm.stopShift(readyTemp, 'Test cleanup');
+
+  // 2. Date-aware roster reassignment & template editing
+  // Assign temp engineer to 2026-12-16 20:00 (date-only override) due to unavailability
+  const reassignRes = await simulateRequest('/api/roster/slot', {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${adminToken}` },
+    body: {
+      shiftDate: '2026-12-16',
+      dayOfWeek: 3,
+      startTime: '20:00',
+      userId: tempUserId,
+      scope: 'date',
+      reason: 'Engineer unavailable - on leave',
+    },
+  });
+  assert.equal(reassignRes.status, 200);
+  const dec16Day = reassignRes.body.roster.days.find((d) => d.shiftDate === '2026-12-16');
+  const dec16Slot = dec16Day.slots.find((s) => s.startTime === '20:00');
+  assert.equal(dec16Slot.userId, tempUserId);
+  assert.equal(dec16Slot.isOverride, true);
+  assert.equal(dec16Slot.reason, 'Engineer unavailable - on leave');
+
+  // Next week (2026-12-23) must remain on the weekly template (NOT overwritten by date-only override)
+  const nextWeekRes = await simulateRequest('/api/roster?weekStart=2026-12-21', {
+    headers: { authorization: `Bearer ${eng1Token}` },
+  });
+  assert.equal(nextWeekRes.status, 200);
+  assert.equal(nextWeekRes.body.roster.days.length, 7);
+  assert.equal(nextWeekRes.body.roster.slots.length, 21);
+  const dec23Slot = nextWeekRes.body.roster.days.find((d) => d.shiftDate === '2026-12-23').slots.find((s) => s.startTime === '20:00');
+  assert.equal(dec23Slot.isOverride, false);
+  assert.notEqual(dec23Slot.userId, tempUserId);
+
+  // Duty engineer cannot edit roster
+  const engRosterForbidden = await simulateRequest('/api/roster/slot', {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${eng1Token}` },
+    body: { shiftDate: '2026-12-16', startTime: '20:00', userId: eng1.id, scope: 'date' },
+  });
+  assert.equal(engRosterForbidden.status, 403);
+
+  // Revert override back to weekly template
+  const revertRes = await simulateRequest('/api/roster/slot', {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${adminToken}` },
+    body: { shiftDate: '2026-12-16', startTime: '20:00', revertToTemplate: true },
+  });
+  assert.equal(revertRes.status, 200);
+  const revertedSlot = revertRes.body.roster.days.find((d) => d.shiftDate === '2026-12-16').slots.find((s) => s.startTime === '20:00');
+  assert.equal(revertedSlot.isOverride, false);
+
+  // Batch update a specific week (2026-12-14)
+  const weekBatchAssignments = reassignRes.body.roster.days.flatMap((d) =>
+    d.slots.map((s) => ({
+      shiftDate: d.shiftDate,
+      startTime: s.startTime,
+      userId: d.shiftDate === '2026-12-14' && s.startTime === '12:00' ? eng2.id : eng1.id,
+      reason: 'Week rotation',
+    }))
+  );
+  const batchWeekRes = await simulateRequest('/api/roster/batch', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${adminToken}` },
+    body: { weekStart: '2026-12-14', assignments: weekBatchAssignments, scope: 'week' },
+  });
+  assert.equal(batchWeekRes.status, 200);
+  assert.equal(
+    batchWeekRes.body.roster.days.find((d) => d.shiftDate === '2026-12-14').slots.find((s) => s.startTime === '12:00').userId,
+    eng2.id
+  );
+
+  // Now permanently delete the temporary user
+  const deleteOk = await simulateRequest(`/api/users/${tempUserId}`, {
+    method: 'DELETE',
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(deleteOk.status, 200);
+  assert.equal(deleteOk.body.success, true);
+  assert.equal(db.getUserById(tempUserId), null);
+  assert.equal(fs.existsSync(tempSessionDir), false);
+
+  const usersAfter = await simulateRequest('/api/users', {
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(usersAfter.body.users.some((u) => u.id === tempUserId), false);
+
+  hm.setAutomationHooks({ start: origStart, stop: origStop });
+});

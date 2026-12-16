@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const logger = require('../logger');
-const { getDb, verifyPassword, validateStrongPassword, validateTemporaryPassword, normalizeAlarmVolume, normalizeEmail, slugifyClientId, normalizeMtConfig, normalizeClients } = require('../db/database');
+const { getDb, verifyPassword, validateStrongPassword, validateTemporaryPassword, normalizeAlarmVolume, normalizeEmail, slugifyClientId, normalizeMtConfig, normalizeClients, ROSTER_SLOTS, isValidIsoDate, getMondayOfIsoDate } = require('../db/database');
 const { createToken, verifyToken, parseAuthHeader } = require('./auth');
 const { generateSecret, verifyTotp, getOtpAuthUrl, generateQrSvg } = require('./totp');
 const broadcaster = require('./broadcaster');
@@ -15,7 +15,7 @@ const { getHandoverManager } = require('./handoverManager');
 const { getWorker } = require('./automationWorker');
 const { stopAlarm, resolvePhoneAlarms, sendPhoneAlarm, isValidHttpUrl } = require('../alarmPlayer');
 const { sendSystemEmail } = require('../mailService');
-const { pruneBrowserCache, hasSavedSessionFiles } = require('../browserSession');
+const { pruneBrowserCache, hasSavedSessionFiles, getEngineerSessionDir } = require('../browserSession');
 const { MicrosoftConnectManager } = require('./microsoftConnect');
 const { getSettings, updateSettings } = require('../config');
 const { getShiftLogStore } = require('../shiftLogStore');
@@ -785,9 +785,37 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { success: true });
       }
       if (method === 'DELETE') {
-        db.deleteUser(targetUserId);
-        db.logAudit(user.id, 'USER_DELETED', `Deactivated user #${targetUserId}`);
-        return sendJson(res, 200, { success: true });
+        const target = db.getUserById(targetUserId);
+        if (!target) return sendJson(res, 404, { error: 'User not found' });
+        if (targetUserId === user.id) {
+          return sendJson(res, 400, { error: 'You cannot delete your own account.' });
+        }
+        if (target.role === 'ADMIN' && target.active) {
+          const otherAdmins = db.listUsers().filter((u) => u.role === 'ADMIN' && u.active && u.id !== targetUserId);
+          if (otherAdmins.length === 0) {
+            return sendJson(res, 400, { error: 'Cannot delete the last active System Administrator.' });
+          }
+        }
+        const activeSess = handoverManager.getActiveSession();
+        const schedSess = handoverManager.getScheduledSession();
+        const pendingHo = handoverManager.getPendingHandover();
+        const isInUse =
+          activeSess?.dutyEngineer?.id === targetUserId ||
+          schedSess?.dutyEngineer?.id === targetUserId ||
+          pendingHo?.fromUser?.id === targetUserId ||
+          pendingHo?.toUser?.id === targetUserId;
+        if (isInUse) {
+          return sendJson(res, 400, { error: 'Cannot delete user while they have an active, scheduled, or pending handover shift.' });
+        }
+
+        await microsoftConnect.closeSession(targetUserId).catch(() => {});
+        try {
+          fs.rmSync(getEngineerSessionDir(target.username), { recursive: true, force: true });
+        } catch (_) {}
+
+        db.permanentlyDeleteUser(targetUserId);
+        db.logAudit(user.id, 'USER_DELETED', `Permanently deleted user ${target.username} (${target.name}, #${targetUserId})`);
+        return sendJson(res, 200, { success: true, message: `User ${target.username} deleted permanently.` });
       }
     }
 
@@ -927,6 +955,160 @@ const server = http.createServer(async (req, res) => {
       db.deleteShift(shiftId);
       db.logAudit(user.id, 'SHIFT_DELETED', `Deleted shift #${shiftId}`);
       return sendJson(res, 200, { success: true });
+    }
+
+    // ── Weekly Roster (Date-Aware Schedule + Shift Reassignment) ─────────────
+    if (method === 'GET' && pathname === '/api/roster') {
+      const user = getAuthenticatedUser(req);
+      if (!user) return sendJson(res, 401, { error: 'Unauthorized' });
+      const weekStartParam = parsedUrl.searchParams.get('weekStart') || null;
+      try {
+        const roster = db.getRosterForWeek(weekStartParam);
+        return sendJson(res, 200, { roster });
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
+    }
+
+    if (method === 'PUT' && pathname === '/api/roster/slot') {
+      const user = getAuthenticatedUser(req);
+      if (!user || user.role !== 'ADMIN') return sendJson(res, 403, { error: 'Admin role required' });
+
+      const body = await parseJsonBody(req);
+      const { shiftDate, dayOfWeek, startTime, userId, scope = 'date', reason = '', revertToTemplate = false } = body;
+      const slotDef = ROSTER_SLOTS.find((s) => s.startTime === startTime);
+      if (!slotDef) {
+        return sendJson(res, 400, { error: 'Invalid shift startTime slot' });
+      }
+
+      if (revertToTemplate) {
+        if (!isValidIsoDate(shiftDate)) {
+          return sendJson(res, 400, { error: 'Valid shiftDate (YYYY-MM-DD) is required to revert override' });
+        }
+        db.clearRosterOverride(shiftDate, slotDef.startTime);
+        db.logAudit(user.id, 'ROSTER_REVERTED', `Reverted shift ${shiftDate} (${slotDef.label}) to weekly template`);
+        return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(shiftDate) });
+      }
+
+      let assignedUser = null;
+      if (userId !== undefined && userId !== null && userId !== '') {
+        const uid = parseInt(userId, 10);
+        assignedUser = db.getUserById(uid);
+        if (!assignedUser || !assignedUser.active || assignedUser.role !== 'DUTY_ENGINEER') {
+          return sendJson(res, 400, { error: 'Assigned user must be an active Duty Engineer' });
+        }
+        shiftLogStore.ensureEngineerFolder(assignedUser);
+      }
+
+      const assignedId = assignedUser ? assignedUser.id : null;
+
+      if (scope === 'template') {
+        const effectiveDow = isValidIsoDate(shiftDate)
+          ? new Date(`${shiftDate}T00:00:00Z`).getUTCDay()
+          : parseInt(dayOfWeek, 10);
+        if (Number.isNaN(effectiveDow) || effectiveDow < 0 || effectiveDow > 6) {
+          return sendJson(res, 400, { error: 'Valid dayOfWeek or shiftDate is required' });
+        }
+        db.assignShiftSlot({
+          dayOfWeek: effectiveDow,
+          startTime: slotDef.startTime,
+          endTime: slotDef.endTime,
+          userId: assignedId,
+        });
+        if (isValidIsoDate(shiftDate)) {
+          db.clearRosterOverride(shiftDate, slotDef.startTime);
+        }
+        db.logAudit(
+          user.id,
+          'SHIFT_UPDATED',
+          `Updated weekly template day ${effectiveDow} (${slotDef.label}) to ${assignedUser ? assignedUser.name : 'Unassigned'}`
+        );
+        return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(isValidIsoDate(shiftDate) ? shiftDate : null) });
+      }
+
+      if (!isValidIsoDate(shiftDate)) {
+        return sendJson(res, 400, { error: 'Valid shiftDate (YYYY-MM-DD) is required' });
+      }
+      const derivedDow = new Date(`${shiftDate}T00:00:00Z`).getUTCDay();
+      db.assignRosterOverride({
+        shiftDate,
+        dayOfWeek: derivedDow,
+        startTime: slotDef.startTime,
+        endTime: slotDef.endTime,
+        userId: assignedId,
+        reason,
+        updatedBy: user.id,
+      });
+      const cleanReason = String(reason || '').trim();
+      db.logAudit(
+        user.id,
+        'ROSTER_REASSIGNED',
+        `Assigned ${assignedUser ? assignedUser.name : 'Unassigned'} for ${shiftDate} (${slotDef.label})${cleanReason ? ` — Reason: ${cleanReason}` : ''}`
+      );
+      return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(shiftDate) });
+    }
+
+    if (method === 'POST' && pathname === '/api/roster/batch') {
+      const user = getAuthenticatedUser(req);
+      if (!user || user.role !== 'ADMIN') return sendJson(res, 403, { error: 'Admin role required' });
+
+      const body = await parseJsonBody(req);
+      const { weekStart, assignments, scope = 'week' } = body;
+      if (!Array.isArray(assignments) || assignments.length === 0) {
+        return sendJson(res, 400, { error: 'assignments array required' });
+      }
+      if (scope !== 'template' && !isValidIsoDate(weekStart)) {
+        return sendJson(res, 400, { error: 'Valid weekStart (YYYY-MM-DD) is required' });
+      }
+
+      const mapped = [];
+      const assignedUsers = new Set();
+      for (const a of assignments) {
+        const slotDef = ROSTER_SLOTS.find((s) => s.startTime === a.startTime);
+        if (!slotDef) return sendJson(res, 400, { error: `Invalid startTime: ${a.startTime}` });
+        let uid = null;
+        if (a.userId !== undefined && a.userId !== null && a.userId !== '') {
+          const parsedId = parseInt(a.userId, 10);
+          const eng = db.getUserById(parsedId);
+          if (!eng || !eng.active || eng.role !== 'DUTY_ENGINEER') {
+            return sendJson(res, 400, { error: `Invalid or inactive Duty Engineer ID: ${a.userId}` });
+          }
+          uid = eng.id;
+          assignedUsers.add(eng);
+        }
+        if (scope === 'template') {
+          const dow = parseInt(a.dayOfWeek, 10);
+          if (Number.isNaN(dow) || dow < 0 || dow > 6) {
+            return sendJson(res, 400, { error: `Invalid dayOfWeek: ${a.dayOfWeek}` });
+          }
+          mapped.push({ dayOfWeek: dow, startTime: slotDef.startTime, endTime: slotDef.endTime, userId: uid });
+        } else {
+          if (!isValidIsoDate(a.shiftDate)) {
+            return sendJson(res, 400, { error: `Invalid shiftDate: ${a.shiftDate}` });
+          }
+          mapped.push({
+            shiftDate: a.shiftDate,
+            dayOfWeek: new Date(`${a.shiftDate}T00:00:00Z`).getUTCDay(),
+            startTime: slotDef.startTime,
+            endTime: slotDef.endTime,
+            userId: uid,
+            reason: a.reason || '',
+          });
+        }
+      }
+
+      if (scope === 'template') {
+        db.batchAssignShifts(mapped);
+      } else {
+        db.batchAssignRosterWeek(mapped, user.id);
+      }
+      for (const eng of assignedUsers) {
+        shiftLogStore.ensureEngineerFolder(eng);
+      }
+
+      const targetMonday = isValidIsoDate(weekStart) ? getMondayOfIsoDate(weekStart) : null;
+      db.logAudit(user.id, 'ROSTER_BATCH_UPDATED', `Updated ${mapped.length} roster slots (${scope}${targetMonday ? ` for week ${targetMonday}` : ''})`);
+      return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(targetMonday) });
     }
 
     // ── Audit Logs ───────────────────────────────────────────────────────────

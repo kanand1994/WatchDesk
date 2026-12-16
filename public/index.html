@@ -583,12 +583,12 @@
           <h2 id="scheduleTabTitle">Weekly Shift Schedule</h2>
         </div>
 
-        <div class="panel-header">
+        <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
           <div>
             <p id="scheduleTabSubtitle" class="subtitle">Assign shifts across days of the week. 10-minute handover
               overlaps occur prior to each shift conclusion.</p>
           </div>
-          <div class="schedule-header-actions admin-only"
+          <div class="schedule-header-actions"
             style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
             <div class="btn-group" style="display: inline-flex; gap: 4px;">
               <button type="button" id="schedPrevWeekBtn" class="btn btn-outline btn-xs" title="Previous Week">◀ Prev
@@ -598,16 +598,19 @@
               <button type="button" id="schedNextWeekBtn" class="btn btn-outline btn-xs" title="Next Week">Next Week
                 ▶</button>
             </div>
-            <button type="button" id="schedAutoRotateBtn" class="btn btn-primary btn-xs"
-              title="Auto-assign active duty engineers in round-robin rotation">⚡ Auto-Rotate Week</button>
-            <button type="button" id="schedClearAllBtn" class="btn btn-outline-danger btn-xs"
-              title="Clear all shift assignments for the week">✕ Clear Week</button>
-            <span id="scheduleSaveToast" class="schedule-toast hidden">✓ Saved</span>
+            <div class="admin-only" style="display: inline-flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+              <button type="button" id="schedEditModeBtn" class="btn btn-primary btn-xs"
+                title="Edit roster and reassign unavailable engineers">✎ Edit Roster</button>
+              <button type="button" id="schedAutoRotateBtn" class="btn btn-outline btn-xs hidden"
+                title="Auto-assign active duty engineers in round-robin rotation for this week">⚡ Auto-Rotate Week</button>
+              <button type="button" id="schedClearAllBtn" class="btn btn-outline-danger btn-xs hidden"
+                title="Clear all shift assignments for this week">✕ Clear Week</button>
+              <span id="scheduleSaveToast" class="schedule-toast hidden">✓ Saved</span>
+            </div>
           </div>
         </div>
 
-        <div class="schedule-week-heading" id="scheduleWeekHeading">Week: November 16, 2026 (12 PM) – November 23, 2026
-          (12 PM)</div>
+        <div class="schedule-week-heading" id="scheduleWeekHeading">December 14 – December 21</div>
 
         <div class="shift-matrix-container">
           <table class="shift-matrix-table" id="shiftMatrixTable">
@@ -615,8 +618,8 @@
               <tr>
                 <th class="period-col">Monitoring period</th>
                 <th class="slot-col">12 noon – 8 PM</th>
-                <th class="slot-col">8 PM – 4 AM (overnight)</th>
-                <th class="slot-col">4 AM – 12 noon (next day)</th>
+                <th class="slot-col">8 PM – 4 AM<br><span class="slot-sub">(overnight)</span></th>
+                <th class="slot-col">4 AM – 12 noon<br><span class="slot-sub">(next day)</span></th>
               </tr>
             </thead>
             <tbody id="shiftMatrixBody">
@@ -1292,6 +1295,56 @@
         <div class="modal-footer">
           <button type="button" class="btn btn-outline closeModalBtn">Cancel</button>
           <button type="submit" class="btn btn-primary">Create User</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Edit / Reassign Shift Slot -->
+  <div id="editShiftModal" class="modal-overlay hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Edit Shift Assignment</h3>
+        <p class="subtitle">Reassign this shift to another Duty Engineer if the scheduled engineer is unavailable, or update the recurring weekly template.</p>
+      </div>
+      <div class="handover-summary-card" style="margin-bottom: 1rem;">
+        <div class="handover-summary-row">
+          <span class="summary-label">Monitoring period</span>
+          <strong id="editShiftPeriodText" class="summary-value">—</strong>
+        </div>
+        <div class="handover-summary-row">
+          <span class="summary-label">Shift Slot</span>
+          <strong id="editShiftSlotText" class="summary-value">—</strong>
+        </div>
+        <div class="handover-summary-row">
+          <span class="summary-label">Currently Assigned</span>
+          <strong id="editShiftCurrentText" class="summary-value">—</strong>
+        </div>
+      </div>
+      <form id="editShiftForm">
+        <div class="form-group">
+          <label for="editShiftEngineerSelect">Assign Duty Engineer</label>
+          <select id="editShiftEngineerSelect" class="select-control" style="width: 100%;"></select>
+        </div>
+        <div class="form-group">
+          <label for="editShiftScopeSelect">Apply Change To</label>
+          <select id="editShiftScopeSelect" class="select-control" style="width: 100%;">
+            <option value="date" id="editShiftScopeDateOpt">This shift date only</option>
+            <option value="template" id="editShiftScopeTemplateOpt">Weekly recurring template</option>
+          </select>
+          <small class="field-hint">Use "This shift date only" when a duty engineer is unavailable on a specific date.</small>
+        </div>
+        <div id="editShiftReasonGroup" class="form-group">
+          <label for="editShiftReasonInput">Reason / Note (optional)</label>
+          <input type="text" id="editShiftReasonInput" maxlength="140" placeholder="e.g. Engineer unavailable / on leave">
+        </div>
+        <div id="editShiftError" class="alert-error hidden"></div>
+        <div class="modal-footer" style="justify-content: space-between;">
+          <button type="button" id="revertShiftOverrideBtn" class="btn btn-outline btn-sm hidden">Revert to Template</button>
+          <div style="display: flex; gap: 0.6rem; margin-left: auto;">
+            <button type="button" class="btn btn-outline closeModalBtn">Cancel</button>
+            <button type="submit" id="saveEditShiftBtn" class="btn btn-primary">Save Assignment</button>
+          </div>
         </div>
       </form>
     </div>
