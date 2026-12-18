@@ -70,6 +70,55 @@ function addDaysToIsoDate(isoDate, days) {
   return dt.toISOString().slice(0, 10);
 }
 
+const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
+
+function getRosterSlotWindowAt(nowMs = Date.now()) {
+  const istNow = new Date(nowMs + IST_OFFSET_MS);
+  const istIsoDate = istNow.toISOString().slice(0, 10);
+  const istHour = istNow.getUTCHours();
+  const [y, m, d] = istIsoDate.split('-').map(Number);
+
+  let shiftDate;
+  let slotDef;
+  let slotStartMs;
+  let slotEndMs;
+
+  if (istHour >= 12 && istHour < 20) {
+    shiftDate = istIsoDate;
+    slotDef = ROSTER_SLOTS[0];
+    slotStartMs = Date.UTC(y, m - 1, d, 12, 0, 0) - IST_OFFSET_MS;
+    slotEndMs = Date.UTC(y, m - 1, d, 20, 0, 0) - IST_OFFSET_MS;
+  } else if (istHour >= 20) {
+    shiftDate = istIsoDate;
+    slotDef = ROSTER_SLOTS[1];
+    slotStartMs = Date.UTC(y, m - 1, d, 20, 0, 0) - IST_OFFSET_MS;
+    slotEndMs = slotStartMs + 8 * 3600000;
+  } else if (istHour < 4) {
+    shiftDate = addDaysToIsoDate(istIsoDate, -1);
+    slotDef = ROSTER_SLOTS[1];
+    slotEndMs = Date.UTC(y, m - 1, d, 4, 0, 0) - IST_OFFSET_MS;
+    slotStartMs = slotEndMs - 8 * 3600000;
+  } else {
+    shiftDate = addDaysToIsoDate(istIsoDate, -1);
+    slotDef = ROSTER_SLOTS[2];
+    slotStartMs = Date.UTC(y, m - 1, d, 4, 0, 0) - IST_OFFSET_MS;
+    slotEndMs = Date.UTC(y, m - 1, d, 12, 0, 0) - IST_OFFSET_MS;
+  }
+
+  const dayOfWeek = new Date(`${shiftDate}T00:00:00Z`).getUTCDay();
+  return {
+    shiftDate,
+    dayOfWeek,
+    slotIndex: slotDef.slotIndex,
+    startTime: slotDef.startTime,
+    endTime: slotDef.endTime,
+    label: slotDef.label,
+    slotStartMs,
+    slotEndMs,
+    handoverOpenMs: slotEndMs - 5 * 60000,
+  };
+}
+
 function getMondayOfIsoDate(isoDate) {
   const [y, m, d] = isoDate.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d));
@@ -269,6 +318,7 @@ class AutomationDb {
         user_id INTEGER REFERENCES users(id),
         original_user_id INTEGER REFERENCES users(id),
         reason TEXT,
+        is_reassignment INTEGER NOT NULL DEFAULT 1,
         updated_by INTEGER REFERENCES users(id),
         updated_at TEXT NOT NULL,
         UNIQUE(shift_date, start_time)
@@ -285,6 +335,7 @@ class AutomationDb {
     try { this.db.exec('ALTER TABLE users ADD COLUMN microsoft_connected INTEGER NOT NULL DEFAULT 0'); } catch (_) {}
     try { this.db.exec('ALTER TABLE users ADD COLUMN microsoft_email TEXT'); } catch (_) {}
     try { this.db.exec('ALTER TABLE users ADD COLUMN microsoft_verified_at TEXT'); } catch (_) {}
+    try { this.db.exec('ALTER TABLE roster_overrides ADD COLUMN is_reassignment INTEGER NOT NULL DEFAULT 1'); } catch (_) {}
     try {
       this.db.prepare(`
         UPDATE shift_executions
@@ -311,20 +362,7 @@ class AutomationDb {
       insert.run('engineer1', 'Alex Rivera', 'alex.rivera@assertion.cloud', 'DUTY_ENGINEER', eng1Creds.hash, eng1Creds.salt, now);
       insert.run('engineer2', 'Priya Sharma', 'priya.sharma@assertion.cloud', 'DUTY_ENGINEER', eng2Creds.hash, eng2Creds.salt, now);
 
-      // Seed initial weekly schedule template (3 x 8hr shifts: 12 PM - 8 PM, 8 PM - 4 AM, 4 AM - 12 PM)
-      const insertShift = this.db.prepare(`
-        INSERT INTO shifts (day_of_week, start_time, end_time, user_id, active)
-        VALUES (?, ?, ?, ?, 1)
-      `);
-
-      // Seed shifts for all days (Monday-Sunday)
-      for (let day = 0; day <= 6; day++) {
-        insertShift.run(day, '12:00', '20:00', 2); // 12 noon – 8 PM
-        insertShift.run(day, '20:00', '04:00', 3); // 8 PM – 4 AM (overnight)
-        insertShift.run(day, '04:00', '12:00', 2); // 4 AM – 12 noon (next day)
-      }
-
-      this.logAudit(1, 'SYSTEM_INIT', 'Seeded default admin and engineers with weekly shifts');
+      this.logAudit(1, 'SYSTEM_INIT', 'Seeded default admin and duty engineer accounts');
     }
 
     // Align any legacy shifts with standard 24/7 rotation
@@ -567,7 +605,7 @@ class AutomationDb {
     const templateShifts = this.listShifts();
     const overrideRows = this.db.prepare(`
       SELECT ro.id, ro.shift_date, ro.day_of_week, ro.start_time, ro.end_time,
-             ro.user_id, ro.original_user_id, ro.reason, ro.updated_at,
+             ro.user_id, ro.original_user_id, ro.reason, ro.is_reassignment, ro.updated_at,
              u.name as user_name, u.username, u.active as user_active,
              ou.name as original_user_name, ou.username as original_username
       FROM roster_overrides ro
@@ -609,6 +647,7 @@ class AutomationDb {
 
         let entry;
         if (override) {
+          const isReassignment = Boolean(override.is_reassignment) && Boolean(override.original_user_id) && override.original_user_id !== (override.user_id || null);
           entry = {
             shiftDate,
             dayOfWeek,
@@ -619,10 +658,10 @@ class AutomationDb {
             userName: override.user_name || null,
             username: override.username || null,
             userActive: override.user_id ? Boolean(override.user_active) : false,
-            isOverride: true,
-            originalUserId: override.original_user_id || null,
-            originalUserName: override.original_user_name || null,
-            reason: override.reason || '',
+            isOverride: isReassignment,
+            originalUserId: isReassignment ? (override.original_user_id || null) : null,
+            originalUserName: isReassignment ? (override.original_user_name || null) : null,
+            reason: isReassignment ? (override.reason || '') : '',
             updatedAt: override.updated_at || null,
           };
         } else if (template) {
@@ -671,7 +710,52 @@ class AutomationDb {
     return { weekStart, weekEnd, todayIst, days, slots };
   }
 
-  assignRosterOverride({ shiftDate, dayOfWeek, startTime, endTime, userId, reason = '', updatedBy = null }) {
+  getRosterSlotAt(nowMs = Date.now()) {
+    const win = getRosterSlotWindowAt(nowMs);
+    const override = this.db.prepare(`
+      SELECT ro.user_id, ro.is_reassignment, u.name as user_name, u.username, u.active as user_active
+      FROM roster_overrides ro
+      LEFT JOIN users u ON ro.user_id = u.id
+      WHERE ro.shift_date = ? AND ro.start_time = ?
+      LIMIT 1
+    `).all(win.shiftDate, win.startTime)[0];
+
+    if (override) {
+      const activeUser = override.user_id && override.user_active ? {
+        userId: override.user_id,
+        userName: override.user_name,
+        username: override.username,
+      } : { userId: null, userName: null, username: null };
+      return { ...win, ...activeUser, isOverride: Boolean(override.is_reassignment) };
+    }
+
+    const template = this.db.prepare(`
+      SELECT s.user_id, u.name as user_name, u.username, u.active as user_active
+      FROM shifts s
+      JOIN users u ON s.user_id = u.id
+      WHERE s.day_of_week = ? AND s.start_time = ? AND s.active = 1
+      ORDER BY s.id DESC LIMIT 1
+    `).all(win.dayOfWeek, win.startTime)[0];
+
+    if (template && template.user_active) {
+      return {
+        ...win,
+        userId: template.user_id,
+        userName: template.user_name,
+        username: template.username,
+        isOverride: false,
+      };
+    }
+
+    return { ...win, userId: null, userName: null, username: null, isOverride: false };
+  }
+
+  getNextRosterSlotAt(nowMs = Date.now()) {
+    const current = this.getRosterSlotAt(nowMs);
+    return this.getRosterSlotAt(current.slotEndMs + 1000);
+  }
+
+  assignRosterOverride({ shiftDate, dayOfWeek, startTime, endTime, userId, reason = '', updatedBy = null, isReassignment = true }) {
     if (!isValidIsoDate(shiftDate)) {
       throw new Error('Invalid shiftDate. Expected YYYY-MM-DD.');
     }
@@ -682,27 +766,35 @@ class AutomationDb {
     }
 
     const existingOverride = this.db.prepare(
-      'SELECT original_user_id FROM roster_overrides WHERE shift_date = ? AND start_time = ?'
+      'SELECT original_user_id, is_reassignment FROM roster_overrides WHERE shift_date = ? AND start_time = ?'
     ).all(shiftDate, startTime)[0];
     const template = this.db.prepare(
       'SELECT user_id FROM shifts WHERE day_of_week = ? AND start_time = ? AND active = 1 ORDER BY id DESC LIMIT 1'
     ).all(effectiveDow, startTime)[0];
 
-    const originalUserId = existingOverride?.original_user_id ?? template?.user_id ?? null;
+    const normalizedUserId = userId || null;
+    const originalUserId = isReassignment
+      ? (existingOverride?.original_user_id ?? template?.user_id ?? null)
+      : null;
+    const effectiveReassignment = Boolean(isReassignment && originalUserId && originalUserId !== normalizedUserId) ? 1 : 0;
     const now = new Date().toISOString();
 
     this.db.prepare(`
-      INSERT INTO roster_overrides (shift_date, day_of_week, start_time, end_time, user_id, original_user_id, reason, updated_by, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO roster_overrides (shift_date, day_of_week, start_time, end_time, user_id, original_user_id, reason, is_reassignment, updated_by, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(shift_date, start_time) DO UPDATE SET
         day_of_week = excluded.day_of_week,
         end_time = excluded.end_time,
         user_id = excluded.user_id,
-        original_user_id = COALESCE(roster_overrides.original_user_id, excluded.original_user_id),
+        original_user_id = CASE
+          WHEN excluded.is_reassignment = 0 THEN NULL
+          ELSE COALESCE(roster_overrides.original_user_id, excluded.original_user_id)
+        END,
         reason = excluded.reason,
+        is_reassignment = excluded.is_reassignment,
         updated_by = excluded.updated_by,
         updated_at = excluded.updated_at
-    `).run(shiftDate, effectiveDow, startTime, endTime, userId || null, originalUserId, String(reason || '').trim(), updatedBy || null, now);
+    `).run(shiftDate, effectiveDow, startTime, endTime, normalizedUserId, originalUserId, String(reason || '').trim(), effectiveReassignment, updatedBy || null, now);
   }
 
   clearRosterOverride(shiftDate, startTime) {
@@ -713,7 +805,7 @@ class AutomationDb {
     return Number(res.changes || 0) > 0;
   }
 
-  batchAssignRosterWeek(assignments, updatedBy = null) {
+  batchAssignRosterWeek(assignments, updatedBy = null, { isReassignment = false } = {}) {
     this.db.exec('BEGIN TRANSACTION');
     try {
       for (const item of assignments) {
@@ -723,8 +815,9 @@ class AutomationDb {
           startTime: item.startTime,
           endTime: item.endTime,
           userId: item.userId || null,
-          reason: item.reason || '',
+          reason: isReassignment ? (item.reason || '') : '',
           updatedBy,
+          isReassignment,
         });
       }
       this.db.exec('COMMIT');
@@ -769,6 +862,15 @@ class AutomationDb {
       SET status = 'COMPLETED', ended_at = ?, handover_to_user_id = ?, handover_at = ?
       WHERE id = ?
     `).run(now, toUserId, now, executionId);
+  }
+
+  recordShiftComplete(executionId) {
+    const now = new Date().toISOString();
+    this.db.prepare(`
+      UPDATE shift_executions
+      SET status = 'COMPLETED', ended_at = ?
+      WHERE id = ?
+    `).run(now, executionId);
   }
 
   recordShiftHalt(executionId, reason) {
@@ -950,6 +1052,7 @@ module.exports = {
   normalizeMtConfig,
   normalizeClients,
   ROSTER_SLOTS,
+  getRosterSlotWindowAt,
   isValidIsoDate,
   getIstDateString,
   addDaysToIsoDate,

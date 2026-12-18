@@ -238,7 +238,10 @@
             <p id="alarmBannerReason">Active security incident or critical service failure detected.</p>
           </div>
         </div>
-        <button id="silenceAlarmBtn" class="btn btn-danger btn-lg">Silence Alarm & Acknowledge</button>
+        <div style="display:flex;align-items:center;gap:0.65rem;flex-wrap:wrap;">
+          <button id="alarmAudioUnlockBtn" type="button" class="btn btn-outline btn-sm hidden" style="background:#ffffff;color:var(--rose-text);border-color:#ffffff;">Click to Sound Alarm</button>
+          <button id="silenceAlarmBtn" class="btn btn-danger btn-lg">Silence Alarm & Acknowledge</button>
+        </div>
       </div>
 
       <!-- ──────────────────────────────────────────────────────────────────────────
@@ -356,6 +359,7 @@
               </svg>
               <span id="startShiftBtnText">Start Shift</span>
             </button>
+            <span id="startShiftRosterNotice" class="tag hidden"></span>
           </div>
           <div id="runningControls" class="control-group hidden">
             <button id="stopShiftBtn" class="btn btn-outline-danger">
@@ -585,8 +589,8 @@
 
         <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
           <div>
-            <p id="scheduleTabSubtitle" class="subtitle">Assign shifts across days of the week. 10-minute handover
-              overlaps occur prior to each shift conclusion.</p>
+            <p id="scheduleTabSubtitle" class="subtitle">Assign shifts across days of the week. 5-minute handover
+              windows occur at 11:55–12:00, 19:55–20:00, and 03:55–04:00 IST.</p>
           </div>
           <div class="schedule-header-actions"
             style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">

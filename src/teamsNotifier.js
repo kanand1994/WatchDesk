@@ -141,7 +141,91 @@ async function findTeamsComposeBox(page) {
   return null;
 }
 
-async function _executeSendTeamsMessages(messages, { signal = null } = {}) {
+function normalizeText(value) {
+  return String(value || '')
+    .replace(/\u200B/g, '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const SEND_FAILURE_REGEX = /\b(failed to send|message wasn['’]t sent|couldn['’]t send|not sent)\b/i;
+
+async function readChatPaneMessages(page) {
+  return page.evaluate(() => {
+    const main = document.querySelector('[role="main"]') || document.body;
+    const nodes = Array.from(main.querySelectorAll(
+      '[data-tid="chat-pane-message"], [data-tid="message-body"], [data-tid="messageBodyContent"], [data-testid="message-wrapper"], [role="listitem"]'
+    ));
+    return nodes
+      .filter((el) => {
+        const parent = el.parentElement?.closest('[data-tid="chat-pane-message"], [data-testid="message-wrapper"]');
+        return !parent || parent === el;
+      })
+      .slice(-30)
+      .map((el) => (el.innerText || '').trim())
+      .filter(Boolean);
+  }).catch(() => []);
+}
+
+function countMessageOccurrences(entries = [], message = '') {
+  const target = normalizeText(message);
+  if (!target) return 0;
+  let count = 0;
+  for (const raw of entries) {
+    if (normalizeText(raw).includes(target)) count += 1;
+  }
+  return count;
+}
+
+function hasSendFailureForMessage(entries = [], message = '') {
+  const target = normalizeText(message);
+  for (const raw of entries) {
+    const norm = normalizeText(raw);
+    if (SEND_FAILURE_REGEX.test(norm) && (!target || norm.includes(target))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function verifyTeamsMessageDelivered(page, composeBox, message, baselineCount, { timeoutMs = 15000, signal = null } = {}) {
+  const normMessage = normalizeText(message);
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new Error('Teams send cancelled (shift stopped).');
+
+    const entries = await readChatPaneMessages(page);
+    if (hasSendFailureForMessage(entries, message)) {
+      throw new Error(`Microsoft Teams reported a send failure for "${message}"`);
+    }
+
+    const composeText = normalizeText(await composeBox.innerText().catch(() => ''));
+    const clearedCompose = !composeText.includes(normMessage);
+    const currentCount = countMessageOccurrences(entries, message);
+
+    if (clearedCompose && currentCount > baselineCount) {
+      return true;
+    }
+
+    await sleep(500, signal);
+  }
+
+  const finalEntries = await readChatPaneMessages(page);
+  if (hasSendFailureForMessage(finalEntries, message)) {
+    throw new Error(`Microsoft Teams failed to deliver message: "${message}"`);
+  }
+  const finalCompose = normalizeText(await composeBox.innerText().catch(() => ''));
+  const finalCount = countMessageOccurrences(finalEntries, message);
+  if (!finalCompose.includes(normMessage) && finalCount > baselineCount) {
+    return true;
+  }
+
+  throw new Error(`Teams message stuck or unverified after ${Math.round(timeoutMs / 1000)}s: "${message}"`);
+}
+
+async function _executeSendTeamsMessages(messages, { signal = null, deliveredSet = null, initialCounts = null } = {}) {
   const list = Array.isArray(messages) ? messages.filter(Boolean) : [messages].filter(Boolean);
   if (list.length === 0) return true;
   if (signal?.aborted) throw new Error('Teams send cancelled (shift stopped).');
@@ -180,12 +264,30 @@ async function _executeSendTeamsMessages(messages, { signal = null } = {}) {
 
     for (const message of list) {
       if (signal?.aborted) throw new Error('Teams send cancelled (shift stopped).');
+      if (deliveredSet?.has(message)) continue;
+
+      const beforeEntries = await readChatPaneMessages(page);
+      const currentCount = countMessageOccurrences(beforeEntries, message);
+      if (initialCounts && !initialCounts.has(message)) {
+        initialCounts.set(message, currentCount);
+      } else if (initialCounts && currentCount > initialCounts.get(message)) {
+        logger.success(`✅ Teams personal "(You)" message confirmed delivered on check: "${message}"`);
+        deliveredSet?.add(message);
+        continue;
+      }
+
       await composeBox.click();
       await page.waitForTimeout(300);
       if (!(await header.isVisible().catch(() => false))) {
         throw new Error('Active Teams chat changed before typing');
       }
       await composeBox.fill(message);
+      await page.waitForTimeout(250);
+      const typedText = normalizeText(await composeBox.innerText().catch(() => ''));
+      if (!typedText.includes(normalizeText(message))) {
+        await composeBox.click();
+        await page.keyboard.insertText(message);
+      }
       await page.waitForTimeout(350);
 
       let sent = false;
@@ -207,11 +309,14 @@ async function _executeSendTeamsMessages(messages, { signal = null } = {}) {
         }
         await composeBox.press('Enter');
       }
-      logger.success(`✅ Teams personal "(You)" message delivered: "${message}"`);
-      await page.waitForTimeout(600);
+
+      await verifyTeamsMessageDelivered(page, composeBox, message, currentCount, { timeoutMs: 15000, signal });
+      deliveredSet?.add(message);
+      logger.success(`✅ Teams personal "(You)" message verified delivered: "${message}"`);
+      await page.waitForTimeout(500);
     }
 
-    await page.waitForTimeout(1500);
+    await page.waitForTimeout(1000);
     const shotBuffer = typeof page.screenshot === 'function'
       ? await page.screenshot({ type: 'jpeg', quality: 70 }).catch(() => null)
       : null;
@@ -234,12 +339,15 @@ async function _executeSendTeamsMessages(messages, { signal = null } = {}) {
 }
 
 /**
- * Sends one or more messages to the personal "(You)" Teams chat in a single browser visit.
+ * Sends one or more messages to the personal "(You)" Teams chat in a single browser visit,
+ * verifying each message actually cleared the compose box and rendered in the chat pane.
  */
 async function sendTeamsMessages(messages, maxRetries = 2, { signal = null } = {}) {
   const list = Array.isArray(messages) ? messages.filter(Boolean) : [messages].filter(Boolean);
   if (list.length === 0) return true;
 
+  const deliveredSet = new Set();
+  const initialCounts = new Map();
   let lastErr = null;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     if (signal?.aborted) throw new Error('Teams send cancelled (shift stopped).');
@@ -249,8 +357,8 @@ async function sendTeamsMessages(messages, maxRetries = 2, { signal = null } = {
         await sleep(4000, signal);
         if (signal?.aborted) throw new Error('Teams send cancelled (shift stopped).');
       }
-      logger.info(`Sending ${list.length} Teams message(s) to personal "(You)" chat (attempt ${attempt}/${maxRetries})`);
-      return await _executeSendTeamsMessages(list, { signal });
+      logger.info(`Sending ${list.length - deliveredSet.size} Teams message(s) to personal "(You)" chat (attempt ${attempt}/${maxRetries})`);
+      return await _executeSendTeamsMessages(list, { signal, deliveredSet, initialCounts });
     } catch (err) {
       lastErr = err;
       if (signal?.aborted) throw err;
@@ -277,4 +385,7 @@ module.exports = {
   sendTeamsMessage,
   sendHourlyStatusUpdate,
   formatStatusMessage,
+  verifyTeamsMessageDelivered,
+  countMessageOccurrences,
+  hasSendFailureForMessage,
 };

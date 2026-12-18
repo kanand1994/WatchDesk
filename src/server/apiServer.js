@@ -83,6 +83,10 @@ handoverManager.setAutomationHooks({
   start: (opts) => worker.startWorker(opts),
   stop: () => worker.stopWorker(),
 });
+handoverManager.syncRosterToStatus();
+setInterval(() => {
+  try { handoverManager.syncRosterToStatus(); } catch (_) {}
+}, 60 * 1000).unref();
 
 function sendJson(res, statusCode, data) {
   res.writeHead(statusCode, {
@@ -567,12 +571,13 @@ const server = http.createServer(async (req, res) => {
     // ── System Status ────────────────────────────────────────────────────────
     if (method === 'GET' && pathname === '/api/status') {
       const user = getAuthenticatedUser(req);
+      const rosterSnapshot = handoverManager.syncRosterToStatus();
       return sendJson(res, 200, {
         status: broadcaster.getStatus(),
         activeSession: handoverManager.getActiveSession(),
-        scheduledSession: handoverManager.getScheduledSession(),
         pendingHandover: handoverManager.getPendingHandover(),
         handoverNotification: user ? handoverManager.getUserNotification(user.id) : null,
+        rosterSnapshot,
         frames: broadcaster.getFrames(),
       });
     }
@@ -690,10 +695,15 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && pathname === '/api/alarm/stop') {
       const user = getAuthenticatedUser(req);
       if (!user) return sendJson(res, 401, { error: 'Unauthorized' });
+      const st = broadcaster.getStatus();
+      const allowedEngineerId = st.activeEngineer?.id || st.alarmTargetUserId;
+      if (user.role !== 'DUTY_ENGINEER' || (allowedEngineerId && user.id !== allowedEngineerId)) {
+        return sendJson(res, 403, { error: 'Only the active assigned Duty Engineer can acknowledge and silence this alarm.' });
+      }
 
       stopAlarm();
       resolvePhoneAlarms(user.name).catch(() => { });
-      broadcaster.updateStatus({ alarmActive: false, alarmReason: null });
+      broadcaster.updateStatus({ alarmActive: false, alarmReason: null, alarmTargetUserId: null });
       db.logAudit(user.id, 'ALARM_STOPPED', `Alarm manually acknowledged by ${user.name}`);
       return sendJson(res, 200, { success: true, message: 'Alarm silenced and Grafana Cloud OnCall alert resolved' });
     }
@@ -797,11 +807,9 @@ const server = http.createServer(async (req, res) => {
           }
         }
         const activeSess = handoverManager.getActiveSession();
-        const schedSess = handoverManager.getScheduledSession();
         const pendingHo = handoverManager.getPendingHandover();
         const isInUse =
           activeSess?.dutyEngineer?.id === targetUserId ||
-          schedSess?.dutyEngineer?.id === targetUserId ||
           pendingHo?.fromUser?.id === targetUserId ||
           pendingHo?.toUser?.id === targetUserId;
         if (isInUse) {
@@ -918,6 +926,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       db.logAudit(user.id, 'SHIFT_UPDATED', `Updated shift for day ${dayOfWeek} (${startTime}-${endTime}) to user #${userId || 'none'}`);
+      handoverManager.syncRosterToStatus();
       return sendJson(res, 200, { success: true, shifts: db.listShifts() });
     }
 
@@ -943,6 +952,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       db.logAudit(user.id, 'SHIFTS_BATCH_UPDATED', `Batch assigned ${assignments.length} shift slots`);
+      handoverManager.syncRosterToStatus();
       return sendJson(res, 200, { success: true, shifts: db.listShifts() });
     }
 
@@ -987,6 +997,7 @@ const server = http.createServer(async (req, res) => {
         }
         db.clearRosterOverride(shiftDate, slotDef.startTime);
         db.logAudit(user.id, 'ROSTER_REVERTED', `Reverted shift ${shiftDate} (${slotDef.label}) to weekly template`);
+        handoverManager.syncRosterToStatus();
         return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(shiftDate) });
       }
 
@@ -1023,6 +1034,7 @@ const server = http.createServer(async (req, res) => {
           'SHIFT_UPDATED',
           `Updated weekly template day ${effectiveDow} (${slotDef.label}) to ${assignedUser ? assignedUser.name : 'Unassigned'}`
         );
+        handoverManager.syncRosterToStatus();
         return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(isValidIsoDate(shiftDate) ? shiftDate : null) });
       }
 
@@ -1045,6 +1057,7 @@ const server = http.createServer(async (req, res) => {
         'ROSTER_REASSIGNED',
         `Assigned ${assignedUser ? assignedUser.name : 'Unassigned'} for ${shiftDate} (${slotDef.label})${cleanReason ? ` — Reason: ${cleanReason}` : ''}`
       );
+      handoverManager.syncRosterToStatus();
       return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(shiftDate) });
     }
 
@@ -1100,7 +1113,7 @@ const server = http.createServer(async (req, res) => {
       if (scope === 'template') {
         db.batchAssignShifts(mapped);
       } else {
-        db.batchAssignRosterWeek(mapped, user.id);
+        db.batchAssignRosterWeek(mapped, user.id, { isReassignment: Boolean(body.isReassignment) });
       }
       for (const eng of assignedUsers) {
         shiftLogStore.ensureEngineerFolder(eng);
@@ -1108,6 +1121,7 @@ const server = http.createServer(async (req, res) => {
 
       const targetMonday = isValidIsoDate(weekStart) ? getMondayOfIsoDate(weekStart) : null;
       db.logAudit(user.id, 'ROSTER_BATCH_UPDATED', `Updated ${mapped.length} roster slots (${scope}${targetMonday ? ` for week ${targetMonday}` : ''})`);
+      handoverManager.syncRosterToStatus();
       return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(targetMonday) });
     }
 

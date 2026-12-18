@@ -36,6 +36,30 @@ function makeEngineerReady(db, username) {
   return db.getUserByUsername(username);
 }
 
+function assignSlotPair(db, currentUserId, nextUserId, nowMs = Date.now()) {
+  const cur = db.getRosterSlotAt(nowMs);
+  const nxt = db.getNextRosterSlotAt(nowMs);
+  db.assignRosterOverride({
+    shiftDate: cur.shiftDate,
+    dayOfWeek: cur.dayOfWeek,
+    startTime: cur.startTime,
+    endTime: cur.endTime,
+    userId: currentUserId,
+    updatedBy: 1,
+    isReassignment: false,
+  });
+  db.assignRosterOverride({
+    shiftDate: nxt.shiftDate,
+    dayOfWeek: nxt.dayOfWeek,
+    startTime: nxt.startTime,
+    endTime: nxt.endTime,
+    userId: nextUserId,
+    updatedBy: 1,
+    isReassignment: false,
+  });
+  return { cur, nxt };
+}
+
 test('database user management, roles, and password hashing', () => {
   const db = new AutomationDb(':memory:');
   const users = db.listUsers();
@@ -61,16 +85,17 @@ test('database user management, roles, and password hashing', () => {
 
 test('database weekly shift schedule and audit logging', () => {
   const db = new AutomationDb(':memory:');
-  const shifts = db.listShifts();
-  assert.ok(shifts.length >= 21); // 7 days * 3 shifts
+  // Fresh DB must start with NO pre-seeded dummy shift assignments
+  assert.equal(db.listShifts().length, 0);
 
   const shiftId = db.createShift({
     dayOfWeek: 1, // Monday
-    startTime: '10:00',
-    endTime: '18:00',
+    startTime: '12:00',
+    endTime: '20:00',
     userId: 2,
   });
   assert.ok(shiftId > 0);
+  assert.equal(db.listShifts().length, 1);
 
   db.logAudit(1, 'TEST_ACTION', 'Unit test audit entry');
   const audits = db.getRecentAudits(10);
@@ -95,21 +120,29 @@ test('JWT auth token generation, validation, and expiry rejection', () => {
   assert.equal(verifyToken(expiredToken), null);
 });
 
-test('handover manager enforces single-runner mutual exclusion', () => {
+test('handover manager enforces single-runner mutual exclusion and roster assignment', () => {
   const db = new AutomationDb(':memory:');
   const hm = new HandoverManager(db);
 
   const eng1 = makeEngineerReady(db, 'engineer1');
   const eng2 = makeEngineerReady(db, 'engineer2');
 
-  // Start shift under Engineer 1
-  const session = hm.startShift(eng1, { durationHours: 8 });
+  // Unassigned slot must reject startShift
+  assert.throws(() => hm.startShift(eng1), /No Duty Engineer is assigned/i);
+
+  assignSlotPair(db, eng1.id, eng2.id);
+
+  // Non-assigned engineer must be rejected even when idle
+  assert.throws(() => hm.startShift(eng2), /Only the Duty Engineer assigned to the current shift/i);
+
+  // Assigned Engineer 1 starts shift
+  const session = hm.startShift(eng1);
   assert.equal(session.dutyEngineer.id, eng1.id);
   assert.equal(hm.isAutomationRunning(), true);
 
   // Simultaneous attempt under Engineer 2 must be strictly rejected
   assert.throws(() => {
-    hm.startShift(eng2, { durationHours: 8 });
+    hm.startShift(eng2);
   }, /already running/);
 
   // Active runner remains Engineer 1
@@ -119,19 +152,30 @@ test('handover manager enforces single-runner mutual exclusion', () => {
   db.close();
 });
 
-test('handover manager atomic shift transfer between Engineer A and Engineer B', () => {
+test('handover manager 5-minute window transfer between Engineer A and Engineer B', async () => {
   const db = new AutomationDb(':memory:');
   const hm = new HandoverManager(db);
 
   const eng1 = makeEngineerReady(db, 'engineer1');
   const eng2 = makeEngineerReady(db, 'engineer2');
+  const { cur, nxt } = assignSlotPair(db, eng1.id, eng2.id);
 
-  hm.startShift(eng1, { durationHours: 8 });
+  // Start mid-shift
+  const midShiftMs = cur.slotStartMs + 60 * 60000;
+  hm.now = () => midShiftMs;
+  hm.startShift(eng1);
   assert.equal(hm.getActiveSession().dutyEngineer.username, 'engineer1');
 
-  // Atomic handover from Engineer 1 to Engineer 2
-  const newSession = hm.transferHandover(eng1, eng2, { durationHours: 8 });
+  // Outside 5-min window: handover must be rejected
+  assert.throws(() => hm.requestHandover(eng1, eng2), /5-minute handover window/i);
+  await assert.rejects(() => hm.acceptHandover(eng2), /5-minute handover window/i);
+
+  // Inside 5-min window (e.g. 3 min before boundary): Engineer B accepts -> aligned to next slot end
+  const windowMs = cur.slotEndMs - 3 * 60000;
+  hm.now = () => windowMs;
+  const newSession = await hm.acceptHandover(eng2);
   assert.equal(newSession.dutyEngineer.username, 'engineer2');
+  assert.equal(newSession.endTime, nxt.slotEndMs);
 
   // Verified in DB and memory: Active session is now Engineer 2, old session is marked COMPLETED
   assert.equal(hm.getActiveSession().dutyEngineer.username, 'engineer2');
@@ -142,25 +186,39 @@ test('handover manager atomic shift transfer between Engineer A and Engineer B',
   db.close();
 });
 
-test('handover manager safety halt when incoming engineer misses handover', async () => {
+test('handover manager auto-stops cleanly at boundary and rings only next assigned engineer at +5 min grace', async () => {
   const db = new AutomationDb(':memory:');
   const hm = new HandoverManager(db);
 
   const eng1 = makeEngineerReady(db, 'engineer1');
+  const eng2 = makeEngineerReady(db, 'engineer2');
+  const { cur } = assignSlotPair(db, eng1.id, eng2.id);
+
   let stoppedCalled = false;
   hm.setAutomationHooks({
     start: () => { },
     stop: () => { stoppedCalled = true; },
   });
 
-  // Start shift with an immediately past end time to test missed handover trigger
-  hm.startShift(eng1, { durationHours: 0.001 });
-  await hm.haltDueToMissedHandover();
+  hm.now = () => cur.slotStartMs + 60 * 60000;
+  hm.startShift(eng1);
+
+  // At boundary (12:00 / 20:00 / 04:00): stops cleanly to IDLE with NO alarm
+  hm.now = () => cur.slotEndMs;
+  await hm.autoStopAtSlotBoundary();
 
   assert.equal(hm.isAutomationRunning(), false);
   assert.equal(stoppedCalled, true);
-  assert.equal(broadcaster.getStatus().state, 'HALTED');
-  assert.match(broadcaster.getStatus().alarmReason, /MISSED HANDOVER/);
+  assert.equal(broadcaster.getStatus().state, 'IDLE');
+  assert.equal(broadcaster.getStatus().alarmActive, false);
+
+  // At +5 minutes (12:05 / 20:05 / 04:05): triggers MISSED_SHIFT_START alarm targeted ONLY to eng2
+  hm.now = () => cur.slotEndMs + 5 * 60000;
+  const triggered = await hm.triggerMissedShiftStartAlarm(cur.slotEndMs + 1000);
+  assert.equal(triggered, true);
+  assert.equal(broadcaster.getStatus().alarmActive, true);
+  assert.equal(broadcaster.getStatus().alarmTargetUserId, eng2.id);
+  assert.match(broadcaster.getStatus().alarmReason, /MISSED SHIFT START/);
 
   const { stopAlarm } = require('../src/alarmPlayer');
   stopAlarm();
@@ -287,12 +345,24 @@ test('HTTP API authentication, RBAC, and shift control endpoints', async () => {
   });
   assert.equal(adminForbiddenStream.status, 403);
 
-  // 9. Weekly shifts visibility: Admin sees all shifts, Duty Engineer sees ONLY their own shifts
+  // 9. Weekly shifts visibility: Admin assigns template shifts -> Admin sees all, Duty Engineer sees ONLY their own
+  const seedAssignments = [];
+  for (let d = 0; d <= 6; d++) {
+    seedAssignments.push({ dayOfWeek: d, startTime: '12:00', endTime: '20:00', userId: engLogin.body.user.id });
+    seedAssignments.push({ dayOfWeek: d, startTime: '20:00', endTime: '04:00', userId: null });
+    seedAssignments.push({ dayOfWeek: d, startTime: '04:00', endTime: '12:00', userId: null });
+  }
+  await simulateRequest('/api/shifts/batch', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${adminToken}` },
+    body: { assignments: seedAssignments },
+  });
+
   const adminShiftsRes = await simulateRequest('/api/shifts', {
     headers: { authorization: `Bearer ${adminToken}` },
   });
   assert.equal(adminShiftsRes.status, 200);
-  assert.ok(adminShiftsRes.body.shifts.length >= 21);
+  assert.ok(adminShiftsRes.body.shifts.length >= 7);
 
   const engShiftsRes = await simulateRequest('/api/shifts', {
     headers: { authorization: `Bearer ${engToken}` },
@@ -300,7 +370,6 @@ test('HTTP API authentication, RBAC, and shift control endpoints', async () => {
   assert.equal(engShiftsRes.status, 200);
   const engUser = engLogin.body.user;
   assert.ok(engShiftsRes.body.shifts.length > 0);
-  assert.ok(engShiftsRes.body.shifts.length < adminShiftsRes.body.shifts.length);
   assert.ok(engShiftsRes.body.shifts.every((s) => s.user_id === engUser.id));
 
   // 10. Single slot update and batch assignment APIs
@@ -687,7 +756,7 @@ test('client-based monitoring settings (MT + Coming Soon clients), RBAC enforcem
   }
 });
 
-test('two-phase handover flow: A requests -> automation stays running -> B accepts -> stops A, starts B, notifies both', async () => {
+test('two-phase handover flow: A requests -> automation stays running -> B accepts -> stops A, starts B, notifies only A & B', async () => {
   const db = new AutomationDb(':memory:');
   const hm = new HandoverManager(db);
 
@@ -700,45 +769,64 @@ test('two-phase handover flow: A requests -> automation stays running -> B accep
 
   const eng1 = makeEngineerReady(db, 'engineer1');
   const eng2 = makeEngineerReady(db, 'engineer2');
+  const eng3Id = db.createUser('engineer3_obs', 'Observer', 'obs@assertion.cloud', 'DUTY_ENGINEER', 'ObsPass@123');
+  const { cur, nxt } = assignSlotPair(db, eng1.id, eng2.id);
 
   // 1. Engineer A starts shift -> automation starts
-  hm.startShift(eng1, { durationHours: 8 });
+  hm.now = () => cur.slotStartMs + 30 * 60000;
+  hm.startShift(eng1);
   assert.equal(startCount, 1);
   assert.equal(stopCount, 0);
   assert.equal(hm.getActiveSession().dutyEngineer.username, 'engineer1');
 
-  // 2. Engineer A requests handover to Engineer B -> automation MUST still run under A
-  const pending = hm.requestHandover(eng1, eng2, { durationHours: 4 });
+  // Outside 5-min window: Engineer A cannot request handover yet
+  assert.throws(() => hm.requestHandover(eng1, eng2), /5-minute handover window/i);
+
+  // 2. Inside 5-min window: Engineer A requests handover to Engineer B -> automation MUST still run under A
+  hm.now = () => cur.slotEndMs - 2 * 60000;
+  assert.throws(() => hm.requestHandover(eng1, db.getUserById(eng3Id)), /next roster-assigned/i);
+  const pending = hm.requestHandover(eng1, eng2);
   assert.equal(pending.fromUser.id, eng1.id);
   assert.equal(pending.toUser.id, eng2.id);
-  assert.equal(pending.durationHours, 4);
   assert.equal(hm.getActiveSession().dutyEngineer.username, 'engineer1');
   assert.equal(startCount, 1);
   assert.equal(stopCount, 0);
 
-  // 3. Engineer A cannot accept a handover addressed to B
-  await assert.rejects(
-    () => hm.acceptHandover(eng1),
-    /assigned to/i
-  );
+  // 3. Engineer A or Observer cannot accept handover addressed to B
+  await assert.rejects(() => hm.acceptHandover(eng1), /next shift/i);
 
-  // 4. Engineer B accepts -> stops automation on A's side, starts on B's side
+  // 4. Engineer B accepts -> stops automation on A's side, starts on B's side aligned to nxt.slotEndMs
   const newSession = await hm.acceptHandover(eng2);
   assert.equal(stopCount, 1, 'Automation must stop on Engineer A side upon acceptance');
   assert.equal(startCount, 2, 'Automation must start on Engineer B side upon acceptance');
   assert.equal(newSession.dutyEngineer.username, 'engineer2');
+  assert.equal(newSession.endTime, nxt.slotEndMs);
   assert.equal(hm.getPendingHandover(), null);
 
-  // 5. BOTH A and B receive Handover Successful notifications
+  // 5. ONLY A and B receive Handover Successful notifications (Observer gets null)
   const notifA = hm.getUserNotification(eng1.id);
   const notifB = hm.getUserNotification(eng2.id);
+  const notifObs = hm.getUserNotification(eng3Id);
   assert.ok(notifA && notifA.type === 'success' && notifA.title === 'Handover Successful');
   assert.ok(notifB && notifB.type === 'success' && notifB.title === 'Handover Successful');
+  assert.equal(notifObs, null);
 
-  // 6. Decline flow: B requests to A, A declines -> automation stays running on B, B gets declined notice
+  // 6. Decline flow inside B's upcoming 5-min window: B requests to next-slot eng1, eng1 declines
   hm.dismissUserNotification(eng1.id);
   hm.dismissUserNotification(eng2.id);
-  hm.requestHandover(eng2, eng1, { durationHours: 8 });
+  const nextCur = db.getRosterSlotAt(nxt.slotEndMs - 2 * 60000);
+  const afterNxt = db.getNextRosterSlotAt(nxt.slotEndMs - 2 * 60000);
+  db.assignRosterOverride({
+    shiftDate: afterNxt.shiftDate,
+    dayOfWeek: afterNxt.dayOfWeek,
+    startTime: afterNxt.startTime,
+    endTime: afterNxt.endTime,
+    userId: eng1.id,
+    updatedBy: 1,
+    isReassignment: false,
+  });
+  hm.now = () => nextCur.slotEndMs - 2 * 60000;
+  hm.requestHandover(eng2, eng1);
   hm.cancelHandover(eng1);
   assert.equal(hm.getPendingHandover(), null);
   assert.equal(hm.getActiveSession().dutyEngineer.username, 'engineer2');
@@ -759,6 +847,7 @@ test('HTTP API two-phase handover endpoints: request, status notification, accep
   let apiStops = 0;
   const origStart = hm.onStartAutomation;
   const origStop = hm.onStopAutomation;
+  const origNow = hm.now;
   hm.setAutomationHooks({
     start: () => { apiStarts += 1; },
     stop: async () => { apiStops += 1; },
@@ -777,20 +866,25 @@ test('HTTP API two-phase handover endpoints: request, status notification, accep
       apiStops = 0;
     }
 
+    const baseNow = Date.now();
+    const { cur } = assignSlotPair(db, userA.id, userB.id, baseNow);
+    hm.now = () => cur.slotStartMs + 30 * 60000;
+
     // 1. A starts shift
     const startRes = await simulateRequest('/api/shift/start', {
       method: 'POST',
       headers: { authorization: `Bearer ${tokenA}` },
-      body: { durationHours: 8 },
+      body: {},
     });
     assert.equal(startRes.status, 200);
     assert.equal(apiStarts, 1);
 
-    // 2. A requests handover to B
+    // 2. Move into 5-minute window and A requests handover to B
+    hm.now = () => cur.slotEndMs - 2 * 60000;
     const reqRes = await simulateRequest('/api/shift/handover/request', {
       method: 'POST',
       headers: { authorization: `Bearer ${tokenA}` },
-      body: { toUserId: userB.id, durationHours: 8 },
+      body: { toUserId: userB.id },
     });
     assert.equal(reqRes.status, 200);
     assert.equal(reqRes.body.success, true);
@@ -817,7 +911,7 @@ test('HTTP API two-phase handover endpoints: request, status notification, accep
     assert.equal(apiStops, 1);
     assert.equal(apiStarts, 2);
 
-    // 5. Both A and B see "Handover Successful" via /api/status
+    // 5. Both A and B see "Handover Successful" via /api/status, Admin does not
     const afterStatusA = await simulateRequest('/api/status', {
       method: 'GET',
       headers: { authorization: `Bearer ${tokenA}` },
@@ -845,6 +939,7 @@ test('HTTP API two-phase handover endpoints: request, status notification, accep
     // Stop test shift cleanly
     await hm.stopShift(userB, 'Test complete');
   } finally {
+    hm.now = origNow;
     hm.setAutomationHooks({ start: origStart, stop: origStop });
     try {
       const db = getDb();
@@ -973,18 +1068,22 @@ test('Grafana Cloud OnCall per-duty-engineer routing, privacy, no Admin/fallback
     assert.equal(skippedRes.skipped, true);
     assert.equal(received.length, 0);
 
-    // 9. Missed handover notifies active Duty Engineer + pending incoming Duty Engineer (NOT Admin)
+    // 9. Boundary stop leaves IDLE with NO alert, and +5 min missed shift start notifies ONLY the next assigned Duty Engineer
     const hm = new HandoverManager(db);
     hm.setAutomationHooks({ start: () => { }, stop: async () => { } });
     const readyEng1 = makeEngineerReady(db, 'engineer1');
     const readyEng2 = makeEngineerReady(db, 'engineer2');
-    hm.startShift(readyEng1, { durationHours: 8 });
-    hm.requestHandover(readyEng1, readyEng2, { durationHours: 8 });
+    const { cur } = assignSlotPair(db, readyEng1.id, readyEng2.id);
+    hm.now = () => cur.slotStartMs + 30 * 60000;
+    hm.startShift(readyEng1);
     received.length = 0;
-    await hm.haltDueToMissedHandover();
-    const urls = received.map((r) => r.url).sort();
-    assert.deepEqual(urls, [eng1Url, eng2Url].sort());
+    await hm.autoStopAtSlotBoundary();
+    assert.equal(received.length, 0, 'Boundary auto-stop at 12:00/20:00/04:00 must NOT ring OnCall');
+    await hm.triggerMissedShiftStartAlarm(cur.slotEndMs + 1000);
+    const urls = received.map((r) => r.url);
+    assert.deepEqual(urls, [eng2Url]);
     await resolvePhoneAlarms('Cleanup');
+    hm.clearTimers();
 
     // 10. POST /api/oncall/test rejects fallback mode and Admin self-test, allows Duty Engineer
     const fallbackTest = await simulateRequest('/api/oncall/test', {
@@ -1035,65 +1134,57 @@ test('Grafana Cloud OnCall per-duty-engineer routing, privacy, no Admin/fallback
   }
 });
 
-test('three shift modes (standard 8h, until specific time, scheduled 8h) and handover notification', async () => {
-  const { resolveNextIstClockTime } = require('../src/server/handoverManager');
+test('all three fixed roster boundaries (11:55-12:00, 19:55-20:00, 03:55-04:00 IST) align handover windows and auto-stop', async () => {
+  const { getRosterSlotWindowAt } = require('../src/db/database');
+  const IST = (5 * 60 + 30) * 60000;
+  const istTime = (y, m, d, hh, mm) => Date.UTC(y, m - 1, d, hh, mm, 0) - IST;
+
+  // 1. Morning slot 04:00-12:00 -> window 11:55-12:00
+  const morningWin = getRosterSlotWindowAt(istTime(2026, 12, 18, 10, 30));
+  assert.equal(morningWin.startTime, '04:00');
+  assert.equal(morningWin.endTime, '12:00');
+  assert.equal(morningWin.handoverOpenMs, istTime(2026, 12, 18, 11, 55));
+  assert.equal(morningWin.slotEndMs, istTime(2026, 12, 18, 12, 0));
+
+  // 2. Afternoon slot 12:00-20:00 -> window 19:55-20:00
+  const dayWin = getRosterSlotWindowAt(istTime(2026, 12, 18, 14, 15));
+  assert.equal(dayWin.startTime, '12:00');
+  assert.equal(dayWin.endTime, '20:00');
+  assert.equal(dayWin.handoverOpenMs, istTime(2026, 12, 18, 19, 55));
+  assert.equal(dayWin.slotEndMs, istTime(2026, 12, 18, 20, 0));
+
+  // 3. Overnight slot 20:00-04:00 -> window 03:55-04:00 next morning
+  const nightWin = getRosterSlotWindowAt(istTime(2026, 12, 19, 1, 10));
+  assert.equal(nightWin.shiftDate, '2026-12-18');
+  assert.equal(nightWin.startTime, '20:00');
+  assert.equal(nightWin.endTime, '04:00');
+  assert.equal(nightWin.handoverOpenMs, istTime(2026, 12, 19, 3, 55));
+  assert.equal(nightWin.slotEndMs, istTime(2026, 12, 19, 4, 0));
+
+  // 4. End-to-end handover across 11:55-12:00 aligns incoming shift to 20:00
   const db = new AutomationDb(':memory:');
   const hm = new HandoverManager(db);
+  hm.setAutomationHooks({ start: () => {}, stop: async () => {} });
   const eng1 = makeEngineerReady(db, 'engineer1');
   const eng2 = makeEngineerReady(db, 'engineer2');
-
-  let starts = 0;
-  let stops = 0;
-  hm.setAutomationHooks({
-    start: () => { starts += 1; },
-    stop: async () => { stops += 1; },
-  });
+  assignSlotPair(db, eng1.id, eng2.id, istTime(2026, 12, 18, 10, 0));
 
   try {
-    // 1. IST time resolver: future same-day vs past rollover to next day
-    const istBase = Date.UTC(2026, 10, 18, 4, 30, 0); // 10:00 AM IST
-    const laterToday = resolveNextIstClockTime('18:00', istBase);
-    assert.equal(laterToday.targetMs - istBase, 8 * 3600000);
-    const tomorrow = resolveNextIstClockTime('09:00', istBase);
-    assert.equal(tomorrow.targetMs - istBase, 23 * 3600000);
+    hm.now = () => istTime(2026, 12, 18, 10, 0);
+    const s1 = hm.startShift(eng1);
+    assert.equal(s1.endTime, istTime(2026, 12, 18, 12, 0));
+    assert.equal(s1.overlapStartTime, istTime(2026, 12, 18, 11, 55));
 
-    // 2. Mode 2: Start now -> stop at specific time (until_time)
-    const nowPlus2h = new Date(Date.now() + 2 * 3600000 + (5 * 60 + 30) * 60000);
-    const targetHhMm = `${String(nowPlus2h.getUTCHours()).padStart(2, '0')}:${String(nowPlus2h.getUTCMinutes()).padStart(2, '0')}`;
-    const untilSession = hm.startShift(eng1, { mode: 'until_time', targetTime: targetHhMm });
-    assert.equal(untilSession.mode, 'until_time');
-    assert.equal(starts, 1);
-    assert.ok(untilSession.endTime > Date.now() + 3600000);
-    assert.ok(untilSession.overlapStartTime < untilSession.endTime);
+    // Request at 11:54 fails; at 11:55 succeeds
+    hm.now = () => istTime(2026, 12, 18, 11, 54);
+    assert.throws(() => hm.requestHandover(eng1, eng2), /5-minute handover window/i);
+    hm.now = () => istTime(2026, 12, 18, 11, 55);
+    hm.requestHandover(eng1, eng2);
 
-    // Verify overlap notification triggers for current engineer when shift nears end
-    hm.clearTimers();
-    hm.activeSession.overlapStartTime = Date.now() + 20;
-    hm.activeSession.endTime = Date.now() + 5000;
-    hm.scheduleHandoverTimers();
-    await new Promise((r) => setTimeout(r, 60));
-    const notif = hm.getUserNotification(eng1.id);
-    assert.ok(notif && notif.title.includes('Hand Over Shift'));
-    assert.equal(hm.getActiveSession().handoverWindowActive, true);
-
-    await hm.stopShift(eng1, 'Test cleanup');
-    assert.equal(stops, 1);
-
-    // 3. Mode 3: Start at specific time and run for 8 hours (scheduled_start)
-    const schedTime = `${String(nowPlus2h.getUTCHours()).padStart(2, '0')}:${String(nowPlus2h.getUTCMinutes()).padStart(2, '0')}`;
-    const sched = hm.startShift(eng1, { mode: 'scheduled_start', targetTime: schedTime });
-    assert.equal(sched.scheduled, true);
-    assert.equal(sched.endTime - sched.scheduledStartAt, 8 * 3600000);
-    assert.equal(broadcaster.getStatus().state, 'SCHEDULED');
-    assert.equal(starts, 1, 'Automation must NOT start before scheduled time arrives');
-
-    // Mutual exclusion while scheduled
-    assert.throws(() => hm.startShift(eng2, { mode: 'standard_8h' }), /already scheduled/i);
-
-    // Cancel scheduled shift cleanly
-    await hm.stopShift(eng1, 'Cancelled in test');
-    assert.equal(hm.getScheduledSession(), null);
-    assert.equal(broadcaster.getStatus().state, 'IDLE');
+    const s2 = await hm.acceptHandover(eng2);
+    assert.equal(s2.endTime, istTime(2026, 12, 18, 20, 0));
+    assert.equal(s2.overlapStartTime, istTime(2026, 12, 18, 19, 55));
+    await hm.stopShift(eng2, 'Test cleanup');
   } finally {
     hm.clearTimers();
     db.close();
@@ -1374,6 +1465,7 @@ test('HTTP shift start and handover enforce client selection and reject Coming S
   const startPayloads = [];
   const origStart = hm.onStartAutomation;
   const origStop = hm.onStopAutomation;
+  const origNow = hm.now;
   hm.setAutomationHooks({
     start: (opts) => startPayloads.push(opts),
     stop: async () => { },
@@ -1390,11 +1482,14 @@ test('HTTP shift start and handover enforce client selection and reject Coming S
       await hm.stopShift(user1, 'Test cleanup');
     }
 
+    const { cur } = assignSlotPair(db, user1.id, user2.id);
+    hm.now = () => cur.slotStartMs + 30 * 60000;
+
     // Empty client selection must be rejected
     const emptyStart = await simulateRequest('/api/shift/start', {
       method: 'POST',
       headers: { authorization: `Bearer ${token1}` },
-      body: { durationHours: 8, selectedClients: [] },
+      body: { selectedClients: [] },
     });
     assert.equal(emptyStart.status, 400);
 
@@ -1423,7 +1518,7 @@ test('HTTP shift start and handover enforce client selection and reject Coming S
     const comingSoonStart = await simulateRequest('/api/shift/start', {
       method: 'POST',
       headers: { authorization: `Bearer ${token1}` },
-      body: { durationHours: 8, selectedClients: ['thr'] },
+      body: { selectedClients: ['thr'] },
     });
     assert.equal(comingSoonStart.status, 400);
 
@@ -1431,16 +1526,17 @@ test('HTTP shift start and handover enforce client selection and reject Coming S
     const startOk = await simulateRequest('/api/shift/start', {
       method: 'POST',
       headers: { authorization: `Bearer ${token1}` },
-      body: { durationHours: 8, selectedClients: ['mt'] },
+      body: { selectedClients: ['mt'] },
     });
     assert.equal(startOk.status, 200);
     assert.deepEqual(startOk.body.session.selectedClients, ['mt']);
 
-    // Engineer 1 requests handover -> Engineer 2 rejects empty selection, then selects MT
+    // Engineer 1 requests handover inside 5-min window -> Engineer 2 rejects empty selection, then selects MT
+    hm.now = () => cur.slotEndMs - 2 * 60000;
     await simulateRequest('/api/shift/handover/request', {
       method: 'POST',
       headers: { authorization: `Bearer ${token1}` },
-      body: { toUserId: user2.id, durationHours: 8 },
+      body: { toUserId: user2.id },
     });
 
     const emptyAccept = await simulateRequest('/api/shift/handover/accept', {
@@ -1461,6 +1557,7 @@ test('HTTP shift start and handover enforce client selection and reject Coming S
     await hm.stopShift(user2, 'Test cleanup');
     updateSettings(prevSettings, 1);
   } finally {
+    hm.now = origNow;
     hm.setAutomationHooks({ start: origStart, stop: origStop });
     try {
       const db = getDb();
@@ -1478,26 +1575,56 @@ test('dashboard alarmCount updates on broadcaster when alarms ring, handover rej
   const logger = require('../src/logger');
   const { ShiftLogStore, getEngineerFolderName, buildShiftFilename } = require('../src/shiftLogStore');
 
-  // 1. Handover rejects Admin on both manager and HTTP endpoint
+  // 1. Handover rejects Admin on both manager and HTTP endpoint, and /api/alarm/stop enforces active engineer RBAC
   const db = getDb();
   const adminUser = db.getUserByUsername('admin');
   const eng1 = makeEngineerReady(db, 'engineer1');
+  const eng2 = db.getUserByUsername('engineer2');
+  const { cur } = assignSlotPair(db, eng1.id, eng2.id);
   const hm = new HandoverManager(db);
   hm.setAutomationHooks({ start: () => { }, stop: async () => { } });
-  hm.startShift(eng1, { durationHours: 8 });
-  assert.throws(() => hm.requestHandover(eng1, adminUser, { durationHours: 8 }), /Duty Engineer/i);
-  assert.throws(() => hm.transferHandover(eng1, adminUser, { durationHours: 8 }), /Duty Engineer/i);
+  hm.now = () => cur.slotEndMs - 2 * 60000;
+  hm.startShift(eng1);
+  assert.throws(() => hm.requestHandover(eng1, adminUser), /Duty Engineer/i);
 
   const eng1Login = await simulateRequest('/api/auth/login', {
     method: 'POST',
     body: { username: 'engineer1', password: 'Engineer@123', totpCode: generateTotp('JBSWY3DPEHPK3PXP') },
   });
+  const eng2Login = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: 'engineer2', password: 'Engineer@123' },
+  });
+  const adminLogin = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: 'admin', password: 'Admin@123' },
+  });
+
   const badHoRes = await simulateRequest('/api/shift/handover/request', {
     method: 'POST',
     headers: { authorization: `Bearer ${eng1Login.body.token}` },
     body: { toUserId: adminUser.id },
   });
   assert.equal(badHoRes.status, 400);
+
+  // Admin & unassigned Engineer 2 cannot silence Engineer 1's active alarm
+  broadcaster.updateStatus({ activeEngineer: { id: eng1.id, username: eng1.username, name: eng1.name }, alarmActive: true, alarmTargetUserId: eng1.id });
+  const adminStopAlarm = await simulateRequest('/api/alarm/stop', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${adminLogin.body.token}` },
+  });
+  assert.equal(adminStopAlarm.status, 403);
+  const eng2StopAlarm = await simulateRequest('/api/alarm/stop', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${eng2Login.body.token}` },
+  });
+  assert.equal(eng2StopAlarm.status, 403);
+  const eng1StopAlarm = await simulateRequest('/api/alarm/stop', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${eng1Login.body.token}` },
+  });
+  assert.equal(eng1StopAlarm.status, 200);
+
   await hm.stopShift(eng1, 'Test cleanup');
   db.disableTotp(eng1.id);
   db.setUserMicrosoftSession(eng1.id, { connected: false });
@@ -1834,15 +1961,18 @@ test('per-engineer Microsoft isolation, mandatory 2FA + Microsoft gates, and SMT
   const hm = new HandoverManager(memDb);
   hm.setAutomationHooks({ start: () => { }, stop: async () => { } });
   const freshEng1 = memDb.getUserByUsername('engineer1');
-  assert.throws(() => hm.startShift(freshEng1, { durationHours: 8 }), /Authenticator \(2FA\) is mandatory/i);
+  const freshEng2 = memDb.getUserByUsername('engineer2');
+  const { cur } = assignSlotPair(memDb, freshEng1.id, freshEng2.id);
+
+  assert.throws(() => hm.startShift(freshEng1), /Authenticator \(2FA\) is mandatory/i);
 
   memDb.enableTotp(freshEng1.id, 'JBSWY3DPEHPK3PXP');
-  assert.throws(() => hm.startShift(memDb.getUserByUsername('engineer1'), { durationHours: 8 }), /Microsoft account.*mandatory/i);
+  assert.throws(() => hm.startShift(memDb.getUserByUsername('engineer1')), /Microsoft account.*mandatory/i);
 
   const readyEng1 = makeEngineerReady(memDb, 'engineer1');
-  hm.startShift(readyEng1, { durationHours: 8 });
-  const freshEng2 = memDb.getUserByUsername('engineer2');
-  hm.requestHandover(readyEng1, freshEng2, { durationHours: 8 });
+  hm.now = () => cur.slotEndMs - 2 * 60000;
+  hm.startShift(readyEng1);
+  hm.requestHandover(readyEng1, freshEng2);
 
   // Incoming Engineer B without 2FA must be rejected
   await assert.rejects(() => hm.acceptHandover(freshEng2), /Authenticator \(2FA\) is mandatory/i);
@@ -2102,7 +2232,9 @@ test('permanent user deletion and date-aware weekly roster reassignment + templa
 
   // Cannot delete a user who has an active shift
   const readyTemp = makeEngineerReady(db, tempUname);
-  hm.startShift(readyTemp, { durationHours: 8 });
+  const { cur: delCur } = assignSlotPair(db, tempUserId, eng2.id);
+  hm.now = () => delCur.slotStartMs + 30 * 60000;
+  hm.startShift(readyTemp);
   const activeDeleteErr = await simulateRequest(`/api/users/${tempUserId}`, {
     method: 'DELETE',
     headers: { authorization: `Bearer ${adminToken}` },
@@ -2110,7 +2242,20 @@ test('permanent user deletion and date-aware weekly roster reassignment + templa
   assert.equal(activeDeleteErr.status, 400);
   await hm.stopShift(readyTemp, 'Test cleanup');
 
-  // 2. Date-aware roster reassignment & template editing
+  // 2. Date-aware roster reassignment & clean baseline rotation (no false "Reassigned")
+  // First set weekly template Wednesday 20:00 to eng1 so overriding 2026-12-16 is a real reassignment
+  await simulateRequest('/api/roster/slot', {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${adminToken}` },
+    body: {
+      shiftDate: '2026-12-16',
+      dayOfWeek: 3,
+      startTime: '20:00',
+      userId: eng1.id,
+      scope: 'template',
+    },
+  });
+
   // Assign temp engineer to 2026-12-16 20:00 (date-only override) due to unavailability
   const reassignRes = await simulateRequest('/api/roster/slot', {
     method: 'PUT',
@@ -2160,25 +2305,23 @@ test('permanent user deletion and date-aware weekly roster reassignment + templa
   const revertedSlot = revertRes.body.roster.days.find((d) => d.shiftDate === '2026-12-16').slots.find((s) => s.startTime === '20:00');
   assert.equal(revertedSlot.isOverride, false);
 
-  // Batch update a specific week (2026-12-14)
+  // Batch baseline rotation (isReassignment: false) must NEVER show "Reassigned" (isOverride === false)
   const weekBatchAssignments = reassignRes.body.roster.days.flatMap((d) =>
     d.slots.map((s) => ({
       shiftDate: d.shiftDate,
       startTime: s.startTime,
       userId: d.shiftDate === '2026-12-14' && s.startTime === '12:00' ? eng2.id : eng1.id,
-      reason: 'Week rotation',
     }))
   );
   const batchWeekRes = await simulateRequest('/api/roster/batch', {
     method: 'POST',
     headers: { authorization: `Bearer ${adminToken}` },
-    body: { weekStart: '2026-12-14', assignments: weekBatchAssignments, scope: 'week' },
+    body: { weekStart: '2026-12-14', assignments: weekBatchAssignments, scope: 'week', isReassignment: false },
   });
   assert.equal(batchWeekRes.status, 200);
-  assert.equal(
-    batchWeekRes.body.roster.days.find((d) => d.shiftDate === '2026-12-14').slots.find((s) => s.startTime === '12:00').userId,
-    eng2.id
-  );
+  const rotatedSlot = batchWeekRes.body.roster.days.find((d) => d.shiftDate === '2026-12-14').slots.find((s) => s.startTime === '12:00');
+  assert.equal(rotatedSlot.userId, eng2.id);
+  assert.equal(rotatedSlot.isOverride, false);
 
   // Now permanently delete the temporary user
   const deleteOk = await simulateRequest(`/api/users/${tempUserId}`, {
@@ -2195,5 +2338,41 @@ test('permanent user deletion and date-aware weekly roster reassignment + templa
   });
   assert.equal(usersAfter.body.users.some((u) => u.id === tempUserId), false);
 
+  hm.now = () => Date.now();
   hm.setAutomationHooks({ start: origStart, stop: origStop });
+});
+
+test('Teams message delivery verification catches stuck/failed messages and succeeds only when rendered in chat', async () => {
+  const { verifyTeamsMessageDelivered } = require('../src/teamsNotifier');
+
+  const msg = '01:00AM, 10 Oct 26 No Incident reported (MT)';
+
+  // 1. Succeeds when compose box clears and chat pane count increases
+  let tick = 0;
+  const okPage = {
+    evaluate: async () => {
+      tick += 1;
+      return tick >= 2 ? ['Earlier message', msg] : ['Earlier message'];
+    },
+  };
+  const okCompose = { innerText: async () => (tick >= 2 ? '' : msg) };
+  assert.equal(await verifyTeamsMessageDelivered(okPage, okCompose, msg, 0, { timeoutMs: 3000 }), true);
+
+  // 2. Rejects when Teams shows a send failure
+  const failPage = {
+    evaluate: async () => [`${msg} Failed to send. Retry`],
+  };
+  const emptyCompose = { innerText: async () => '' };
+  await assert.rejects(
+    () => verifyTeamsMessageDelivered(failPage, emptyCompose, msg, 0, { timeoutMs: 1000 }),
+    /send failure/i
+  );
+
+  // 3. Rejects when message stays stuck in compose box and never appears in chat
+  const stuckPage = { evaluate: async () => ['Earlier message'] };
+  const stuckCompose = { innerText: async () => msg };
+  await assert.rejects(
+    () => verifyTeamsMessageDelivered(stuckPage, stuckCompose, msg, 0, { timeoutMs: 600 }),
+    /stuck or unverified/i
+  );
 });

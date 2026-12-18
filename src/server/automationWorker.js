@@ -215,12 +215,13 @@ class AutomationWorker {
   async triggerAlarm(reason, options = {}) {
     if (this.abortController?.signal?.aborted) return;
     this.state.alarmCount += 1;
+    const userId = options.userId || (this.state.dutyEngineer ? this.state.dutyEngineer.id : undefined);
     broadcaster.updateStatus({
       alarmActive: true,
       alarmReason: reason,
+      alarmTargetUserId: userId || null,
       alarmCount: this.state.alarmCount,
     });
-    const userId = this.state.dutyEngineer ? this.state.dutyEngineer.id : undefined;
     return triggerFullAlarm(reason, { ...options, userId });
   }
 
@@ -532,7 +533,7 @@ class AutomationWorker {
     this._pruneOldBuckets();
   }
 
-  async startWorker({ endTime, dutyEngineer, selectedClients } = {}) {
+  async startWorker({ endTime, dutyEngineer, selectedClients, preserveHourlyBuckets = false } = {}) {
     if (this.running) {
       if (endTime) this.state.endTime = endTime;
       if (dutyEngineer !== undefined) this.state.dutyEngineer = dutyEngineer;
@@ -548,7 +549,11 @@ class AutomationWorker {
     this.running = true;
     this.alertedEmails = new Set();
     this.alertedPortalEvents = new Set();
-    this.hourlyBuckets = new Map();
+    if (!preserveHourlyBuckets) {
+      this.hourlyBuckets = new Map();
+    } else {
+      this._pruneOldBuckets();
+    }
 
     const settings = getSettings(true);
     const requestedClients = selectedClients !== undefined

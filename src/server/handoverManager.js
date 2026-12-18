@@ -3,87 +3,35 @@
 const { getDb } = require('../db/database');
 const broadcaster = require('./broadcaster');
 const logger = require('../logger');
-const { sendPhoneAlarm, isValidHttpUrl } = require('../alarmPlayer');
+const { sendPhoneAlarm, stopAlarm, resolvePhoneAlarms, isValidHttpUrl } = require('../alarmPlayer');
 const { getSettings, normalizeClientSelection } = require('../config');
 const { getShiftLogStore } = require('../shiftLogStore');
 const { hasSavedSessionFiles } = require('../browserSession');
 
-const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
+const HANDOVER_WINDOW_MS = 5 * 60 * 1000;     // 11:55–12:00, 19:55–20:00, 03:55–04:00 IST
+const MISSED_START_GRACE_MS = 5 * 60 * 1000;  // 12:05, 20:05, 04:05 IST
+const HANDOVER_NOTIF_TTL_MS = 15 * 60 * 1000;
 
-function resolveNextIstClockTime(timeStr, nowMs = Date.now()) {
-  if (!timeStr || typeof timeStr !== 'string') {
-    throw new Error('Target time is required (e.g. 14:30)');
-  }
-  const match = timeStr.trim().match(/^(\d{1,2}):(\d{2})(?:\s*(am|pm))?$/i);
-  if (!match) {
-    throw new Error('Invalid time format. Expected HH:MM (e.g. 14:30)');
-  }
-  let hours = parseInt(match[1], 10);
-  const minutes = parseInt(match[2], 10);
-  const meridiem = match[3] ? match[3].toLowerCase() : null;
-  if (minutes < 0 || minutes > 59) throw new Error('Invalid minutes in target time');
-  if (meridiem) {
-    if (hours < 1 || hours > 12) throw new Error('Invalid hour in 12-hour time');
-    if (meridiem === 'pm' && hours !== 12) hours += 12;
-    if (meridiem === 'am' && hours === 12) hours = 0;
-  } else if (hours < 0 || hours > 23) {
-    throw new Error('Invalid hour in 24-hour time');
-  }
-
-  const istNow = new Date(nowMs + IST_OFFSET_MS);
-  let targetMs = Date.UTC(
-    istNow.getUTCFullYear(),
-    istNow.getUTCMonth(),
-    istNow.getUTCDate(),
-    hours,
-    minutes,
-    0,
-    0
-  ) - IST_OFFSET_MS;
-
-  if (targetMs <= nowMs + 15000) {
-    targetMs += 24 * 60 * 60 * 1000;
-  }
-
-  const displayIst = new Date(targetMs).toLocaleString('en-IN', {
+function formatIstClock(ms) {
+  return new Date(ms).toLocaleTimeString('en-IN', {
     timeZone: 'Asia/Kolkata',
-    month: 'short',
-    day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
     hour12: true,
   });
-
-  return { targetMs, displayIst };
-}
-
-function formatWaitDuration(ms) {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const h = Math.floor(totalSec / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
-  const s = totalSec % 60;
-  return `${String(h).padStart(2, '0')}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`;
-}
-
-function computeOverlapStart(startedAtMs, endTimeMs) {
-  const totalMs = Math.max(0, endTimeMs - startedAtMs);
-  return totalMs <= 15 * 60000
-    ? (startedAtMs + Math.floor(totalMs / 2))
-    : (endTimeMs - 10 * 60000);
 }
 
 class HandoverManager {
   constructor(db = getDb(), logStore = getShiftLogStore()) {
     this.db = db;
     this.logStore = logStore;
+    this.now = () => Date.now();
     this.activeSession = null;
-    this.scheduledSession = null;
     this.pendingHandover = null;
     this.handoverNotifications = new Map();
     this.handoverTimer = null;
     this.overlapWindowTimer = null;
-    this.scheduledStartTimer = null;
-    this.scheduledTickerTimer = null;
+    this.missedStartTimer = null;
     this.onStartAutomation = null;
     this.onStopAutomation = null;
   }
@@ -97,16 +45,18 @@ class HandoverManager {
     return this.activeSession ? { ...this.activeSession } : null;
   }
 
-  getScheduledSession() {
-    return this.scheduledSession ? { ...this.scheduledSession } : null;
-  }
-
   getPendingHandover() {
     return this.pendingHandover ? { ...this.pendingHandover } : null;
   }
 
   getUserNotification(userId) {
-    return this.handoverNotifications.get(userId) || null;
+    const notif = this.handoverNotifications.get(userId) || null;
+    if (!notif) return null;
+    if (notif.expiresAt && Date.now() > notif.expiresAt) {
+      this.handoverNotifications.delete(userId);
+      return null;
+    }
+    return notif;
   }
 
   dismissUserNotification(userId) {
@@ -115,6 +65,26 @@ class HandoverManager {
 
   isAutomationRunning() {
     return this.activeSession !== null;
+  }
+
+  getRosterSnapshot(nowMs = this.now()) {
+    const currentSlot = this.db.getRosterSlotAt(nowMs);
+    const nextSlot = this.db.getNextRosterSlotAt(nowMs);
+    return {
+      currentSlot,
+      nextSlot,
+      currentRosterEngineerId: currentSlot?.userId || null,
+      nextRosterEngineerId: nextSlot?.userId || null,
+    };
+  }
+
+  syncRosterToStatus(nowMs = this.now()) {
+    const snap = this.getRosterSnapshot(nowMs);
+    broadcaster.updateStatus({
+      currentRosterEngineerId: snap.currentRosterEngineerId,
+      nextRosterEngineerId: snap.nextRosterEngineerId,
+    });
+    return snap;
   }
 
   _resolveSelectionForStart(options = {}) {
@@ -145,162 +115,87 @@ class HandoverManager {
     return freshUser;
   }
 
+  _assertCurrentRosterEngineer(user, nowMs = Date.now()) {
+    const currentSlot = this.db.getRosterSlotAt(nowMs);
+    if (!currentSlot || !currentSlot.userId) {
+      throw new Error(
+        `No Duty Engineer is assigned to the current shift slot (${currentSlot?.label || 'current slot'}) in the Weekly Roster.`
+      );
+    }
+    if (currentSlot.userId !== user.id) {
+      throw new Error(
+        `Only the Duty Engineer assigned to the current shift (${currentSlot.userName} @${currentSlot.username} for ${currentSlot.label}) can start or run this shift.`
+      );
+    }
+    return currentSlot;
+  }
+
   /**
-   * Starts a new shift monitoring session (immediate 8h, start now until target time, or scheduled 8h).
-   * Enforces strict single-runner mutual exclusion.
+   * Starts a shift aligned to the current Weekly Roster boundary (12:00 PM, 8:00 PM, 4:00 AM IST).
+   * Enforces strict single-runner mutual exclusion and roster assignment.
    */
   startShift(user, options = {}) {
     if (this.activeSession) {
       throw new Error(`Automation is already running under ${this.activeSession.dutyEngineer.name} (${this.activeSession.dutyEngineer.username})`);
     }
-    if (this.scheduledSession) {
-      throw new Error(`A shift is already scheduled under ${this.scheduledSession.dutyEngineer.name} (${this.scheduledSession.dutyEngineer.username})`);
-    }
     const readyUser = this._validateEngineerReadiness(user);
     user = readyUser;
 
-    const selection = this._resolveSelectionForStart(options);
-    const now = Date.now();
-    const mode = options.mode || 'standard_8h';
+    const now = options.nowMs || this.now();
+    const currentSlot = this._assertCurrentRosterEngineer(user, now);
+    const nextSlot = this.db.getNextRosterSlotAt(now);
 
-    if (mode === 'scheduled_start') {
-      const { targetMs: scheduledStartAt, displayIst: startDisplayIst } = resolveNextIstClockTime(options.targetTime, now);
-      const durationHours = options.durationHours || getSettings().shiftDurationHours || 8;
-      const endTime = scheduledStartAt + durationHours * 3600000;
-      const endDisplayIst = new Date(endTime).toLocaleString('en-IN', {
-        timeZone: 'Asia/Kolkata',
-        month: 'short',
-        day: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: true,
-      });
+    const endTime = options.endTime || currentSlot.slotEndMs;
+    const overlapStartTime = endTime - HANDOVER_WINDOW_MS;
+    const durationHours = Number(((endTime - now) / 3600000).toFixed(2));
 
-      this.scheduledSession = {
-        mode,
-        dutyEngineer: { id: user.id, username: user.username, name: user.name },
-        shiftId: options.shiftId || null,
-        scheduledAt: now,
-        scheduledStartAt,
-        endTime,
-        durationHours,
-        selectedClients: selection.clientIds,
-      };
-      this.pendingHandover = null;
-
-      this.db.logAudit(
-        user.id,
-        'SHIFT_SCHEDULED',
-        `Scheduled ${durationHours}h shift by ${user.name} for [${selection.clientNames.join(', ')}] starting at ${startDisplayIst} IST (ends ${endDisplayIst} IST)`
-      );
-
-      logger.section(`SHIFT SCHEDULED BY ${user.name.toUpperCase()}`);
-      logger.info(`Duty Engineer : ${user.name} (@${user.username})`);
-      logger.info(`Clients       : ${selection.clientNames.join(', ')}`);
-      logger.info(`Starts at     : ${startDisplayIst} IST (in ${formatWaitDuration(scheduledStartAt - now)})`);
-      logger.info(`Runs for      : ${durationHours}h (Ends at ${endDisplayIst} IST — handover reminder fires before shift end)`);
-      this.logOncallReadiness(user);
-
-      broadcaster.updateStatus({
-        state: 'SCHEDULED',
-        activeEngineer: this.scheduledSession.dutyEngineer,
-        shiftId: options.shiftId || null,
-        startTime: scheduledStartAt,
-        endTime,
-        scheduledStartAt,
-        nextHandoverTime: null,
-        handoverWindowActive: false,
-        pendingHandover: null,
-        selectedClients: selection.clientIds,
-        alarmActive: false,
-        alarmReason: null,
-      });
-
-      this._scheduleStandbyStart(user);
-      return { ...this.scheduledSession, scheduled: true };
+    // Clear any missed-shift-start grace timer/alarm & stale handover notice when shift starts
+    this.clearMissedStartTimer();
+    const currentBroadcast = broadcaster.getStatus();
+    if (currentBroadcast.alarmActive && !this.activeSession) {
+      stopAlarm();
+      resolvePhoneAlarms(user.name).catch(() => {});
     }
-
-    let durationHours = options.durationHours || getSettings().shiftDurationHours || 8;
-    let endTime = options.endTime || (now + durationHours * 3600000);
-
-    if (mode === 'until_time') {
-      const { targetMs } = resolveNextIstClockTime(options.targetTime, now);
-      endTime = targetMs;
-      durationHours = Number(((endTime - now) / 3600000).toFixed(2));
-    }
+    this.handoverNotifications.delete(user.id);
 
     return this._beginRunningSession(user, {
       ...options,
-      mode,
+      mode: 'roster_slot',
       durationHours,
       endTime,
+      overlapStartTime,
       startedAt: now,
-      selectedClients: selection.clientIds,
+      currentSlot,
+      nextSlot,
     });
-  }
-
-  _scheduleStandbyStart(user) {
-    this.clearScheduledTimers();
-    if (!this.scheduledSession) return;
-
-    const targetStart = this.scheduledSession.scheduledStartAt;
-    const delayMs = Math.max(0, targetStart - Date.now());
-    const startClockIst = new Date(targetStart).toLocaleTimeString('en-IN', {
-      timeZone: 'Asia/Kolkata',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: true,
-    });
-
-    const emitStandbyTicker = () => {
-      if (!this.scheduledSession) return;
-      const leftMs = Math.max(0, this.scheduledSession.scheduledStartAt - Date.now());
-      logger.ticker(`Scheduled Standby | Starts at ${startClockIst} IST (in ${formatWaitDuration(leftMs)}) | Runs for 8h`);
-    };
-
-    emitStandbyTicker();
-    this.scheduledTickerTimer = setInterval(emitStandbyTicker, 1000);
-    if (this.scheduledTickerTimer.unref) this.scheduledTickerTimer.unref();
-
-    this.scheduledStartTimer = setTimeout(() => {
-      const pending = this.scheduledSession;
-      this.clearScheduledTimers();
-      if (!pending) return;
-      this.scheduledSession = null;
-      logger.success(`🔔 SCHEDULED START TIME ARRIVED (${startClockIst} IST) — Starting ${pending.durationHours || getSettings().shiftDurationHours || 8}h shift for ${pending.dutyEngineer.name}!`);
-      this._beginRunningSession(user, {
-        shiftId: pending.shiftId,
-        mode: pending.mode,
-        durationHours: pending.durationHours,
-        endTime: pending.endTime,
-        startedAt: Date.now(),
-        selectedClients: pending.selectedClients,
-      });
-    }, delayMs);
-    if (this.scheduledStartTimer.unref) this.scheduledStartTimer.unref();
   }
 
   _beginRunningSession(user, options = {}) {
     const now = options.startedAt || Date.now();
-    const durationHours = options.durationHours || getSettings().shiftDurationHours || 8;
-    const endTime = options.endTime || (now + durationHours * 3600000);
-    const overlapStartTime = computeOverlapStart(now, endTime);
+    const currentSlot = options.currentSlot || this.db.getRosterSlotAt(now);
+    const nextSlot = options.nextSlot || this.db.getNextRosterSlotAt(now);
+    const endTime = options.endTime || currentSlot.slotEndMs;
+    const overlapStartTime = options.overlapStartTime !== undefined
+      ? options.overlapStartTime
+      : (endTime - HANDOVER_WINDOW_MS);
+    const durationHours = options.durationHours || Number(((endTime - now) / 3600000).toFixed(2));
+    const handoverWindowActive = now >= overlapStartTime && now < endTime;
 
     const selection = this._resolveSelectionForStart(options);
     const monitoredEmails = selection.clients.map((c) => c.config?.monitoredEmail).filter(Boolean);
     const portalEmails = selection.clients.map((c) => c.config?.portalLoginEmail).filter(Boolean);
     const executionId = this.db.recordShiftStart(user.id, options.shiftId || null);
-    this.db.logAudit(user.id, 'SHIFT_START', `Shift started by ${user.name} (mode=${options.mode || 'standard_8h'}, clients=${selection.clientNames.join(',')})`);
+    this.db.logAudit(user.id, 'SHIFT_START', `Shift started by ${user.name} (slot=${currentSlot.label}, clients=${selection.clientNames.join(',')})`);
 
     this.activeSession = {
       executionId,
-      mode: options.mode || 'standard_8h',
+      mode: options.mode || 'roster_slot',
       dutyEngineer: { id: user.id, username: user.username, name: user.name },
       startedAt: now,
       endTime,
       durationHours,
       overlapStartTime,
-      handoverWindowActive: false,
+      handoverWindowActive,
       selectedClients: selection.clientIds,
     };
     this.pendingHandover = null;
@@ -316,27 +211,30 @@ class HandoverManager {
     });
 
     logger.section(`SHIFT STARTED BY ${user.name.toUpperCase()}`);
-    logger.info(`Duty Engineer: ${user.name} (@${user.username})`);
-    logger.info(`Clients      : ${selection.clientNames.join(', ')}`);
-    logger.info(`Shift Duration: ${durationHours}h (Ends at ${new Date(endTime).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })})`);
-    logger.info(`Handover notification & overlap begins at: ${new Date(overlapStartTime).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })}`);
+    logger.info(`Duty Engineer : ${user.name} (@${user.username})`);
+    logger.info(`Roster Slot   : ${currentSlot.label}`);
+    logger.info(`Clients       : ${selection.clientNames.join(', ')}`);
+    logger.info(`Shift Ends At : ${formatIstClock(endTime)} IST`);
+    logger.info(`Handover Opens: ${formatIstClock(overlapStartTime)} IST (5-minute window before shift end)`);
 
     broadcaster.updateStatus({
-      state: 'RUNNING',
+      state: handoverWindowActive ? 'HANDOVER' : 'RUNNING',
       activeEngineer: this.activeSession.dutyEngineer,
       shiftId: options.shiftId || null,
       startTime: now,
       endTime,
-      scheduledStartAt: null,
       nextHandoverTime: overlapStartTime,
-      handoverWindowActive: false,
+      handoverWindowActive,
       pendingHandover: null,
       selectedClients: selection.clientIds,
+      currentRosterEngineerId: currentSlot?.userId || null,
+      nextRosterEngineerId: nextSlot?.userId || null,
       alarmActive: false,
       alarmReason: null,
+      alarmTargetUserId: null,
     });
 
-    this.scheduleHandoverTimers();
+    this.scheduleHandoverTimers(now);
     this.logOncallReadiness(user);
 
     if (this.onStartAutomation) {
@@ -345,6 +243,7 @@ class HandoverManager {
           endTime,
           dutyEngineer: this.activeSession.dutyEngineer,
           selectedClients: selection.clientIds,
+          preserveHourlyBuckets: Boolean(options.preserveHourlyBuckets),
         });
       } catch (err) {
         logger.error(`Error initiating automation worker: ${err.message}`);
@@ -366,147 +265,221 @@ class HandoverManager {
     } catch (_) {}
   }
 
-  scheduleHandoverTimers() {
-    this.clearTimers();
+  scheduleHandoverTimers(nowMs = Date.now()) {
+    this.clearShiftTimers();
     if (!this.activeSession) return;
 
-    const now = Date.now();
-    const overlapDelay = Math.max(0, this.activeSession.overlapStartTime - now);
-    const haltDelay = Math.max(0, this.activeSession.endTime - now);
+    const overlapDelay = Math.max(0, this.activeSession.overlapStartTime - nowMs);
+    const endDelay = Math.max(0, this.activeSession.endTime - nowMs);
 
-    // Timer 1: Open the handover overlap window & notify current engineer to hand over
+    // Timer 1: Open the 5-minute handover window (11:55, 19:55, 03:55 IST)
     this.overlapWindowTimer = setTimeout(() => {
       if (!this.activeSession) return;
       this.activeSession.handoverWindowActive = true;
       const minsLeft = Math.max(1, Math.round((this.activeSession.endTime - Date.now()) / 60000));
-      const endClockIst = new Date(this.activeSession.endTime).toLocaleTimeString('en-IN', {
-        timeZone: 'Asia/Kolkata',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: true,
-      });
+      const endClockIst = formatIstClock(this.activeSession.endTime);
+      const nextSlot = this.db.getNextRosterSlotAt(this.activeSession.overlapStartTime + 1000);
 
-      logger.section('⏰ SHIFT ENDING SOON — HANDOVER ACTION REQUIRED');
+      logger.section('⏰ HANDOVER WINDOW OPEN (5 MIN REMAINING)');
       logger.warn(`Current shift for ${this.activeSession.dutyEngineer.name} ends at ${endClockIst} IST (in ~${minsLeft} min).`);
-      logger.warn('Please initiate and complete handover to the next duty engineer to maintain monitoring continuity.');
-
-      this.handoverNotifications.set(this.activeSession.dutyEngineer.id, {
-        id: `ho_due_${this.activeSession.executionId}`,
-        type: 'warning',
-        title: 'Action Required: Hand Over Shift to Next Engineer',
-        message: `Your shift ends at ${endClockIst} IST (in ~${minsLeft} min). Please select the next duty engineer and request handover now.`,
-        timestamp: Date.now(),
-      });
+      if (nextSlot?.userId) {
+        logger.info(`Next roster-assigned engineer: ${nextSlot.userName} (@${nextSlot.username}).`);
+      } else {
+        logger.warn('Next roster slot is currently unassigned.');
+      }
 
       broadcaster.updateStatus({
         state: 'HANDOVER',
         handoverWindowActive: true,
+        nextRosterEngineerId: nextSlot?.userId || null,
       });
       broadcaster.broadcast('handover_window_opened', {
         dutyEngineer: this.activeSession.dutyEngineer,
+        nextEngineer: nextSlot?.userId
+          ? { id: nextSlot.userId, username: nextSlot.username, name: nextSlot.userName }
+          : null,
         endTime: this.activeSession.endTime,
         minutesRemaining: minsLeft,
         endClockIst,
-        mode: this.activeSession.mode,
       });
     }, overlapDelay);
+    if (this.overlapWindowTimer.unref) this.overlapWindowTimer.unref();
 
-    // Timer 2: If handover window expires without incoming engineer taking over -> SAFETY HALT
+    // Timer 2: At 12:00 / 20:00 / 04:00 IST, if handover wasn't accepted -> clean auto-stop + 5-min grace check
     this.handoverTimer = setTimeout(() => {
       if (!this.activeSession) return;
-      this.haltDueToMissedHandover();
-    }, haltDelay);
+      this.autoStopAtSlotBoundary();
+    }, endDelay);
+    if (this.handoverTimer.unref) this.handoverTimer.unref();
   }
 
   /**
-   * Safety Halt triggered when the incoming engineer fails to take handover during the 10-min overlap.
+   * Cleanly stops automation at shift boundary (12:00 PM / 8:00 PM / 4:00 AM IST)
+   * without triggering an alarm, so the next assigned Duty Engineer can press Start Shift.
+   * Schedules a 5-minute grace check (12:05 / 20:05 / 04:05 IST) to ring buzzer + OnCall
+   * if the next assigned engineer still hasn't started.
    */
-  async haltDueToMissedHandover() {
-    this.clearTimers();
+  async autoStopAtSlotBoundary() {
+    this.clearShiftTimers();
     if (!this.activeSession) return;
 
-    const engineer = this.activeSession.dutyEngineer;
-    const haltReason = `MISSED HANDOVER: Next duty engineer failed to accept handover within the 10-minute overlap window. Shift for ${engineer.name} has concluded.`;
+    const outgoing = this.activeSession.dutyEngineer;
+    const boundaryMs = this.activeSession.endTime;
+    const endClockIst = formatIstClock(boundaryMs);
+    const executionId = this.activeSession.executionId;
+    const stopMessage = `Shift boundary reached (${endClockIst} IST) — automation automatically stopped for next shift.`;
 
-    logger.alarm(`🚨 ${haltReason}`);
-    logger.alarm('AUTOMATION IS HALTING TO PREVENT UNATTENDED EXECUTION.');
-    this.logStore.closeShiftLog(Date.now(), haltReason);
+    logger.section(`SHIFT BOUNDARY (${endClockIst} IST) — AUTO-STOPPING`);
+    logger.info(`${stopMessage} Outgoing engineer: ${outgoing.name} (@${outgoing.username}).`);
 
-    this.db.recordShiftHalt(this.activeSession.executionId, haltReason);
-    this.db.logAudit(engineer.id, 'SAFETY_HALT', haltReason);
+    this.logStore.closeShiftLog(Date.now(), stopMessage);
+    this.db.recordShiftComplete(executionId);
+    this.db.logAudit(outgoing.id, 'SHIFT_BOUNDARY_STOP', stopMessage);
 
-    const nextAlarmCount = (broadcaster.getStatus().alarmCount || 0) + 1;
-    broadcaster.updateStatus({
-      state: 'HALTED',
-      activeEngineer: null,
-      handoverWindowActive: false,
-      pendingHandover: null,
-      selectedClients: [],
-      alarmActive: true,
-      alarmReason: haltReason,
-      alarmCount: nextAlarmCount,
-    });
+    this.activeSession = null;
+    this.pendingHandover = null;
+    this.handoverNotifications.delete(outgoing.id);
 
-    // Notify outgoing engineer and pending incoming engineer (if any) via Grafana Cloud OnCall
-    const pendingTargetId = this.pendingHandover && this.pendingHandover.toUser ? this.pendingHandover.toUser.id : null;
-    const escalationUserIds = [engineer.id, pendingTargetId].filter(Boolean);
-
-    await sendPhoneAlarm(
-      `🚨 SAFETY CRITICAL HALT: ${haltReason}`,
-      '🚨 AUTOMATION HALTED — MISSED HANDOVER!',
-      { userIds: escalationUserIds }
-    ).catch(() => {});
-
+    stopAlarm();
     if (this.onStopAutomation) {
       try {
         await this.onStopAutomation();
       } catch (_) {}
     }
 
-    this.activeSession = null;
-    this.pendingHandover = null;
-    this.clearTimers();
-  }
+    const newSlot = this.db.getRosterSlotAt(boundaryMs + 1000);
+    const upcomingSlot = this.db.getNextRosterSlotAt(boundaryMs + 1000);
 
-  _validateHandoverParticipants(fromUser, toUser) {
-    if (!this.activeSession) {
-      throw new Error('No active shift is currently running to handover.');
-    }
-    if (this.activeSession.dutyEngineer.id !== fromUser.id && fromUser.role !== 'ADMIN') {
-      throw new Error(`Only the active engineer (${this.activeSession.dutyEngineer.name}) or an Admin can request a handover.`);
-    }
-    if (this.activeSession.dutyEngineer.id === toUser.id) {
-      throw new Error(`Cannot handover shift: ${toUser.name} is already the active duty engineer.`);
-    }
-    if (!toUser || toUser.role !== 'DUTY_ENGINEER') {
-      throw new Error('Handover target must be an active Duty Engineer.');
+    broadcaster.updateStatus({
+      state: 'IDLE',
+      activeEngineer: null,
+      shiftId: null,
+      startTime: null,
+      endTime: null,
+      nextHandoverTime: null,
+      handoverWindowActive: false,
+      pendingHandover: null,
+      selectedClients: [],
+      currentRosterEngineerId: newSlot?.userId || null,
+      nextRosterEngineerId: upcomingSlot?.userId || null,
+      alarmActive: false,
+      alarmReason: null,
+      alarmTargetUserId: null,
+    });
+
+    broadcaster.broadcast('shift_boundary_stopped', {
+      previousEngineer: outgoing,
+      boundaryIst: endClockIst,
+      nextEngineer: newSlot?.userId
+        ? { id: newSlot.userId, username: newSlot.username, name: newSlot.userName }
+        : null,
+    });
+
+    // Schedule 5-minute grace check at 12:05 / 20:05 / 04:05 IST
+    this.clearMissedStartTimer();
+    if (newSlot?.userId) {
+      const graceAtMs = boundaryMs + MISSED_START_GRACE_MS;
+      const graceDelay = Math.max(0, graceAtMs - Date.now());
+      this.missedStartTimer = setTimeout(() => {
+        this.missedStartTimer = null;
+        this.triggerMissedShiftStartAlarm(boundaryMs + 1000);
+      }, graceDelay);
+      if (this.missedStartTimer.unref) this.missedStartTimer.unref();
     }
   }
 
   /**
-   * Phase 1 of Handover: Active Duty Engineer A requests handover to Duty Engineer B.
-   * Automation continues running on A's side until B explicitly accepts.
+   * Fires at +5 minutes past boundary (12:05, 20:05, 04:05 IST) if no handover occurred
+   * and the assigned Duty Engineer for the new slot has not pressed Start Shift.
+   */
+  async triggerMissedShiftStartAlarm(slotLookupMs = Date.now()) {
+    if (this.activeSession) return false;
+    const currentSlot = this.db.getRosterSlotAt(slotLookupMs);
+    if (!currentSlot || !currentSlot.userId) return false;
+
+    const nextSlot = this.db.getNextRosterSlotAt(slotLookupMs);
+    const reason = `MISSED SHIFT START: ${currentSlot.userName} (@${currentSlot.username}) has not started the ${currentSlot.label} shift within 5 minutes of boundary.`;
+
+    logger.alarm(`🚨 ${reason}`);
+    this.db.logAudit(currentSlot.userId, 'MISSED_SHIFT_START', reason);
+
+    const nextAlarmCount = (broadcaster.getStatus().alarmCount || 0) + 1;
+    broadcaster.updateStatus({
+      state: 'IDLE',
+      activeEngineer: null,
+      currentRosterEngineerId: currentSlot.userId,
+      nextRosterEngineerId: nextSlot?.userId || null,
+      alarmActive: true,
+      alarmReason: reason,
+      alarmTargetUserId: currentSlot.userId,
+      alarmCount: nextAlarmCount,
+    });
+
+    await sendPhoneAlarm(
+      `🚨 ${reason}`,
+      '🚨 MISSED SHIFT START — WAKE UP!',
+      { userId: currentSlot.userId }
+    ).catch(() => {});
+    return true;
+  }
+
+  _validateHandoverWindowAndRoster(nowMs = Date.now()) {
+    if (!this.activeSession) {
+      throw new Error('No active shift is currently running to handover.');
+    }
+    if (nowMs < this.activeSession.overlapStartTime || nowMs >= this.activeSession.endTime) {
+      const openIst = formatIstClock(this.activeSession.overlapStartTime);
+      const endIst = formatIstClock(this.activeSession.endTime);
+      throw new Error(
+        `Handover is only allowed during the 5-minute handover window (${openIst} – ${endIst} IST).`
+      );
+    }
+    const currentSlot = this.db.getRosterSlotAt(nowMs);
+    if (!currentSlot?.userId || currentSlot.userId !== this.activeSession.dutyEngineer.id) {
+      throw new Error('Only the Duty Engineer assigned to the current shift slot in the Weekly Roster can participate in handover.');
+    }
+    const nextSlot = this.db.getNextRosterSlotAt(nowMs);
+    if (!nextSlot?.userId) {
+      throw new Error('No Duty Engineer is assigned to the next shift slot in the Weekly Roster.');
+    }
+    return { currentSlot, nextSlot };
+  }
+
+  /**
+   * Phase 1 of Handover: Active roster-assigned Duty Engineer A requests handover
+   * to the next roster-assigned Duty Engineer B during the 5-minute window.
    */
   requestHandover(fromUser, toUser, options = {}) {
-    this._validateHandoverParticipants(fromUser, toUser);
-
-    const mode = options.mode || 'standard_8h';
-    let durationHours = options.durationHours || getSettings().shiftDurationHours || 8;
-    let targetTime = options.targetTime || null;
-    if (mode === 'until_time') {
-      const resolved = resolveNextIstClockTime(targetTime);
-      durationHours = Number(((resolved.targetMs - Date.now()) / 3600000).toFixed(2));
+    if (!this.activeSession) {
+      throw new Error('No active shift is currently running to handover.');
     }
-    const now = Date.now();
+    if (!fromUser || fromUser.role !== 'DUTY_ENGINEER' || this.activeSession.dutyEngineer.id !== fromUser.id) {
+      throw new Error(`Only the active Duty Engineer (${this.activeSession.dutyEngineer.name}) can request a handover.`);
+    }
+    if (!toUser || toUser.role !== 'DUTY_ENGINEER') {
+      throw new Error('Handover target must be an active Duty Engineer.');
+    }
+    if (this.activeSession.dutyEngineer.id === toUser.id) {
+      throw new Error(`Cannot handover shift: ${toUser.name} is already the active duty engineer.`);
+    }
 
+    const now = options.nowMs || this.now();
+    const { nextSlot } = this._validateHandoverWindowAndRoster(now);
+    if (toUser.id !== nextSlot.userId) {
+      throw new Error(
+        `Handover can only be requested to the next roster-assigned Duty Engineer: ${nextSlot.userName} (@${nextSlot.username}).`
+      );
+    }
+
+    const durationHours = Number(((nextSlot.slotEndMs - now) / 3600000).toFixed(2));
     this.pendingHandover = {
       id: `ho_${now}`,
       fromUser: { ...this.activeSession.dutyEngineer },
       toUser: { id: toUser.id, username: toUser.username, name: toUser.name },
       requestedBy: { id: fromUser.id, username: fromUser.username, name: fromUser.name },
-      mode,
-      targetTime,
+      mode: 'roster_slot',
       durationHours,
+      nextSlotEndMs: nextSlot.slotEndMs,
       shiftId: options.shiftId || null,
       requestedAt: now,
     };
@@ -523,8 +496,8 @@ class HandoverManager {
 
     broadcaster.updateStatus({
       pendingHandover: this.pendingHandover,
+      nextRosterEngineerId: nextSlot.userId,
     });
-
     broadcaster.broadcast('handover_requested', this.pendingHandover);
 
     return { ...this.pendingHandover };
@@ -540,10 +513,8 @@ class HandoverManager {
 
     const isFrom = user.id === this.pendingHandover.fromUser.id;
     const isTo = user.id === this.pendingHandover.toUser.id;
-    const isAdmin = user.role === 'ADMIN';
-
-    if (!isFrom && !isTo && !isAdmin) {
-      throw new Error('Only the active engineer, target engineer, or an Admin can cancel or decline this handover request.');
+    if (!isFrom && !isTo) {
+      throw new Error('Only the active engineer or target incoming engineer can cancel or decline this handover request.');
     }
 
     const prev = { ...this.pendingHandover };
@@ -559,14 +530,16 @@ class HandoverManager {
     logger.warn(`${desc}. Automation continues running under ${prev.fromUser.name}.`);
 
     if (declined) {
+      const now = Date.now();
       this.handoverNotifications.set(prev.fromUser.id, {
-        id: `ho_dec_${Date.now()}`,
+        id: `ho_dec_${now}`,
         type: 'warning',
         title: 'Handover Request Declined',
         message: `${prev.toUser.name} (@${prev.toUser.username}) declined the handover request. Your automation is still running.`,
         previousEngineer: prev.fromUser,
         targetEngineer: prev.toUser,
-        timestamp: Date.now(),
+        timestamp: now,
+        expiresAt: now + HANDOVER_NOTIF_TTL_MS,
       });
     }
 
@@ -584,9 +557,9 @@ class HandoverManager {
   }
 
   /**
-   * Phase 2 of Handover: Incoming Duty Engineer B accepts the handover.
-   * Automatically stops automation on A's side and starts automation on B's side,
-   * then notifies BOTH A and B that the handover succeeded.
+   * Phase 2 of Handover: Next roster-assigned Duty Engineer B accepts the handover
+   * during the 5-minute window. Stops automation on A's side, starts on B's side
+   * aligned to the upcoming roster slot's end time, and notifies ONLY A and B.
    */
   async acceptHandover(acceptingUser, options = {}) {
     if (!this.activeSession) {
@@ -595,15 +568,16 @@ class HandoverManager {
     const readyUser = this._validateEngineerReadiness(acceptingUser);
     acceptingUser = readyUser;
 
-    const hasPending = this.pendingHandover !== null;
-    const isPendingTarget = hasPending && acceptingUser.id === this.pendingHandover.toUser.id;
-    const isOverlapClaim = this.activeSession.handoverWindowActive && acceptingUser.id !== this.activeSession.dutyEngineer.id;
+    const now = options.nowMs || this.now();
+    const { nextSlot } = this._validateHandoverWindowAndRoster(now);
 
-    if (!isPendingTarget && !isOverlapClaim) {
-      if (hasPending) {
-        throw new Error(`This handover request is assigned to ${this.pendingHandover.toUser.name} (@${this.pendingHandover.toUser.username}).`);
-      }
-      throw new Error('There is no pending handover request addressed to you.');
+    if (acceptingUser.id !== nextSlot.userId) {
+      throw new Error(
+        `Only the Duty Engineer assigned to the next shift (${nextSlot.userName} @${nextSlot.username}) can accept this handover.`
+      );
+    }
+    if (this.pendingHandover && this.pendingHandover.toUser.id !== acceptingUser.id) {
+      throw new Error(`This handover request is assigned to ${this.pendingHandover.toUser.name} (@${this.pendingHandover.toUser.username}).`);
     }
 
     const selection = this._resolveSelectionForStart({
@@ -616,16 +590,12 @@ class HandoverManager {
 
     const previousExecutionId = this.activeSession.executionId;
     const previousEngineer = { ...this.activeSession.dutyEngineer };
-    const targetUser = isPendingTarget
-      ? { ...this.pendingHandover.toUser }
-      : { id: acceptingUser.id, username: acceptingUser.username, name: acceptingUser.name };
-    const pendingMode = (this.pendingHandover && this.pendingHandover.mode) || 'standard_8h';
-    const pendingTargetTime = (this.pendingHandover && this.pendingHandover.targetTime) || null;
-    const durationHours = (this.pendingHandover && this.pendingHandover.durationHours) || getSettings().shiftDurationHours || 8;
+    const targetUser = { id: acceptingUser.id, username: acceptingUser.username, name: acceptingUser.name };
     const shiftId = (this.pendingHandover && this.pendingHandover.shiftId) || null;
 
     // 1. Stop automation on Engineer A's side
-    this.clearTimers();
+    this.clearShiftTimers();
+    this.clearMissedStartTimer();
     this.pendingHandover = null;
 
     logger.section('HANDOVER ACCEPTED — TRANSFERRING AUTOMATION');
@@ -649,20 +619,21 @@ class HandoverManager {
       `Handover accepted by ${targetUser.name}; automation stopped for ${previousEngineer.name} and started for ${targetUser.name}`
     );
 
-    // 3. Start new shift session under Engineer B
-    const now = Date.now();
-    const newEndTime = pendingMode === 'until_time' && pendingTargetTime
-      ? resolveNextIstClockTime(pendingTargetTime, now).targetMs
-      : (now + durationHours * 3600000);
-    const newOverlapStart = computeOverlapStart(now, newEndTime);
+    // 3. Start new shift session under Engineer B aligned to the upcoming slot's end time
+    const startedAt = options.nowMs || this.now();
+    const newEndTime = options.endTime || nextSlot.slotEndMs;
+    const newOverlapStart = newEndTime - HANDOVER_WINDOW_MS;
+    const afterNextSlot = this.db.getNextRosterSlotAt(nextSlot.slotStartMs + 1000);
 
     const newExecutionId = this.db.recordShiftStart(targetUser.id, shiftId);
 
     this.activeSession = {
       executionId: newExecutionId,
+      mode: 'roster_slot',
       dutyEngineer: targetUser,
-      startedAt: now,
+      startedAt,
       endTime: newEndTime,
+      durationHours: Number(((newEndTime - startedAt) / 3600000).toFixed(2)),
       overlapStartTime: newOverlapStart,
       handoverWindowActive: false,
       selectedClients: selection.clientIds,
@@ -670,7 +641,7 @@ class HandoverManager {
 
     this.logStore.openShiftLog({
       dutyEngineer: this.activeSession.dutyEngineer,
-      startedAt: now,
+      startedAt,
       plannedEndAt: newEndTime,
       executionId: newExecutionId,
       selectedClients: selection.clientNames,
@@ -682,10 +653,11 @@ class HandoverManager {
     logger.success(`Control successfully transferred from ${previousEngineer.name} to ${targetUser.name}`);
     logger.info(`Automation stopped on ${previousEngineer.name}'s side and started on ${targetUser.name}'s side.`);
     logger.info(`New active Duty Engineer: ${targetUser.name} (@${targetUser.username})`);
-    logger.info(`Next handover overlap at: ${new Date(newOverlapStart).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })}`);
+    logger.info(`Next handover window at: ${formatIstClock(newOverlapStart)} IST`);
 
-    // Persist handover success notifications for BOTH A and B (works live via SSE AND across logins)
-    const notifId = `ho_ok_${now}`;
+    // Store Handover Successful notifications strictly for Engineer A and Engineer B
+    const notifId = `ho_ok_${startedAt}`;
+    const expiresAt = Date.now() + HANDOVER_NOTIF_TTL_MS;
     this.handoverNotifications.set(previousEngineer.id, {
       id: notifId,
       type: 'success',
@@ -693,7 +665,8 @@ class HandoverManager {
       message: `${targetUser.name} (@${targetUser.username}) accepted the handover. Automation has been stopped on your side and started under ${targetUser.name}.`,
       previousEngineer,
       activeEngineer: targetUser,
-      timestamp: now,
+      timestamp: startedAt,
+      expiresAt,
     });
     this.handoverNotifications.set(targetUser.id, {
       id: notifId,
@@ -702,23 +675,27 @@ class HandoverManager {
       message: `You accepted the handover from ${previousEngineer.name} (@${previousEngineer.username}). Automation has been stopped on ${previousEngineer.name}'s side and is now running under your control.`,
       previousEngineer,
       activeEngineer: targetUser,
-      timestamp: now,
+      timestamp: startedAt,
+      expiresAt,
     });
 
-    this.scheduleHandoverTimers();
+    this.scheduleHandoverTimers(startedAt);
 
     broadcaster.updateStatus({
       state: 'RUNNING',
       activeEngineer: this.activeSession.dutyEngineer,
       shiftId,
-      startTime: now,
+      startTime: startedAt,
       endTime: newEndTime,
       nextHandoverTime: newOverlapStart,
       handoverWindowActive: false,
       pendingHandover: null,
       selectedClients: selection.clientIds,
+      currentRosterEngineerId: nextSlot.userId,
+      nextRosterEngineerId: afterNextSlot?.userId || null,
       alarmActive: false,
       alarmReason: null,
+      alarmTargetUserId: null,
     });
 
     broadcaster.broadcast('handover_complete', {
@@ -726,7 +703,7 @@ class HandoverManager {
       previousEngineer,
       activeEngineer: this.activeSession.dutyEngineer,
       newEndTime,
-      completedAt: now,
+      completedAt: startedAt,
     });
 
     // 4. Start automation on Engineer B's side
@@ -737,6 +714,7 @@ class HandoverManager {
           endTime: newEndTime,
           dutyEngineer: this.activeSession.dutyEngineer,
           selectedClients: selection.clientIds,
+          preserveHourlyBuckets: true,
         });
       } catch (err) {
         logger.error(`Error starting automation worker for incoming engineer ${targetUser.name}: ${err.message}`);
@@ -747,105 +725,9 @@ class HandoverManager {
   }
 
   /**
-   * Direct atomic transfer of shift control from Engineer A to Engineer B (used by Admin override or unit tests).
-   */
-  transferHandover(fromUser, toUser, options = {}) {
-    this._validateHandoverParticipants(fromUser, toUser);
-
-    const previousExecutionId = this.activeSession.executionId;
-    const previousEngineer = this.activeSession.dutyEngineer;
-    this.pendingHandover = null;
-    this.logStore.closeShiftLog(Date.now(), `Handed over to ${toUser.name} (@${toUser.username})`);
-
-    // 1. Mark previous shift completed
-    this.db.recordShiftHandover(previousExecutionId, toUser.id);
-    this.db.logAudit(toUser.id, 'HANDOVER_ACCEPTED', `Shift transferred from ${previousEngineer.name} to ${toUser.name}`);
-
-    // 2. Set up new session under incoming engineer
-    const durationHours = options.durationHours || getSettings().shiftDurationHours || 8;
-    const now = Date.now();
-    const newEndTime = now + durationHours * 3600000;
-    const newOverlapStart = computeOverlapStart(now, newEndTime);
-
-    const newExecutionId = this.db.recordShiftStart(toUser.id, options.shiftId || null);
-
-    this.activeSession = {
-      executionId: newExecutionId,
-      dutyEngineer: { id: toUser.id, username: toUser.username, name: toUser.name },
-      startedAt: now,
-      endTime: newEndTime,
-      overlapStartTime: newOverlapStart,
-      handoverWindowActive: false,
-    };
-
-    this.logStore.openShiftLog({
-      dutyEngineer: this.activeSession.dutyEngineer,
-      startedAt: now,
-      plannedEndAt: newEndTime,
-      executionId: newExecutionId,
-    });
-
-    logger.section(`HANDOVER COMPLETE — SHIFT TRANSFERRED`);
-    logger.success(`Control successfully transferred from ${previousEngineer.name} to ${toUser.name}`);
-    logger.info(`New active Duty Engineer: ${toUser.name} (@${toUser.username})`);
-    logger.info(`Next handover overlap at: ${new Date(newOverlapStart).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })}`);
-
-    this.scheduleHandoverTimers();
-
-    broadcaster.updateStatus({
-      state: 'RUNNING',
-      activeEngineer: this.activeSession.dutyEngineer,
-      shiftId: options.shiftId || null,
-      startTime: now,
-      endTime: newEndTime,
-      nextHandoverTime: newOverlapStart,
-      handoverWindowActive: false,
-      pendingHandover: null,
-      alarmActive: false,
-    });
-
-    broadcaster.broadcast('handover_complete', {
-      id: `ho_ok_${now}`,
-      previousEngineer,
-      activeEngineer: this.activeSession.dutyEngineer,
-      newEndTime,
-      completedAt: now,
-    });
-
-    if (this.onStartAutomation) {
-      try {
-        this.onStartAutomation({ endTime: newEndTime, dutyEngineer: this.activeSession.dutyEngineer });
-      } catch (_) {}
-    }
-
-    return this.activeSession;
-  }
-
-  /**
-   * Stops the active or scheduled automation shift manually (Admin or Duty Engineer).
+   * Stops the active automation shift manually (Duty Engineer).
    */
   async stopShift(user, reason = 'Manually stopped by operator') {
-    if (this.scheduledSession && !this.activeSession) {
-      this.clearScheduledTimers();
-      const cancelled = this.scheduledSession;
-      this.scheduledSession = null;
-      this.db.logAudit(user.id, 'SHIFT_CANCELLED', `Scheduled shift for ${cancelled.dutyEngineer.name} cancelled by ${user.name}: ${reason}`);
-      logger.warn(`Scheduled shift cancelled by ${user.name}: ${reason}`);
-      broadcaster.updateStatus({
-        state: 'IDLE',
-        activeEngineer: null,
-        shiftId: null,
-        startTime: null,
-        endTime: null,
-        scheduledStartAt: null,
-        handoverWindowActive: false,
-        pendingHandover: null,
-        selectedClients: [],
-        alarmActive: false,
-      });
-      return;
-    }
-
     if (!this.activeSession) return;
 
     const executionId = this.activeSession.executionId;
@@ -857,17 +739,25 @@ class HandoverManager {
 
     this.activeSession = null;
     this.pendingHandover = null;
-    this.clearTimers();
+    this.clearShiftTimers();
+    this.clearMissedStartTimer();
 
+    const snap = this.getRosterSnapshot(this.now());
     broadcaster.updateStatus({
       state: 'IDLE',
       activeEngineer: null,
       shiftId: null,
-      scheduledStartAt: null,
+      startTime: null,
+      endTime: null,
+      nextHandoverTime: null,
       handoverWindowActive: false,
       pendingHandover: null,
       selectedClients: [],
+      currentRosterEngineerId: snap.currentRosterEngineerId,
+      nextRosterEngineerId: snap.nextRosterEngineerId,
       alarmActive: false,
+      alarmReason: null,
+      alarmTargetUserId: null,
     });
 
     if (this.onStopAutomation) {
@@ -877,19 +767,14 @@ class HandoverManager {
     }
   }
 
-  clearScheduledTimers() {
-    if (this.scheduledStartTimer) {
-      clearTimeout(this.scheduledStartTimer);
-      this.scheduledStartTimer = null;
-    }
-    if (this.scheduledTickerTimer) {
-      clearInterval(this.scheduledTickerTimer);
-      this.scheduledTickerTimer = null;
+  clearMissedStartTimer() {
+    if (this.missedStartTimer) {
+      clearTimeout(this.missedStartTimer);
+      this.missedStartTimer = null;
     }
   }
 
-  clearTimers() {
-    this.clearScheduledTimers();
+  clearShiftTimers() {
     if (this.overlapWindowTimer) {
       clearTimeout(this.overlapWindowTimer);
       this.overlapWindowTimer = null;
@@ -898,6 +783,11 @@ class HandoverManager {
       clearTimeout(this.handoverTimer);
       this.handoverTimer = null;
     }
+  }
+
+  clearTimers() {
+    this.clearShiftTimers();
+    this.clearMissedStartTimer();
   }
 }
 
@@ -912,5 +802,6 @@ function getHandoverManager(db) {
 module.exports = {
   HandoverManager,
   getHandoverManager,
-  resolveNextIstClockTime,
+  HANDOVER_WINDOW_MS,
+  MISSED_START_GRACE_MS,
 };

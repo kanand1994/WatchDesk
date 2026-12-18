@@ -37,7 +37,11 @@ function getMyAlarmVolume() {
 
 function syncBuzzerVolumeUi(vol) {
   const v = clampAlarmVolume(vol, 45);
-  if (alarmAudio) alarmAudio.volume = v / 100;
+  const gainVal = v / 100;
+  if (alarmAudio) alarmAudio.volume = gainVal;
+  if (alarmGainNode && audioCtx) {
+    try { alarmGainNode.gain.setValueAtTime(gainVal, audioCtx.currentTime); } catch (_) {}
+  }
   const slider = document.getElementById('engineerVolumeSlider');
   const readout = document.getElementById('engineerVolumeReadout');
   const headerTag = document.getElementById('headerVolTag');
@@ -179,22 +183,18 @@ function onAuthenticated() {
   const avatar = document.getElementById('userAvatar');
   if (avatar) avatar.textContent = displayName.charAt(0).toUpperCase();
 
-  // Toggle admin-only elements
+  // Toggle admin-only vs engineer-only elements using .role-hidden so .hidden remains solely for state visibility
   document.querySelectorAll('.admin-only').forEach((el) => {
-    if (currentUser.role === 'ADMIN') {
-      el.classList.remove('hidden');
-    } else {
-      el.classList.add('hidden');
-    }
+    el.classList.toggle('role-hidden', currentUser.role !== 'ADMIN');
   });
 
-  // Toggle engineer-only elements BEFORE computing conditional banners like readiness
   document.querySelectorAll('.engineer-only').forEach((el) => {
-    if (currentUser.role === 'ADMIN') {
-      el.classList.add('hidden');
-    } else {
-      el.classList.remove('hidden');
-    }
+    el.classList.toggle('role-hidden', currentUser.role === 'ADMIN');
+  });
+
+  // Always start conditional banners hidden until /api/status or SSE explicitly enables them
+  ['handoverBanner', 'handoverResultBanner', 'alarmBanner', 'alarmAudioUnlockBtn', 'runningControls', 'otherEngineerRunningNotice'].forEach((id) => {
+    document.getElementById(id)?.classList.add('hidden');
   });
 
   update2faHeaderButton();
@@ -323,6 +323,9 @@ function handleLogout() {
   stopBuzzer();
   clearClientDisconnectGuard();
   resetSoundButtonUI();
+  ['handoverBanner', 'handoverResultBanner', 'alarmBanner', 'alarmAudioUnlockBtn'].forEach((id) => {
+    document.getElementById(id)?.classList.add('hidden');
+  });
   document.querySelectorAll('.modal-overlay').forEach((m) => {
     if (m.id !== 'loginModal') m.classList.add('hidden');
   });
@@ -634,36 +637,75 @@ document.getElementById('verifyTotpSetupForm')?.addEventListener('submit', async
   }
 });
 
-// ── Audio Buzzer (Per-Engineer Volume 15%–100%) ──────────────────────────────
+// ── Audio Buzzer (Per-Engineer Volume 15%–100%, Safari & Chrome Resilient) ────
 let isSoundArmed = false;
+let isAudioUnlocked = false;
 let audioPreviewTimer = null;
-let fallbackAudioCtx = null;
+let audioCtx = null;
+let alarmGainNode = null;
+let decodedAlarmBuffer = null;
+let alarmBufferLoading = false;
+let alarmBufferSource = null;
 let fallbackSirenTimer = null;
+let activeAudioWatchdog = null;
 
-function unlockWebAudioContext() {
+function ensureAudioGraph() {
   const Ctx = window.AudioContext || window.webkitAudioContext;
   if (!Ctx) return false;
-  if (!fallbackAudioCtx) fallbackAudioCtx = new Ctx();
-  if (fallbackAudioCtx.state === 'suspended') fallbackAudioCtx.resume().catch(() => {});
+  if (!audioCtx) {
+    audioCtx = new Ctx();
+    alarmGainNode = audioCtx.createGain();
+    alarmGainNode.gain.setValueAtTime(getMyAlarmVolume() / 100, audioCtx.currentTime);
+    alarmGainNode.connect(audioCtx.destination);
+  }
+  if (!decodedAlarmBuffer && !alarmBufferLoading) {
+    alarmBufferLoading = true;
+    fetch('/alarm.wav')
+      .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('HTTP ' + r.status))))
+      .then((buf) => audioCtx.decodeAudioData(buf))
+      .then((decoded) => {
+        decodedAlarmBuffer = decoded;
+        // If alarm is currently ringing via oscillator fallback, seamlessly upgrade to alarm.wav buffer
+        if (isAudioPlaying && !alarmBufferSource && audioCtx?.state === 'running') {
+          startBufferLoopPlayback();
+        }
+      })
+      .catch(() => {})
+      .finally(() => { alarmBufferLoading = false; });
+  }
   return true;
 }
 
-function playFallbackTone(vol, durationMs = 600) {
-  if (!unlockWebAudioContext()) return false;
+function playSilentUnlockPulse() {
+  if (!audioCtx) return;
+  try {
+    const buf = audioCtx.createBuffer(1, 1, 22050);
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    src.connect(audioCtx.destination);
+    src.start(0);
+  } catch (_) {}
+}
 
-  const now = fallbackAudioCtx.currentTime;
-  const gain = fallbackAudioCtx.createGain();
-  gain.gain.setValueAtTime(Math.max(0.05, (vol / 100) * 0.4), now);
-  gain.connect(fallbackAudioCtx.destination);
+function playOscillatorTone(vol, durationMs = 600) {
+  if (!ensureAudioGraph() || !audioCtx) return false;
+  try {
+    const now = audioCtx.currentTime;
+    const gain = audioCtx.createGain();
+    gain.gain.setValueAtTime(Math.max(0.05, (vol / 100) * 0.45), now);
+    gain.connect(audioCtx.destination);
 
-  const osc = fallbackAudioCtx.createOscillator();
-  osc.type = 'sawtooth';
-  osc.frequency.setValueAtTime(880, now);
-  osc.frequency.setValueAtTime(660, now + durationMs / 2000);
-  osc.connect(gain);
-  osc.start(now);
-  osc.stop(now + durationMs / 1000);
-  return true;
+    const osc = audioCtx.createOscillator();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(880, now);
+    osc.frequency.setValueAtTime(660, now + durationMs / 2000);
+    osc.connect(gain);
+    osc.start(now);
+    osc.stop(now + durationMs / 1000);
+    return audioCtx.state === 'running';
+  } catch (_) {
+    return false;
+  }
 }
 
 function stopFallbackSiren() {
@@ -671,6 +713,43 @@ function stopFallbackSiren() {
     clearInterval(fallbackSirenTimer);
     fallbackSirenTimer = null;
   }
+  if (activeAudioWatchdog) {
+    clearTimeout(activeAudioWatchdog);
+    activeAudioWatchdog = null;
+  }
+  if (alarmBufferSource) {
+    try { alarmBufferSource.stop(); } catch (_) {}
+    try { alarmBufferSource.disconnect(); } catch (_) {}
+    alarmBufferSource = null;
+  }
+}
+
+function startBufferLoopPlayback() {
+  if (!audioCtx || !decodedAlarmBuffer || !alarmGainNode) return false;
+  if (audioCtx.state !== 'running') return false;
+  stopFallbackSiren();
+  if (alarmAudio) {
+    alarmAudio.pause();
+    try { alarmAudio.currentTime = 0; } catch (_) {}
+  }
+  const src = audioCtx.createBufferSource();
+  src.buffer = decodedAlarmBuffer;
+  src.loop = true;
+  alarmGainNode.gain.setValueAtTime(getMyAlarmVolume() / 100, audioCtx.currentTime);
+  src.connect(alarmGainNode);
+  src.start(0);
+  alarmBufferSource = src;
+  document.getElementById('alarmAudioUnlockBtn')?.classList.add('hidden');
+  return true;
+}
+
+function startOscillatorSiren() {
+  stopFallbackSiren();
+  const vol = getMyAlarmVolume();
+  playOscillatorTone(vol, 900);
+  fallbackSirenTimer = setInterval(() => {
+    if (isAudioPlaying) playOscillatorTone(getMyAlarmVolume(), 900);
+  }, 1150);
 }
 
 function setAudioButtonUI(armed, vol = getMyAlarmVolume()) {
@@ -696,6 +775,7 @@ function setAudioButtonUI(armed, vol = getMyAlarmVolume()) {
 
 function resetSoundButtonUI() {
   isSoundArmed = false;
+  isAudioUnlocked = false;
   if (audioPreviewTimer) {
     clearTimeout(audioPreviewTimer);
     audioPreviewTimer = null;
@@ -704,50 +784,101 @@ function resetSoundButtonUI() {
   setAudioButtonUI(false, getMyAlarmVolume());
 }
 
-function initAudio({ preview = false } = {}) {
+/**
+ * Must be invoked SYNCHRONOUSLY inside a user gesture (before any `await`)
+ * so Safari and Chrome permanently unlock Web Audio + HTMLAudioElement.
+ */
+function primeAudioFromGesture({ preview = false } = {}) {
   const vol = getMyAlarmVolume();
   syncBuzzerVolumeUi(vol);
-  unlockWebAudioContext();
-  if (!alarmAudio) return;
+  ensureAudioGraph();
 
   if (audioPreviewTimer) {
     clearTimeout(audioPreviewTimer);
     audioPreviewTimer = null;
   }
 
-  alarmAudio.volume = vol / 100;
-  try {
-    alarmAudio.currentTime = 0;
-  } catch (_) {}
-
-  const p = alarmAudio.play();
-  if (p && typeof p.then === 'function') {
-    p.then(() => {
-      isSoundArmed = true;
-      setAudioButtonUI(true, vol);
-      if (preview) {
-        audioPreviewTimer = setTimeout(() => {
-          audioPreviewTimer = null;
-          if (!isAudioPlaying) {
-            alarmAudio.pause();
-            alarmAudio.currentTime = 0;
-          }
-        }, 1200);
-      } else if (!isAudioPlaying) {
-        alarmAudio.pause();
-        alarmAudio.currentTime = 0;
-      }
-    }).catch((err) => {
-      // Fallback to Web Audio API if browser blocks or rejects WAV codec/stream
-      if (playFallbackTone(vol, preview ? 800 : 10)) {
+  if (audioCtx) {
+    const resumePromise = audioCtx.state === 'suspended' ? audioCtx.resume().catch(() => {}) : Promise.resolve();
+    playSilentUnlockPulse();
+    resumePromise.then(() => {
+      if (audioCtx && audioCtx.state === 'running') {
+        isAudioUnlocked = true;
         isSoundArmed = true;
         setAudioButtonUI(true, vol);
-      } else if (preview) {
-        alert(`Browser blocked audio playback: ${err?.message || 'Enable sound permissions for this site.'}`);
+        if (isAudioPlaying && !alarmBufferSource) {
+          if (!startBufferLoopPlayback()) startOscillatorSiren();
+        }
       }
     });
   }
+
+  if (preview) {
+    if (alarmAudio) {
+      alarmAudio.muted = false;
+      alarmAudio.volume = vol / 100;
+      try { alarmAudio.currentTime = 0; } catch (_) {}
+      const p = alarmAudio.play();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          isAudioUnlocked = true;
+          isSoundArmed = true;
+          setAudioButtonUI(true, vol);
+          audioPreviewTimer = setTimeout(() => {
+            audioPreviewTimer = null;
+            if (!isAudioPlaying) {
+              alarmAudio.pause();
+              try { alarmAudio.currentTime = 0; } catch (_) {}
+            }
+          }, 1200);
+        }).catch(() => {
+          if (playOscillatorTone(vol, 800)) {
+            isAudioUnlocked = true;
+            isSoundArmed = true;
+            setAudioButtonUI(true, vol);
+          } else {
+            alert('Browser blocked audio playback. Please allow sound for this site in Safari/Chrome settings.');
+          }
+        });
+      }
+    } else if (playOscillatorTone(vol, 800)) {
+      isAudioUnlocked = true;
+      isSoundArmed = true;
+      setAudioButtonUI(true, vol);
+    }
+    return;
+  }
+
+  // Silent synchronous prime for <audio> element (works in Safari if paused only after play resolves)
+  if (alarmAudio && !isAudioPlaying) {
+    alarmAudio.muted = true;
+    alarmAudio.volume = vol / 100;
+    const p = alarmAudio.play();
+    if (p && typeof p.then === 'function') {
+      p.then(() => {
+        isAudioUnlocked = true;
+        isSoundArmed = true;
+        setAudioButtonUI(true, vol);
+        if (!isAudioPlaying) {
+          alarmAudio.pause();
+          try { alarmAudio.currentTime = 0; } catch (_) {}
+        }
+        alarmAudio.muted = false;
+      }).catch(() => {
+        alarmAudio.muted = false;
+      });
+    }
+  }
 }
+
+['pointerdown', 'keydown'].forEach((evtName) => {
+  document.addEventListener(evtName, () => {
+    if (currentUser?.role !== 'DUTY_ENGINEER') return;
+    if (!isAudioUnlocked || (isAudioPlaying && (!audioCtx || audioCtx.state !== 'running'))) {
+      primeAudioFromGesture({ preview: false });
+    }
+  }, { passive: true });
+});
 
 document.getElementById('engineerVolumeSlider')?.addEventListener('input', (e) => {
   const vol = clampAlarmVolume(e.target.value, 45);
@@ -767,27 +898,93 @@ document.getElementById('engineerVolumeSlider')?.addEventListener('change', asyn
 });
 
 document.getElementById('enableAudioBtn')?.addEventListener('click', () => {
-  // Always unlock audio + play a single calibration beep and keep Sound Armed active
-  initAudio({ preview: true });
+  primeAudioFromGesture({ preview: true });
+});
+
+document.getElementById('alarmAudioUnlockBtn')?.addEventListener('click', () => {
+  primeAudioFromGesture({ preview: false });
+  if (isAudioPlaying) {
+    if (!startBufferLoopPlayback()) startOscillatorSiren();
+  }
 });
 
 function isAssignedDutyEngineer() {
   return Boolean(currentUser && latestStatus?.activeEngineer && currentUser.id === latestStatus.activeEngineer.id);
 }
 
+function isAlarmTargetEngineer() {
+  if (!currentUser || currentUser.role !== 'DUTY_ENGINEER' || !latestStatus) return false;
+  if (latestStatus.activeEngineer?.id) {
+    return currentUser.id === latestStatus.activeEngineer.id;
+  }
+  if (latestStatus.alarmTargetUserId) {
+    return currentUser.id === latestStatus.alarmTargetUserId;
+  }
+  return false;
+}
+
 function playBuzzer() {
-  if (!alarmAudio || isAudioPlaying) return;
-  if (!isAssignedDutyEngineer()) return;
+  if (!isAlarmTargetEngineer() && !clientDisconnectActive) return;
   const vol = getMyAlarmVolume();
-  alarmAudio.volume = vol / 100;
+  ensureAudioGraph();
+
+  if (isAudioPlaying) {
+    if (alarmAudio) alarmAudio.volume = vol / 100;
+    if (alarmGainNode && audioCtx) {
+      try { alarmGainNode.gain.setValueAtTime(vol / 100, audioCtx.currentTime); } catch (_) {}
+    }
+    return;
+  }
+
   isAudioPlaying = true;
-  alarmAudio.play().catch(() => {
-    stopFallbackSiren();
-    playFallbackTone(vol, 900);
-    fallbackSirenTimer = setInterval(() => {
-      if (isAudioPlaying) playFallbackTone(getMyAlarmVolume(), 900);
-    }, 1200);
-  });
+  if (audioCtx && audioCtx.state === 'suspended') {
+    audioCtx.resume().catch(() => {});
+  }
+
+  // Primary 1: Decoded Web Audio buffer loop (immune to Safari <audio> 206 stalls)
+  if (startBufferLoopPlayback()) {
+    return;
+  }
+
+  // Primary 2: HTMLAudioElement + watchdog + Web Audio oscillator fallback
+  const triggerFallbackOrPrompt = () => {
+    if (!isAudioPlaying) return;
+    if (startBufferLoopPlayback()) return;
+    if (audioCtx && audioCtx.state === 'running') {
+      startOscillatorSiren();
+      document.getElementById('alarmAudioUnlockBtn')?.classList.add('hidden');
+    } else {
+      startOscillatorSiren();
+      document.getElementById('alarmAudioUnlockBtn')?.classList.remove('hidden');
+    }
+  };
+
+  if (alarmAudio) {
+    alarmAudio.muted = false;
+    alarmAudio.volume = vol / 100;
+    const p = alarmAudio.play();
+    if (p && typeof p.then === 'function') {
+      p.then(() => {
+        if (!isAudioPlaying) {
+          alarmAudio.pause();
+          return;
+        }
+        document.getElementById('alarmAudioUnlockBtn')?.classList.add('hidden');
+        // Watchdog: if media stalls or pauses silently in Safari, engage Web Audio siren
+        activeAudioWatchdog = setTimeout(() => {
+          if (isAudioPlaying && alarmAudio.paused) {
+            triggerFallbackOrPrompt();
+          }
+        }, 400);
+      }).catch(() => {
+        triggerFallbackOrPrompt();
+      });
+    } else {
+      triggerFallbackOrPrompt();
+    }
+  } else {
+    triggerFallbackOrPrompt();
+  }
 }
 
 function stopBuzzer() {
@@ -796,6 +993,7 @@ function stopBuzzer() {
     alarmAudio.pause();
     try { alarmAudio.currentTime = 0; } catch (_) {}
   }
+  document.getElementById('alarmAudioUnlockBtn')?.classList.add('hidden');
   isAudioPlaying = false;
 }
 
@@ -953,19 +1151,33 @@ function initEventStream() {
         level: 'warn',
         message: `[ACTION REQUIRED] Shift ending at ${endClock} IST — ${info.dutyEngineer.name} must hand over to the next duty engineer.`,
       });
-      if (currentUser && info.dutyEngineer && currentUser.id === info.dutyEngineer.id) {
+      if (currentUser && info.dutyEngineer && currentUser.id === info.dutyEngineer.id && info.nextEngineer) {
         const promptKey = `${info.dutyEngineer.id}:${info.endTime}`;
         showHandoverResultBanner({
           id: `ho_due_${info.endTime}`,
           type: 'warning',
-          title: 'Action Required: Hand Over Shift to Next Engineer',
-          message: `Your shift ends at ${endClock} IST. Please select the next duty engineer and request handover now.`,
+          title: '5-Minute Handover Window Open',
+          message: `Your shift ends at ${endClock} IST. Hand over to ${info.nextEngineer.name} (@${info.nextEngineer.username}) now.`,
         });
         if (shownOverlapPromptKey !== promptKey) {
           shownOverlapPromptKey = promptKey;
           openHandoverModal();
         }
       }
+    } catch (_) { }
+  });
+
+  eventSource.addEventListener('shift_boundary_stopped', (e) => {
+    try {
+      const info = JSON.parse(e.data);
+      document.getElementById('incomingHandoverModal')?.classList.add('hidden');
+      document.getElementById('handoverModal')?.classList.add('hidden');
+      document.getElementById('handoverResultBanner')?.classList.add('hidden');
+      appendLog({
+        timestamp: new Date().toLocaleTimeString(),
+        level: 'info',
+        message: `[SHIFT] Shift boundary (${info.boundaryIst} IST) reached — automation automatically stopped for ${info.previousEngineer?.name || 'outgoing engineer'}.`,
+      });
     } catch (_) { }
   });
 
@@ -1367,20 +1579,16 @@ function applyStatus(status) {
   }
 
   // State Badge & Role-Aware Shift Controls
-  const isScheduled = status.state === 'SCHEDULED';
   const isShiftActive = status.state === 'RUNNING' || status.state === 'HANDOVER';
-  const isOccupied = isShiftActive || isScheduled;
   const isOwner = Boolean(
-    currentUser && (status.activeEngineer && status.activeEngineer.id === currentUser.id)
+    currentUser && status.activeEngineer && status.activeEngineer.id === currentUser.id
   );
+  const currentRosterId = status.currentRosterEngineerId ?? null;
+  const nextRosterId = status.nextRosterEngineerId ?? null;
+  const isCurrentRosterEngineer = Boolean(currentUser && currentRosterId && currentUser.id === currentRosterId);
+  const isNextRosterEngineer = Boolean(currentUser && nextRosterId && currentUser.id === nextRosterId);
 
-  if (status.state === 'SCHEDULED') {
-    const startIst = status.scheduledStartAt
-      ? new Date(status.scheduledStartAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true })
-      : '';
-    stateBadge.innerHTML = `<span class="status-dot amber-pulse"></span> SCHEDULED${startIst ? ' · ' + startIst : ''}`;
-    stateBadge.className = 'badge badge-handover';
-  } else if (status.state === 'RUNNING') {
+  if (status.state === 'RUNNING') {
     if (status.pendingHandover) {
       stateBadge.innerHTML = '<span class="status-dot amber-pulse"></span> RUNNING · HANDOVER PENDING';
       stateBadge.className = 'badge badge-handover';
@@ -1389,7 +1597,7 @@ function applyStatus(status) {
       stateBadge.className = 'badge badge-running';
     }
   } else if (status.state === 'HANDOVER') {
-    stateBadge.innerHTML = '<span class="status-dot amber-pulse"></span> HANDOVER OVERLAP';
+    stateBadge.innerHTML = '<span class="status-dot amber-pulse"></span> HANDOVER WINDOW';
     stateBadge.className = 'badge badge-handover';
   } else if (status.state === 'HALTED') {
     stateBadge.innerHTML = '<span class="status-dot red-pulse"></span> SAFETY HALTED';
@@ -1399,55 +1607,62 @@ function applyStatus(status) {
     stateBadge.className = 'badge badge-idle';
   }
 
+  const startShiftBtn = document.getElementById('startShiftBtn');
+  const startRosterNotice = document.getElementById('startShiftRosterNotice');
   const stopBtnSpan = document.querySelector('#stopShiftBtn span');
   const openHoBtn = document.getElementById('openHandoverModalBtn');
   const lockNote = document.getElementById('shiftSelectionLockNote');
 
-  if (isOccupied) {
+  if (isShiftActive) {
     if (shiftTargetPicker) {
       shiftTargetPicker.setSelection(status.selectedClients || []);
       shiftTargetPicker.setLocked(true);
     }
     lockNote?.classList.remove('hidden');
     idleCtrls?.classList.add('hidden');
+    startRosterNotice?.classList.add('hidden');
     if (isOwner) {
       runningCtrls?.classList.remove('hidden');
       otherEngNotice?.classList.add('hidden');
-      if (stopBtnSpan) {
-        stopBtnSpan.textContent = isScheduled ? 'Cancel Scheduled Shift' : 'Emergency Stop Shift';
-      }
+      if (stopBtnSpan) stopBtnSpan.textContent = 'Emergency Stop Shift';
       if (openHoBtn) {
-        if (isScheduled) {
-          openHoBtn.classList.add('hidden');
-        } else {
-          openHoBtn.classList.remove('hidden');
-          const hoBtnSpan = openHoBtn.querySelector('span');
-          if (hoBtnSpan) {
-            hoBtnSpan.textContent = status.pendingHandover ? 'Handover Pending...' : 'Shift Handover';
-          }
+        const canRequestHandover = Boolean(status.handoverWindowActive && isCurrentRosterEngineer && nextRosterId);
+        openHoBtn.classList.toggle('hidden', !canRequestHandover);
+        const hoBtnSpan = openHoBtn.querySelector('span');
+        if (hoBtnSpan) {
+          hoBtnSpan.textContent = status.pendingHandover ? 'Handover Pending...' : 'Shift Handover';
         }
       }
     } else {
       runningCtrls?.classList.add('hidden');
       otherEngNotice?.classList.remove('hidden');
       if (otherEngText && status.activeEngineer) {
-        if (isScheduled && status.scheduledStartAt) {
-          const startIst = new Date(status.scheduledStartAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true });
-          otherEngText.textContent = `8-hour shift scheduled under ${status.activeEngineer.name} (@${status.activeEngineer.username}) starting at ${startIst} IST.`;
-        } else {
-          otherEngText.textContent = `Automation is actively running under ${status.activeEngineer.name} (@${status.activeEngineer.username}).`;
-        }
+        otherEngText.textContent = `Automation is actively running under ${status.activeEngineer.name} (@${status.activeEngineer.username}).`;
       }
     }
   } else {
-    shiftTargetPicker?.setLocked(false);
     lockNote?.classList.add('hidden');
     idleCtrls?.classList.remove('hidden');
     runningCtrls?.classList.add('hidden');
     otherEngNotice?.classList.add('hidden');
     if (stopBtnSpan) stopBtnSpan.textContent = 'Emergency Stop Shift';
-    openHoBtn?.classList.remove('hidden');
+    openHoBtn?.classList.add('hidden');
     updateTicker(status.state === 'HALTED' ? 'Halted — Safety stop triggered.' : 'Standby — Automation idle.');
+
+    const canStartRoster = Boolean(isCurrentRosterEngineer);
+    if (startShiftBtn) startShiftBtn.disabled = !canStartRoster;
+    shiftTargetPicker?.setLocked(!canStartRoster);
+    if (startRosterNotice) {
+      if (canStartRoster) {
+        startRosterNotice.classList.add('hidden');
+      } else {
+        const assignedUser = currentRosterId ? cachedUsersById.get(currentRosterId) : null;
+        startRosterNotice.textContent = assignedUser
+          ? `Assigned to ${assignedUser.name} (@${assignedUser.username})`
+          : (currentRosterId ? 'Assigned to another Duty Engineer' : 'No engineer assigned in Weekly Roster');
+        startRosterNotice.classList.remove('hidden');
+      }
+    }
   }
 
   // Active Engineer
@@ -1470,14 +1685,13 @@ function applyStatus(status) {
   if (adminRunnerSub) {
     const subMap = {
       RUNNING: 'Active shift automation running',
-      SCHEDULED: 'Scheduled shift queued',
-      HANDOVER: '10-minute handover overlap active',
+      HANDOVER: '5-minute handover window active',
       HALTED: 'Safety stop triggered',
     };
     adminRunnerSub.textContent = subMap[status.state] || 'No active monitoring shift';
   }
 
-  // Handover Banner (Two-Phase Pending Request OR 10-Minute Overlap Window)
+  // Handover Banner (Strict 5-minute window & roster-assigned engineers only)
   const bannerTitle = document.getElementById('handoverBannerTitle');
   const bannerDesc = document.getElementById('handoverBannerDesc');
   const selectContainer = document.getElementById('handoverSelectContainer');
@@ -1493,12 +1707,12 @@ function applyStatus(status) {
   claimBtn?.classList.add('hidden');
   handoverBanner?.classList.remove('incoming-request');
 
-  if (status.pendingHandover && isShiftActive) {
+  if (status.pendingHandover && isShiftActive && status.handoverWindowActive) {
     const pending = status.pendingHandover;
-    handoverBanner?.classList.remove('hidden');
 
-    if (currentUser && currentUser.id === pending.toUser.id) {
-      // Duty Engineer B: Incoming Handover Request!
+    if (currentUser && currentUser.id === pending.toUser.id && isNextRosterEngineer) {
+      // Duty Engineer B (next roster-assigned): Incoming Handover Request!
+      handoverBanner?.classList.remove('hidden');
       handoverBanner?.classList.add('incoming-request');
       if (bannerTitle) bannerTitle.textContent = `Incoming Shift Handover Request from ${pending.fromUser.name}`;
       if (bannerDesc) {
@@ -1513,47 +1727,61 @@ function applyStatus(status) {
       }
     } else if (currentUser && currentUser.id === pending.fromUser.id) {
       // Duty Engineer A: Request Sent, Automation Still Running
-      if (bannerTitle) bannerTitle.textContent = `Handover Requested — Automation Still Running`;
+      handoverBanner?.classList.remove('hidden');
+      if (bannerTitle) bannerTitle.textContent = 'Handover Requested — Automation Still Running';
       if (bannerDesc) {
         bannerDesc.textContent = `Handover request sent to ${pending.toUser.name} (@${pending.toUser.username}). Automation is still running under ${pending.fromUser.name} until ${pending.toUser.name} accepts.`;
       }
       cancelBtn?.classList.remove('hidden');
       document.getElementById('incomingHandoverModal')?.classList.add('hidden');
     } else {
-      // Another observer
-      if (bannerTitle) bannerTitle.textContent = 'Shift Handover Pending Acceptance';
-      if (bannerDesc) {
-        bannerDesc.textContent = `${pending.fromUser.name} requested handover to ${pending.toUser.name}. Automation remains active under ${pending.fromUser.name} until accepted.`;
-      }
+      handoverBanner?.classList.add('hidden');
       document.getElementById('incomingHandoverModal')?.classList.add('hidden');
     }
-  } else if (status.handoverWindowActive && isShiftActive) {
-    // End-of-shift handover overlap window (no explicit pending request yet)
+  } else if (status.handoverWindowActive && isShiftActive && (isOwner || isNextRosterEngineer)) {
+    // 5-minute handover window (11:55–12:00, 19:55–20:00, 03:55–04:00 IST)
     document.getElementById('incomingHandoverModal')?.classList.add('hidden');
-    handoverBanner?.classList.remove('hidden');
     const endIst = status.endTime
       ? new Date(status.endTime).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: true })
       : 'shortly';
-    if (bannerTitle) bannerTitle.textContent = 'Shift Ending Soon — Hand Over to Next Engineer';
-    if (bannerDesc) {
-      bannerDesc.textContent = `Current shift concludes at ${endIst} IST. Select the next duty engineer and click Request Handover to transfer monitoring.`;
-    }
-    if (currentUser && status.activeEngineer && currentUser.id !== status.activeEngineer.id) {
+    if (isNextRosterEngineer && !isOwner) {
+      handoverBanner?.classList.remove('hidden');
+      if (bannerTitle) bannerTitle.textContent = 'Shift Handover Window Open — Ready to Assume Duty';
+      if (bannerDesc) {
+        bannerDesc.textContent = `Current shift concludes at ${endIst} IST. You are assigned to the upcoming shift in the Weekly Roster.`;
+      }
       claimBtn?.classList.remove('hidden');
-    } else {
+    } else if (isOwner && isCurrentRosterEngineer && nextRosterId) {
+      handoverBanner?.classList.remove('hidden');
+      if (bannerTitle) bannerTitle.textContent = 'Shift Ending Soon — Hand Over to Next Engineer';
+      if (bannerDesc) {
+        bannerDesc.textContent = `Current shift concludes at ${endIst} IST. Request handover to the next roster-assigned duty engineer.`;
+      }
+      const hoSelect = document.getElementById('handoverTargetSelect');
+      if (hoSelect && cachedUsersById.has(nextRosterId)) {
+        const nextEng = cachedUsersById.get(nextRosterId);
+        hoSelect.innerHTML = '';
+        const opt = document.createElement('option');
+        opt.value = nextEng.id;
+        opt.textContent = `${nextEng.name} (@${nextEng.username})`;
+        hoSelect.appendChild(opt);
+        hoSelect.value = nextEng.id;
+      }
       selectContainer?.classList.remove('hidden');
+    } else {
+      handoverBanner?.classList.add('hidden');
     }
   } else {
     handoverBanner?.classList.add('hidden');
     document.getElementById('incomingHandoverModal')?.classList.add('hidden');
   }
 
-  // Alarm Banner & Audio Buzzer
-  if (status.alarmActive) {
+  // Alarm Banner & Audio Buzzer (Strictly ONLY for active/target Duty Engineer, never Admin or unassigned engineers)
+  if (status.alarmActive && isAlarmTargetEngineer()) {
     alarmBanner?.classList.remove('hidden');
     document.getElementById('alarmBannerReason').textContent = status.alarmReason || 'Active incident or critical failure detected!';
     playBuzzer();
-  } else {
+  } else if (!clientDisconnectActive) {
     alarmBanner?.classList.add('hidden');
     stopBuzzer();
   }
@@ -1649,26 +1877,23 @@ document.getElementById('startShiftBtn')?.addEventListener('click', async () => 
     alert('Please select at least one Client before starting the shift.');
     return;
   }
+  // Synchronously prime audio within click gesture BEFORE await fetch (critical for Safari)
+  primeAudioFromGesture({ preview: false });
   try {
     await apiRequest('/api/shift/start', 'POST', {
-      mode: 'standard_8h',
+      mode: 'roster_slot',
       selectedClients,
     });
-    initAudio();
   } catch (err) {
     alert(`Could not start shift: ${err.message}`);
   }
 });
 
 document.getElementById('stopShiftBtn')?.addEventListener('click', async () => {
-  const isScheduled = latestStatus?.state === 'SCHEDULED';
-  const promptMsg = isScheduled
-    ? 'Are you sure you want to cancel the scheduled 8-hour shift?'
-    : 'Are you sure you want to stop the incident monitoring shift?';
-  if (!confirm(promptMsg)) return;
+  if (!confirm('Are you sure you want to stop the incident monitoring shift?')) return;
   try {
     await apiRequest('/api/shift/stop', 'POST', {
-      reason: isScheduled ? 'Scheduled shift cancelled from UI' : 'Stopped by operator from UI',
+      reason: 'Stopped by operator from UI',
     });
   } catch (err) {
     alert(`Could not stop shift: ${err.message}`);
@@ -1702,22 +1927,23 @@ async function openHandoverModal() {
   targetSelect.innerHTML = '<option value="">Loading eligible engineers...</option>';
   try {
     const data = await apiRequest('/api/users');
-    targetSelect.innerHTML = '<option value="">Select incoming Duty Engineer...</option>';
-    const eligible = data.users.filter((u) => u.active && u.role === 'DUTY_ENGINEER' && (!activeEng || u.id !== activeEng.id));
+    const nextRosterId = latestStatus?.nextRosterEngineerId || null;
+    const eligible = data.users.filter((u) => {
+      if (!u.active || u.role !== 'DUTY_ENGINEER') return false;
+      if (activeEng && u.id === activeEng.id) return false;
+      return nextRosterId ? u.id === nextRosterId : false;
+    });
     if (eligible.length === 0) {
-      targetSelect.innerHTML = '<option value="">No other active duty engineers found</option>';
+      targetSelect.innerHTML = '<option value="">No next-shift Duty Engineer assigned in Weekly Roster</option>';
     } else {
+      targetSelect.innerHTML = '';
       eligible.forEach((u) => {
         const opt = document.createElement('option');
         opt.value = u.id;
-        opt.textContent = `${u.name} (@${u.username})`;
+        opt.textContent = `${u.name} (@${u.username}) — Next Roster Shift`;
         targetSelect.appendChild(opt);
       });
-      if (latestStatus?.pendingHandover?.toUser?.id) {
-        targetSelect.value = latestStatus.pendingHandover.toUser.id;
-      } else if (eligible.length === 1) {
-        targetSelect.value = eligible[0].id;
-      }
+      targetSelect.value = eligible[0].id;
     }
   } catch (err) {
     targetSelect.innerHTML = `<option value="">Error loading users: ${err.message}</option>`;
@@ -1825,6 +2051,8 @@ async function handleAcceptHandover(triggerBtn) {
   }
 
   try {
+    // Synchronously prime audio within click gesture BEFORE await fetch (critical for Safari)
+    primeAudioFromGesture({ preview: false });
     if (triggerBtn) {
       triggerBtn.disabled = true;
       triggerBtn.textContent = 'Stopping Previous & Starting Automation...';
@@ -1833,7 +2061,6 @@ async function handleAcceptHandover(triggerBtn) {
     const res = await apiRequest('/api/shift/handover/accept', 'POST', {
       selectedClients,
     });
-    initAudio();
     modal?.classList.add('hidden');
 
     showHandoverResultBanner({
@@ -2068,24 +2295,37 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
 async function loadUsersForSelects() {
   try {
     const data = await apiRequest('/api/users');
+    cachedUsersById.clear();
+    (data.users || []).forEach((u) => cachedUsersById.set(u.id, u));
+
     const handoverSelect = document.getElementById('handoverTargetSelect');
     const modalHandoverSelect = document.getElementById('modalHandoverTargetSelect');
     const activeId = latestStatus?.activeEngineer?.id;
+    const nextRosterId = latestStatus?.nextRosterEngineerId || null;
 
-    const eligible = data.users.filter((u) => u.active && u.role === 'DUTY_ENGINEER' && u.id !== activeId);
+    const eligible = data.users.filter((u) => {
+      if (!u.active || u.role !== 'DUTY_ENGINEER' || u.id === activeId) return false;
+      return nextRosterId ? u.id === nextRosterId : false;
+    });
     for (const [sel, placeholder] of [
-      [handoverSelect, 'Select Next Duty Engineer...'],
-      [modalHandoverSelect, 'Select incoming Duty Engineer...'],
+      [handoverSelect, 'No next-shift engineer assigned'],
+      [modalHandoverSelect, 'No next-shift engineer assigned'],
     ]) {
       if (!sel) continue;
-      sel.innerHTML = `<option value="">${placeholder}</option>`;
-      eligible.forEach((u) => {
-        const opt = document.createElement('option');
-        opt.value = u.id;
-        opt.textContent = `${u.name} (@${u.username})`;
-        sel.appendChild(opt);
-      });
+      if (eligible.length === 0) {
+        sel.innerHTML = `<option value="">${placeholder}</option>`;
+      } else {
+        sel.innerHTML = '';
+        eligible.forEach((u) => {
+          const opt = document.createElement('option');
+          opt.value = u.id;
+          opt.textContent = `${u.name} (@${u.username})`;
+          sel.appendChild(opt);
+        });
+        sel.value = eligible[0].id;
+      }
     }
+    if (latestStatus) applyStatus(latestStatus);
   } catch (_) { }
 }
 
@@ -2637,7 +2877,7 @@ async function loadWeeklyShifts() {
         : '24/7 duty roster. Click "Edit Roster" to reassign a shift when a duty engineer is unavailable.';
     } else {
       titleEl.textContent = 'Weekly Shift Roster';
-      subEl.textContent = '24/7 team monitoring roster. Your shifts are highlighted; 10-minute handover overlaps occur before each shift ends.';
+      subEl.textContent = '24/7 team monitoring roster. Your shifts are highlighted; 5-minute handover windows occur at 11:55–12:00, 19:55–20:00, and 03:55–04:00 IST.';
     }
   }
 
@@ -2712,14 +2952,13 @@ document.getElementById('schedAutoRotateBtn')?.addEventListener('click', async (
         startTime: slot.startTime,
         endTime: slot.endTime,
         userId: eng.id,
-        reason: 'Auto-rotated',
       });
       engIdx++;
     }
   }
 
   try {
-    const res = await apiRequest('/api/roster/batch', 'POST', { weekStart, assignments, scope: 'week' });
+    const res = await apiRequest('/api/roster/batch', 'POST', { weekStart, assignments, scope: 'week', isReassignment: false });
     showScheduleToast('✓ Week auto-rotated');
     if (res.roster) renderRosterTable(res.roster);
     else loadWeeklyShifts();
@@ -2745,13 +2984,12 @@ document.getElementById('schedClearAllBtn')?.addEventListener('click', async () 
         startTime: slot.startTime,
         endTime: slot.endTime,
         userId: null,
-        reason: 'Cleared for week',
       });
     }
   }
 
   try {
-    const res = await apiRequest('/api/roster/batch', 'POST', { weekStart, assignments, scope: 'week' });
+    const res = await apiRequest('/api/roster/batch', 'POST', { weekStart, assignments, scope: 'week', isReassignment: false });
     showScheduleToast('✓ Week cleared');
     if (res.roster) renderRosterTable(res.roster);
     else loadWeeklyShifts();
