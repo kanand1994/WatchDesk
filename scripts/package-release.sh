@@ -23,8 +23,8 @@ mkdir -p "${STAGE_DIR}"
 
 echo "${VERSION}" > "${STAGE_DIR}/VERSION"
 cp -f index.js package.json package-lock.json .env.example README.md "${STAGE_DIR}/"
-cp -f deploy/install.sh deploy/uninstall.sh deploy/watch-desk.service deploy/nginx-watch-desk.conf.template "${STAGE_DIR}/"
-chmod 755 "${STAGE_DIR}/install.sh" "${STAGE_DIR}/uninstall.sh"
+cp -f deploy/install.sh deploy/uninstall.sh deploy/patch.sh deploy/watch-desk.service deploy/nginx-watch-desk.conf.template "${STAGE_DIR}/"
+chmod 755 "${STAGE_DIR}/install.sh" "${STAGE_DIR}/uninstall.sh" "${STAGE_DIR}/patch.sh"
 
 for dir in src public sounds scripts; do
   cp -r "${dir}" "${STAGE_DIR}/${dir}"
