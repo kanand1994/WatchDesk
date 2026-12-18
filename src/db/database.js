@@ -323,6 +323,22 @@ class AutomationDb {
         updated_at TEXT NOT NULL,
         UNIQUE(shift_date, start_time)
       );
+
+      CREATE TABLE IF NOT EXISTS portal_incidents (
+        portal_email TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        incident_name TEXT,
+        state TEXT,
+        created_ms INTEGER,
+        recent_ms INTEGER,
+        first_detected_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL,
+        oncall_alerted INTEGER NOT NULL DEFAULT 0,
+        resolved_at TEXT,
+        resolved_alerted INTEGER NOT NULL DEFAULT 0,
+        missing_scans INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (portal_email, event_id)
+      );
     `);
 
     // Graceful column migrations for existing databases
@@ -884,14 +900,133 @@ class AutomationDb {
 
   pruneOldRecords(retentionHours = 24) {
     const cutoff = new Date(Date.now() - retentionHours * 3600000).toISOString();
+    const resolvedCutoff = new Date(Date.now() - 7 * 24 * 3600000).toISOString();
     const audits = this.db.prepare('DELETE FROM audit_logs WHERE timestamp < ?').run(cutoff);
     const shifts = this.db.prepare(
       "DELETE FROM shift_executions WHERE status NOT IN ('RUNNING', 'HANDOVER_PENDING') AND COALESCE(ended_at, started_at) < ?"
     ).run(cutoff);
+    try {
+      this.db.prepare(
+        'DELETE FROM portal_incidents WHERE resolved_at IS NOT NULL AND resolved_alerted = 1 AND resolved_at < ?'
+      ).run(resolvedCutoff);
+    } catch (_) {}
     return {
       deletedAudits: Number(audits.changes || 0),
       deletedExecutions: Number(shifts.changes || 0),
     };
+  }
+
+  getPortalIncident(portalEmail, eventId) {
+    const cleanEmail = normalizeEmail(portalEmail);
+    const cleanId = String(eventId || '').trim();
+    if (!cleanEmail || !cleanId) return null;
+    const rows = this.db.prepare(
+      'SELECT * FROM portal_incidents WHERE portal_email = ? AND event_id = ? LIMIT 1'
+    ).all(cleanEmail, cleanId);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  getUnresolvedPortalIncidents(portalEmail = null) {
+    if (portalEmail) {
+      return this.db.prepare(
+        'SELECT * FROM portal_incidents WHERE portal_email = ? AND resolved_at IS NULL ORDER BY first_detected_at ASC'
+      ).all(normalizeEmail(portalEmail));
+    }
+    return this.db.prepare(
+      'SELECT * FROM portal_incidents WHERE resolved_at IS NULL ORDER BY first_detected_at ASC'
+    ).all();
+  }
+
+  getPendingResolvedPortalIncidents(portalEmail, maxAgeMs = 30 * 60 * 1000, nowMs = Date.now()) {
+    const cleanEmail = normalizeEmail(portalEmail);
+    if (!cleanEmail) return [];
+    const rows = this.db.prepare(
+      'SELECT * FROM portal_incidents WHERE portal_email = ? AND resolved_at IS NOT NULL AND resolved_alerted = 0 ORDER BY resolved_at ASC'
+    ).all(cleanEmail);
+    const cutoff = nowMs - maxAgeMs;
+    return rows.filter((r) => {
+      const ts = Date.parse(r.resolved_at);
+      return Number.isFinite(ts) && ts >= cutoff;
+    });
+  }
+
+  upsertActivePortalIncident({ portalEmail, eventId, name = '', state = '', createdMs = null, recentMs = null, nowIso = new Date().toISOString() }) {
+    const cleanEmail = normalizeEmail(portalEmail);
+    const cleanId = String(eventId || '').trim();
+    if (!cleanEmail || !cleanId) return;
+    this.db.prepare(`
+      INSERT INTO portal_incidents (portal_email, event_id, incident_name, state, created_ms, recent_ms, first_detected_at, last_seen_at, oncall_alerted, resolved_at, resolved_alerted, missing_scans)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, 0)
+      ON CONFLICT(portal_email, event_id) DO UPDATE SET
+        incident_name = COALESCE(NULLIF(excluded.incident_name, ''), portal_incidents.incident_name),
+        state = excluded.state,
+        created_ms = COALESCE(portal_incidents.created_ms, excluded.created_ms),
+        recent_ms = COALESCE(excluded.recent_ms, portal_incidents.recent_ms),
+        last_seen_at = excluded.last_seen_at,
+        resolved_at = NULL,
+        resolved_alerted = 0,
+        missing_scans = 0
+    `).run(cleanEmail, cleanId, String(name || ''), String(state || ''), createdMs || null, recentMs || null, nowIso, nowIso);
+  }
+
+  markPortalIncidentOncallAlerted(portalEmail, eventId) {
+    const cleanEmail = normalizeEmail(portalEmail);
+    const cleanId = String(eventId || '').trim();
+    if (!cleanEmail || !cleanId) return;
+    this.db.prepare(
+      'UPDATE portal_incidents SET oncall_alerted = 1 WHERE portal_email = ? AND event_id = ?'
+    ).run(cleanEmail, cleanId);
+  }
+
+  markPortalIncidentResolved({ portalEmail, eventId, name = '', state = 'RESOLVED', createdMs = null, recentMs = null, nowIso = new Date().toISOString(), resolvedAlerted = false }) {
+    const cleanEmail = normalizeEmail(portalEmail);
+    const cleanId = String(eventId || '').trim();
+    if (!cleanEmail || !cleanId) return;
+    const alertedInt = resolvedAlerted ? 1 : 0;
+    this.db.prepare(`
+      INSERT INTO portal_incidents (portal_email, event_id, incident_name, state, created_ms, recent_ms, first_detected_at, last_seen_at, oncall_alerted, resolved_at, resolved_alerted, missing_scans)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0)
+      ON CONFLICT(portal_email, event_id) DO UPDATE SET
+        incident_name = COALESCE(NULLIF(excluded.incident_name, ''), portal_incidents.incident_name),
+        state = excluded.state,
+        recent_ms = COALESCE(excluded.recent_ms, portal_incidents.recent_ms),
+        last_seen_at = excluded.last_seen_at,
+        resolved_at = COALESCE(portal_incidents.resolved_at, excluded.resolved_at),
+        resolved_alerted = MAX(portal_incidents.resolved_alerted, excluded.resolved_alerted),
+        missing_scans = 0
+    `).run(cleanEmail, cleanId, String(name || ''), String(state || 'RESOLVED'), createdMs || null, recentMs || null, nowIso, nowIso, nowIso, alertedInt);
+  }
+
+  markPortalIncidentsResolvedAlerted(portalEmail, eventIds = []) {
+    const cleanEmail = normalizeEmail(portalEmail);
+    if (!cleanEmail || !Array.isArray(eventIds) || eventIds.length === 0) return;
+    const stmt = this.db.prepare(
+      'UPDATE portal_incidents SET resolved_alerted = 1 WHERE portal_email = ? AND event_id = ?'
+    );
+    for (const id of eventIds) {
+      if (id) stmt.run(cleanEmail, String(id));
+    }
+  }
+
+  recordPortalIncidentMissingScan(portalEmail, eventId, { nowIso = new Date().toISOString(), staleAfterScans = 2 } = {}) {
+    const cleanEmail = normalizeEmail(portalEmail);
+    const cleanId = String(eventId || '').trim();
+    if (!cleanEmail || !cleanId) return false;
+    const existing = this.getPortalIncident(cleanEmail, cleanId);
+    if (!existing || existing.resolved_at) return false;
+    const nextMissing = Number(existing.missing_scans || 0) + 1;
+    if (nextMissing >= staleAfterScans) {
+      this.db.prepare(`
+        UPDATE portal_incidents
+        SET missing_scans = ?, resolved_at = ?, resolved_alerted = 1, state = COALESCE(NULLIF(state, ''), 'GONE')
+        WHERE portal_email = ? AND event_id = ?
+      `).run(nextMissing, nowIso, cleanEmail, cleanId);
+      return true;
+    }
+    this.db.prepare(
+      'UPDATE portal_incidents SET missing_scans = ? WHERE portal_email = ? AND event_id = ?'
+    ).run(nextMissing, cleanEmail, cleanId);
+    return false;
   }
 
   _migrateLegacySettingsToClients(map, defaults) {

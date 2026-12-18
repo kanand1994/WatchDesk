@@ -11,7 +11,11 @@ const { closeBrowser, setActiveSessionUser } = require('../browserSession');
 const { isInternetAvailable } = require('../networkMonitor');
 const broadcaster = require('./broadcaster');
 const { getSettings, getClientById, normalizeClientSelection } = require('../config');
-const { getDb } = require('../db/database');
+const { getDb, getIstDateString } = require('../db/database');
+
+function isResolvedPortalState(state) {
+  return String(state || '').trim().toUpperCase() === 'RESOLVED';
+}
 
 function getDefaultEmailInterval() {
   return getClientById('mt')?.config?.emailCheckIntervalMinutes || 2;
@@ -93,8 +97,33 @@ class AutomationWorker {
     };
     this.activeRunPromise = null;
     this.abortController = null;
+    this.dbOverride = null;
     this._sleepTimer = null;
     this._sleepResolve = null;
+  }
+
+  _getDb() {
+    return this.dbOverride || getDb();
+  }
+
+  _syncActivePortalIncidentsToBroadcaster() {
+    try {
+      const targetEmails = this._getPortalTargets().map((t) => t.portalEmail.toLowerCase());
+      const rows = this._getDb().getUnresolvedPortalIncidents();
+      const filtered = targetEmails.length > 0
+        ? rows.filter((r) => targetEmails.includes(String(r.portal_email || '').toLowerCase()))
+        : rows;
+      broadcaster.updateStatus({
+        activePortalIncidents: filtered.map((r) => ({
+          portalEmail: r.portal_email,
+          eventId: r.event_id,
+          name: r.incident_name || 'Security Incident',
+          state: r.state || 'OPEN',
+          firstDetectedAt: r.first_detected_at,
+          lastSeenAt: r.last_seen_at,
+        })),
+      });
+    } catch (_) {}
   }
 
   _createAbortController() {
@@ -215,14 +244,20 @@ class AutomationWorker {
   async triggerAlarm(reason, options = {}) {
     if (this.abortController?.signal?.aborted) return;
     this.state.alarmCount += 1;
+    const alarmType = options.alarmType === 'resolved' ? 'resolved' : 'incident';
+    const broadcastSeq = typeof broadcaster.getStatus === 'function' ? (broadcaster.getStatus().alarmSequence || 0) : 0;
+    const nextSeq = Math.max(this.state.alarmSequence || 0, broadcastSeq) + 1;
+    this.state.alarmSequence = nextSeq;
     const userId = options.userId || (this.state.dutyEngineer ? this.state.dutyEngineer.id : undefined);
     broadcaster.updateStatus({
       alarmActive: true,
+      alarmType,
+      alarmSequence: nextSeq,
       alarmReason: reason,
       alarmTargetUserId: userId || null,
       alarmCount: this.state.alarmCount,
     });
-    return triggerFullAlarm(reason, { ...options, userId });
+    return triggerFullAlarm(reason, { ...options, userId, alarmType });
   }
 
   _getMonitoredMailboxes() {
@@ -230,16 +265,28 @@ class AutomationWorker {
   }
 
   _getPortalTargets() {
+    const db = this._getDb();
+    const todayIst = getIstDateString();
+    let unresolvedRows = [];
+    try { unresolvedRows = db.getUnresolvedPortalIncidents(); } catch (_) {}
+
     const seen = new Set();
     const out = [];
     for (const c of this.selection.clients || []) {
       const email = c.config?.portalLoginEmail;
       if (!email || seen.has(email)) continue;
       seen.add(email);
+      const lowerEmail = email.toLowerCase();
+      const hasPriorDayUnresolved = unresolvedRows.some((r) => {
+        if (String(r.portal_email || '').toLowerCase() !== lowerEmail) return false;
+        const refMs = Number(r.created_ms) || Date.parse(r.first_detected_at) || Date.now();
+        return getIstDateString(refMs) < todayIst;
+      });
       out.push({
         portalEmail: email,
         portalUrl: c.config.portalUrl,
         incidentViewerUrl: c.config.incidentViewerUrl,
+        includeYesterday: hasPriorDayUnresolved,
       });
     }
     return out;
@@ -383,6 +430,214 @@ class AutomationWorker {
     }
   }
 
+  /**
+   * Reconciles portal scan results against persistent `portal_incidents` tracking:
+   * - Rings incident buzzer on initial detection AND repeats every 5-min check until RESOLVED
+   * - Fires Grafana Cloud OnCall phone alert ONCE per incident (on initial detection only)
+   * - Rings a distinct Resolved buzzer strictly ONCE when an Event ID is RESOLVED
+   */
+  async processPortalScanResults(scanResults = [], nowMs = Date.now()) {
+    const db = this._getDb();
+    const nowIso = new Date(nowMs).toISOString();
+    const failedPortals = [];
+    const activeIncidentAlerts = [];
+    const resolvedAlerts = [];
+    const resolvedToMarkAlerted = new Map(); // portalEmail -> string[]
+    const phoneTriggers = []; // { portalEmail, eventId }
+    let needsPhoneAlert = false;
+
+    for (const item of scanResults) {
+      if (!item.ok) {
+        failedPortals.push(`${item.portalEmail}: ${item.error?.message || 'Portal check failed'}`);
+        continue;
+      }
+      const portalEmail = String(item.portalEmail || '').trim().toLowerCase();
+      const res = item.result || {};
+      const recentItems = Array.isArray(res.incidentItems) ? res.incidentItems : [];
+      const allTable = Array.isArray(res.allTableIncidents)
+        ? res.allTableIncidents
+        : recentItems.filter((i) => i.isTableRow !== false && !String(i.id || '').startsWith('timeline:'));
+      const allById = new Map(allTable.map((i) => [i.id, i]));
+      const handledIds = new Set();
+
+      // 1. Process items matching the current lookback window
+      for (const inc of recentItems) {
+        this.recordPortalIncident(portalEmail, inc);
+
+        // Timeline-only markers lack an Event ID and Incident State -> keep one-shot behavior
+        if (inc.isTableRow === false || String(inc.id || '').startsWith('timeline:')) {
+          const occTs = inc.recentMs || inc.createdMs || inc.epochMs || 0;
+          const alertKey = `${portalEmail}|${inc.id}|${Math.floor(occTs / 60000)}`;
+          if (!this.alertedPortalEvents.has(alertKey)) {
+            this.alertedPortalEvents.add(alertKey);
+            activeIncidentAlerts.push(`[${portalEmail}] ${inc.summary}`);
+            needsPhoneAlert = true;
+          }
+          continue;
+        }
+
+        const eventId = String(inc.id || '').trim();
+        if (!eventId) continue;
+        handledIds.add(eventId);
+
+        const resolvedNow = isResolvedPortalState(inc.state);
+        const existing = db.getPortalIncident(portalEmail, eventId);
+        const createdMs = inc.createdMs || inc.epochMs || nowMs;
+        const recentMs = inc.recentMs || inc.epochMs || nowMs;
+
+        if (!existing) {
+          if (resolvedNow) {
+            db.markPortalIncidentResolved({
+              portalEmail,
+              eventId,
+              name: inc.name,
+              state: inc.state,
+              createdMs,
+              recentMs,
+              nowIso,
+              resolvedAlerted: false,
+            });
+          } else {
+            db.upsertActivePortalIncident({
+              portalEmail,
+              eventId,
+              name: inc.name,
+              state: inc.state,
+              createdMs,
+              recentMs,
+              nowIso,
+            });
+            activeIncidentAlerts.push(`[${portalEmail}] ${inc.summary}`);
+            phoneTriggers.push({ portalEmail, eventId });
+            needsPhoneAlert = true;
+          }
+        } else if (!existing.resolved_at) {
+          if (resolvedNow) {
+            db.markPortalIncidentResolved({
+              portalEmail,
+              eventId,
+              name: inc.name,
+              state: inc.state,
+              createdMs,
+              recentMs,
+              nowIso,
+              resolvedAlerted: false,
+            });
+          } else {
+            db.upsertActivePortalIncident({
+              portalEmail,
+              eventId,
+              name: inc.name,
+              state: inc.state,
+              createdMs,
+              recentMs,
+              nowIso,
+            });
+            activeIncidentAlerts.push(`[${portalEmail}] ${inc.summary}`);
+            if (!existing.oncall_alerted) {
+              phoneTriggers.push({ portalEmail, eventId });
+              needsPhoneAlert = true;
+            }
+          }
+        } else if (!resolvedNow) {
+          // Incident reverted from RESOLVED back to active
+          db.upsertActivePortalIncident({
+            portalEmail,
+            eventId,
+            name: inc.name,
+            state: inc.state,
+            createdMs,
+            recentMs,
+            nowIso,
+          });
+          activeIncidentAlerts.push(`[${portalEmail}] ${inc.summary}`);
+          if (!existing.oncall_alerted) {
+            phoneTriggers.push({ portalEmail, eventId });
+            needsPhoneAlert = true;
+          }
+        }
+      }
+
+      // 2. Check all previously tracked unresolved Event IDs across full table (even >5 min old)
+      const unresolvedRows = db.getUnresolvedPortalIncidents(portalEmail);
+      for (const row of unresolvedRows) {
+        if (handledIds.has(row.event_id)) continue;
+        const tableRow = allById.get(row.event_id);
+        if (tableRow) {
+          if (isResolvedPortalState(tableRow.state)) {
+            db.markPortalIncidentResolved({
+              portalEmail,
+              eventId: row.event_id,
+              name: tableRow.name,
+              state: tableRow.state,
+              createdMs: tableRow.createdMs,
+              recentMs: tableRow.recentMs,
+              nowIso,
+              resolvedAlerted: false,
+            });
+          } else {
+            db.upsertActivePortalIncident({
+              portalEmail,
+              eventId: row.event_id,
+              name: tableRow.name,
+              state: tableRow.state,
+              createdMs: tableRow.createdMs,
+              recentMs: tableRow.recentMs,
+              nowIso,
+            });
+            activeIncidentAlerts.push(
+              `[${portalEmail}] ${tableRow.summary || `${row.incident_name || 'Incident'} (${row.event_id}) [${tableRow.state || 'OPEN'}]`}`
+            );
+            if (!row.oncall_alerted) {
+              phoneTriggers.push({ portalEmail, eventId: row.event_id });
+              needsPhoneAlert = true;
+            }
+          }
+        } else {
+          db.recordPortalIncidentMissingScan(portalEmail, row.event_id, { nowIso, staleAfterScans: 2 });
+        }
+      }
+
+      // 3. Collect any resolved Event IDs awaiting their single resolved notification
+      const pendingResolved = db.getPendingResolvedPortalIncidents(portalEmail, 30 * 60 * 1000, nowMs);
+      for (const r of pendingResolved) {
+        if (!resolvedToMarkAlerted.has(portalEmail)) {
+          resolvedToMarkAlerted.set(portalEmail, []);
+        }
+        resolvedToMarkAlerted.get(portalEmail).push(r.event_id);
+        resolvedAlerts.push(`[${portalEmail}] ${r.incident_name || 'Incident'} (${r.event_id}) — RESOLVED`);
+      }
+    }
+
+    this._syncActivePortalIncidentsToBroadcaster();
+
+    if (activeIncidentAlerts.length > 0) {
+      const incidentList = activeIncidentAlerts.slice(0, 4).join(' | ');
+      const resolvedSuffix = resolvedAlerts.length > 0
+        ? ` | Recently resolved: ${resolvedAlerts.slice(0, 2).join(', ')}`
+        : '';
+      for (const pt of phoneTriggers) {
+        db.markPortalIncidentOncallAlerted(pt.portalEmail, pt.eventId);
+      }
+      await this.triggerAlarm(`INCIDENT FOUND ON PORTAL! Details: ${incidentList}${resolvedSuffix}`, {
+        alarmType: 'incident',
+        skipPhoneAlert: !needsPhoneAlert,
+      });
+    } else if (resolvedAlerts.length > 0) {
+      // Mark resolved_alerted = 1 right when triggering so subsequent checks never re-ring for these Event IDs
+      for (const [portalEmail, eventIds] of resolvedToMarkAlerted.entries()) {
+        db.markPortalIncidentsResolvedAlerted(portalEmail, eventIds);
+      }
+      const resolvedList = resolvedAlerts.slice(0, 4).join(' | ');
+      await this.triggerAlarm(`INCIDENT RESOLVED ON PORTAL: ${resolvedList}`, {
+        alarmType: 'resolved',
+        skipPhoneAlert: true,
+      });
+    }
+
+    return { failedPortals, activeIncidentAlerts, resolvedAlerts };
+  }
+
   async runPortalCheck(myRunId = this.runId) {
     if (!this.running || this.runId !== myRunId) return false;
     const portalTargets = this._getPortalTargets();
@@ -415,34 +670,7 @@ class AutomationWorker {
         portalCheckCount: this.state.portalCheckCount,
       });
 
-      const failedPortals = [];
-      const newIncidentAlerts = [];
-
-      for (const item of scanResults) {
-        if (!item.ok) {
-          failedPortals.push(`${item.portalEmail}: ${item.error?.message || 'Portal check failed'}`);
-          continue;
-        }
-        const res = item.result;
-        if (res.hasIncident) {
-          for (const inc of res.incidentItems || []) {
-            this.recordPortalIncident(item.portalEmail, inc);
-            const occTs = inc.recentMs || inc.createdMs || inc.epochMs || 0;
-            const alertKey = `${item.portalEmail}|${inc.id}|${Math.floor(occTs / 60000)}`;
-            if (!this.alertedPortalEvents.has(alertKey)) {
-              this.alertedPortalEvents.add(alertKey);
-              newIncidentAlerts.push(`[${item.portalEmail}] ${inc.summary}`);
-            } else {
-              logger.info(`Suppressing duplicate buzzer for portal Event ID ${inc.id} (${item.portalEmail}).`);
-            }
-          }
-        }
-      }
-
-      if (newIncidentAlerts.length > 0) {
-        const incidentList = newIncidentAlerts.slice(0, 4).join(' | ');
-        await this.triggerAlarm(`INCIDENT FOUND ON PORTAL! Details: ${incidentList}`);
-      }
+      const { failedPortals } = await this.processPortalScanResults(scanResults);
 
       if (failedPortals.length > 0) {
         const errDetail = failedPortals.join(' | ');
@@ -596,6 +824,7 @@ class AutomationWorker {
     this.state.lastEmailSlotKey = getEmailSlotKey(new Date(), emailInterval);
     this.state.lastPortalSlotKey = getPortalSlotKey(new Date(), portalInterval);
     this.state.lastHourlyReportKey = getHourKey(new Date());
+    this._syncActivePortalIncidentsToBroadcaster();
 
     const monitoredList = this._getMonitoredMailboxes();
     const portalList = this._getPortalTargets().map((t) => t.portalEmail);

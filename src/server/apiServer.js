@@ -703,7 +703,7 @@ const server = http.createServer(async (req, res) => {
 
       stopAlarm();
       resolvePhoneAlarms(user.name).catch(() => { });
-      broadcaster.updateStatus({ alarmActive: false, alarmReason: null, alarmTargetUserId: null });
+      broadcaster.updateStatus({ alarmActive: false, alarmType: null, alarmReason: null, alarmTargetUserId: null });
       db.logAudit(user.id, 'ALARM_STOPPED', `Alarm manually acknowledged by ${user.name}`);
       return sendJson(res, 200, { success: true, message: 'Alarm silenced and Grafana Cloud OnCall alert resolved' });
     }

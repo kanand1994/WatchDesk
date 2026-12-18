@@ -313,6 +313,8 @@ function handleLogout() {
   isRosterEditMode = false;
   currentRosterData = null;
   activeEditingSlot = null;
+  lastAcknowledgedAlarmSequence = 0;
+  currentPlayingAlarmType = null;
   cachedActiveEngineers = [];
   cachedUsersById.clear();
   framesByTarget.clear();
@@ -648,6 +650,8 @@ let alarmBufferLoading = false;
 let alarmBufferSource = null;
 let fallbackSirenTimer = null;
 let activeAudioWatchdog = null;
+let currentPlayingAlarmType = null;
+let lastAcknowledgedAlarmSequence = 0;
 
 function ensureAudioGraph() {
   const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -665,8 +669,8 @@ function ensureAudioGraph() {
       .then((buf) => audioCtx.decodeAudioData(buf))
       .then((decoded) => {
         decodedAlarmBuffer = decoded;
-        // If alarm is currently ringing via oscillator fallback, seamlessly upgrade to alarm.wav buffer
-        if (isAudioPlaying && !alarmBufferSource && audioCtx?.state === 'running') {
+        // If emergency alarm is currently ringing via oscillator fallback, seamlessly upgrade to alarm.wav buffer
+        if (isAudioPlaying && currentPlayingAlarmType !== 'resolved' && !alarmBufferSource && audioCtx?.state === 'running') {
           startBufferLoopPlayback();
         }
       })
@@ -748,8 +752,55 @@ function startOscillatorSiren() {
   const vol = getMyAlarmVolume();
   playOscillatorTone(vol, 900);
   fallbackSirenTimer = setInterval(() => {
-    if (isAudioPlaying) playOscillatorTone(getMyAlarmVolume(), 900);
+    if (isAudioPlaying && currentPlayingAlarmType !== 'resolved') playOscillatorTone(getMyAlarmVolume(), 900);
   }, 1150);
+}
+
+function playResolvedChimeOnce(vol) {
+  if (!ensureAudioGraph() || !audioCtx) return false;
+  try {
+    const now = audioCtx.currentTime;
+    const notes = [523.25, 659.25, 783.99]; // C5 -> E5 -> G5 bright resolution chord
+    const peakGain = Math.max(0.08, (vol / 100) * 0.45);
+    notes.forEach((freq, idx) => {
+      const startAt = now + idx * 0.16;
+      const gain = audioCtx.createGain();
+      gain.gain.setValueAtTime(0.001, startAt);
+      gain.gain.exponentialRampToValueAtTime(peakGain, startAt + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.001, startAt + 0.55);
+      gain.connect(audioCtx.destination);
+
+      const osc = audioCtx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, startAt);
+      osc.connect(gain);
+      osc.start(startAt);
+      osc.stop(startAt + 0.58);
+    });
+    return audioCtx.state === 'running';
+  } catch (_) {
+    return false;
+  }
+}
+
+function startResolvedChimeLoop() {
+  stopFallbackSiren();
+  if (alarmAudio) {
+    alarmAudio.pause();
+    try { alarmAudio.currentTime = 0; } catch (_) {}
+  }
+  const running = playResolvedChimeOnce(getMyAlarmVolume());
+  const unlockBtn = document.getElementById('alarmAudioUnlockBtn');
+  if (running) {
+    unlockBtn?.classList.add('hidden');
+  } else {
+    unlockBtn?.classList.remove('hidden');
+  }
+  fallbackSirenTimer = setInterval(() => {
+    if (isAudioPlaying && currentPlayingAlarmType === 'resolved') {
+      playResolvedChimeOnce(getMyAlarmVolume());
+    }
+  }, 2200);
 }
 
 function setAudioButtonUI(armed, vol = getMyAlarmVolume()) {
@@ -806,8 +857,12 @@ function primeAudioFromGesture({ preview = false } = {}) {
         isAudioUnlocked = true;
         isSoundArmed = true;
         setAudioButtonUI(true, vol);
-        if (isAudioPlaying && !alarmBufferSource) {
-          if (!startBufferLoopPlayback()) startOscillatorSiren();
+        if (isAudioPlaying) {
+          if (currentPlayingAlarmType === 'resolved') {
+            startResolvedChimeLoop();
+          } else if (!alarmBufferSource) {
+            if (!startBufferLoopPlayback()) startOscillatorSiren();
+          }
         }
       }
     });
@@ -904,7 +959,11 @@ document.getElementById('enableAudioBtn')?.addEventListener('click', () => {
 document.getElementById('alarmAudioUnlockBtn')?.addEventListener('click', () => {
   primeAudioFromGesture({ preview: false });
   if (isAudioPlaying) {
-    if (!startBufferLoopPlayback()) startOscillatorSiren();
+    if (currentPlayingAlarmType === 'resolved') {
+      startResolvedChimeLoop();
+    } else if (!startBufferLoopPlayback()) {
+      startOscillatorSiren();
+    }
   }
 });
 
@@ -923,22 +982,32 @@ function isAlarmTargetEngineer() {
   return false;
 }
 
-function playBuzzer() {
+function playBuzzer(alarmType = 'incident') {
   if (!isAlarmTargetEngineer() && !clientDisconnectActive) return;
+  const targetType = alarmType === 'resolved' ? 'resolved' : 'incident';
   const vol = getMyAlarmVolume();
   ensureAudioGraph();
 
   if (isAudioPlaying) {
-    if (alarmAudio) alarmAudio.volume = vol / 100;
-    if (alarmGainNode && audioCtx) {
-      try { alarmGainNode.gain.setValueAtTime(vol / 100, audioCtx.currentTime); } catch (_) {}
+    if (currentPlayingAlarmType === targetType) {
+      if (alarmAudio) alarmAudio.volume = vol / 100;
+      if (alarmGainNode && audioCtx) {
+        try { alarmGainNode.gain.setValueAtTime(vol / 100, audioCtx.currentTime); } catch (_) {}
+      }
+      return;
     }
-    return;
+    stopBuzzer();
   }
 
   isAudioPlaying = true;
+  currentPlayingAlarmType = targetType;
   if (audioCtx && audioCtx.state === 'suspended') {
     audioCtx.resume().catch(() => {});
+  }
+
+  if (targetType === 'resolved') {
+    startResolvedChimeLoop();
+    return;
   }
 
   // Primary 1: Decoded Web Audio buffer loop (immune to Safari <audio> 206 stalls)
@@ -995,6 +1064,7 @@ function stopBuzzer() {
   }
   document.getElementById('alarmAudioUnlockBtn')?.classList.add('hidden');
   isAudioPlaying = false;
+  currentPlayingAlarmType = null;
 }
 
 // ── Client Laptop Disconnect Guard ───────────────────────────────────────────
@@ -1777,11 +1847,28 @@ function applyStatus(status) {
   }
 
   // Alarm Banner & Audio Buzzer (Strictly ONLY for active/target Duty Engineer, never Admin or unassigned engineers)
-  if (status.alarmActive && isAlarmTargetEngineer()) {
+  const alarmSeq = Number(status.alarmSequence || 0);
+  const ackedThisSequence = alarmSeq > 0 && alarmSeq === lastAcknowledgedAlarmSequence;
+  if (status.alarmActive && isAlarmTargetEngineer() && !ackedThisSequence) {
+    const alarmType = status.alarmType === 'resolved' ? 'resolved' : 'incident';
+    const titleEl = document.getElementById('alarmBannerTitle');
+    const silenceBtn = document.getElementById('silenceAlarmBtn');
+    alarmBanner?.classList.toggle('resolved-banner', alarmType === 'resolved');
+    if (titleEl) {
+      titleEl.textContent = alarmType === 'resolved'
+        ? 'INCIDENT RESOLVED ON PORTAL'
+        : 'EMERGENCY INCIDENT ALARM ACTIVE';
+    }
+    if (silenceBtn) {
+      silenceBtn.textContent = alarmType === 'resolved'
+        ? 'Acknowledge Resolution & Silence'
+        : 'Silence Alarm & Acknowledge';
+    }
     alarmBanner?.classList.remove('hidden');
     document.getElementById('alarmBannerReason').textContent = status.alarmReason || 'Active incident or critical failure detected!';
-    playBuzzer();
+    playBuzzer(alarmType);
   } else if (!clientDisconnectActive) {
+    alarmBanner?.classList.remove('resolved-banner');
     alarmBanner?.classList.add('hidden');
     stopBuzzer();
   }
@@ -2112,6 +2199,9 @@ document.getElementById('modalDeclineHandoverBtn')?.addEventListener('click', ha
 
 // Silence alarm button
 document.getElementById('silenceAlarmBtn')?.addEventListener('click', async () => {
+  if (latestStatus?.alarmSequence) {
+    lastAcknowledgedAlarmSequence = Number(latestStatus.alarmSequence);
+  }
   if (clientDisconnectActive) {
     clientDisconnectSilenced = true;
     stopBuzzer();
@@ -2122,6 +2212,8 @@ document.getElementById('silenceAlarmBtn')?.addEventListener('click', async () =
   }
   try {
     await apiRequest('/api/alarm/stop', 'POST');
+    document.getElementById('alarmBanner')?.classList.remove('resolved-banner');
+    document.getElementById('alarmBanner')?.classList.add('hidden');
     stopBuzzer();
   } catch (err) {
     if (!clientDisconnectActive) {

@@ -2376,3 +2376,166 @@ test('Teams message delivery verification catches stuck/failed messages and succ
     /stuck or unverified/i
   );
 });
+
+test('portal unresolved Event ID repeats alarm every 5m without duplicate OnCall, chimes once on RESOLVED, and never repeats', async () => {
+  const { parsePortalIncidents } = require('../src/portalChecker');
+  const { AutomationWorker } = require('../src/server/automationWorker');
+  const { AutomationDb } = require('../src/db/database');
+  const broadcaster = require('../src/server/broadcaster');
+
+  const tmpDbPath = path.join(os.tmpdir(), `portal_tracking_test_${Date.now()}_${Math.random().toString(16).slice(2)}.db`);
+  const testDb = new AutomationDb(tmpDbPath);
+
+  try {
+    // 1. parsePortalIncidents returns older rows in allTableIncidents while keeping 5-min cutoff on incidentItems
+    const baseMs = Date.UTC(2026, 11, 18, 8, 0, 0); // 13:30:00 IST on 18-Dec-2026
+    const parsedOld = parsePortalIncidents(
+      [
+        {
+          cells: [
+            'bc229e25-eaef-4377-81e9-29889db17b45',
+            'Remote worker enumeration',
+            'ACTIVE',
+            '18-Dec-2026 13:15:00',
+            '18-Dec-2026 13:16:00',
+          ],
+          rowText: 'bc229e25-eaef-4377-81e9-29889db17b45 | Remote worker enumeration | ACTIVE | 18-Dec-2026 13:15:00 | 18-Dec-2026 13:16:00',
+        },
+      ],
+      [],
+      baseMs - 5 * 60000,
+      baseMs
+    );
+    assert.equal(parsedOld.hasIncident, false);
+    assert.equal(parsedOld.incidentItems.length, 0);
+    assert.equal(parsedOld.allTableIncidents.length, 1);
+    assert.equal(parsedOld.allTableIncidents[0].id, 'bc229e25-eaef-4377-81e9-29889db17b45');
+    assert.equal(parsedOld.allTableIncidents[0].state, 'ACTIVE');
+
+    // 2. End-to-end AutomationWorker state machine across 5-minute checks + handover + resolution
+    const createWorker = () => {
+      const w = new AutomationWorker();
+      w.dbOverride = testDb;
+      w.clientIdByPortalEmail = new Map([['poc_mt@assertion.cloud', 'mt']]);
+      w.selection = {
+        clientIds: ['mt'],
+        clientNames: ['MT'],
+        clients: [{ id: 'mt', name: 'MT', supported: true, config: { portalLoginEmail: 'poc_mt@assertion.cloud' } }],
+      };
+      w.recordedCalls = [];
+      w.triggerAlarm = async (reason, options = {}) => {
+        w.recordedCalls.push({ reason, options });
+        const nextSeq = (broadcaster.getStatus().alarmSequence || 0) + 1;
+        broadcaster.updateStatus({
+          alarmActive: true,
+          alarmType: options.alarmType === 'resolved' ? 'resolved' : 'incident',
+          alarmSequence: nextSeq,
+          alarmReason: reason,
+        });
+      };
+      return w;
+    };
+
+    const workerA = createWorker();
+    const ev1 = 'aaaaaaaa-1111-2222-3333-444444444444';
+    const hourKey = `${new Date(baseMs).getFullYear()}-${new Date(baseMs).getMonth()}-${new Date(baseMs).getDate()}-${new Date(baseMs).getHours()}`;
+
+    // Check #1 (13:30 IST): ev1 newly detected as ACTIVE -> incident alarm WITH phone alert
+    const row1Active = {
+      id: ev1,
+      name: 'Remote worker enumeration',
+      state: 'ACTIVE',
+      createdMs: baseMs - 60000,
+      recentMs: baseMs - 60000,
+      epochMs: baseMs - 60000,
+      summary: `${ev1} | Remote worker enumeration | ACTIVE`,
+      isTableRow: true,
+    };
+    await workerA.processPortalScanResults([
+      { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: true, incidentItems: [row1Active], allTableIncidents: [row1Active] } },
+    ], baseMs);
+    assert.equal(workerA.recordedCalls.length, 1);
+    assert.equal(workerA.recordedCalls[0].options.alarmType, 'incident');
+    assert.equal(workerA.recordedCalls[0].options.skipPhoneAlert, false);
+    assert.equal(testDb.getPortalIncident('poc_mt@assertion.cloud', ev1).oncall_alerted, 1);
+    assert.equal(workerA.getHourIncidentCount(hourKey, 'mt'), 1);
+
+    // Engineer acknowledges alarm between checks
+    broadcaster.updateStatus({ alarmActive: false, alarmType: null });
+    const seqAfterCheck1 = broadcaster.getStatus().alarmSequence;
+
+    // Check #2 (13:35 IST): ev1 aged past 5m cutoff (not in incidentItems), still IN_PROGRESS in allTableIncidents
+    // Must re-ring browser buzzer with new alarmSequence, WITHOUT firing Grafana OnCall phone alert again
+    const row1StillOpen = { ...row1Active, state: 'IN_PROGRESS' };
+    await workerA.processPortalScanResults([
+      { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: false, incidentItems: [], allTableIncidents: [row1StillOpen] } },
+    ], baseMs + 5 * 60000);
+    assert.equal(workerA.recordedCalls.length, 2);
+    assert.equal(workerA.recordedCalls[1].options.alarmType, 'incident');
+    assert.equal(workerA.recordedCalls[1].options.skipPhoneAlert, true);
+    assert.ok(broadcaster.getStatus().alarmSequence > seqAfterCheck1);
+    assert.equal(workerA.getHourIncidentCount(hourKey, 'mt'), 1);
+
+    // Check #3 (after simulated handover / restart to workerB): ev1 becomes RESOLVED -> distinct resolved sound ONCE, no phone call
+    const workerB = createWorker();
+    const row1Resolved = { ...row1Active, state: 'Resolved', recentMs: baseMs + 9 * 60000 };
+    await workerB.processPortalScanResults([
+      { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: true, incidentItems: [row1Resolved], allTableIncidents: [row1Resolved] } },
+    ], baseMs + 10 * 60000);
+    assert.equal(workerB.recordedCalls.length, 1);
+    assert.equal(workerB.recordedCalls[0].options.alarmType, 'resolved');
+    assert.equal(workerB.recordedCalls[0].options.skipPhoneAlert, true);
+    assert.equal(testDb.getPortalIncident('poc_mt@assertion.cloud', ev1).resolved_alerted, 1);
+
+    // Check #4 (13:45 IST): ev1 is still RESOLVED in table (and even inside 5m window) -> MUST NOT re-ring resolved sound
+    await workerB.processPortalScanResults([
+      { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: true, incidentItems: [row1Resolved], allTableIncidents: [row1Resolved] } },
+    ], baseMs + 15 * 60000);
+    assert.equal(workerB.recordedCalls.length, 1);
+    assert.equal(testDb.getUnresolvedPortalIncidents('poc_mt@assertion.cloud').length, 0);
+
+    // Check #5: New ev2 created AND already RESOLVED within first 5m check -> chimes resolved ONCE, counts as 1 incident
+    const ev2 = 'bbbbbbbb-1111-2222-3333-555555555555';
+    const row2AutoResolved = {
+      id: ev2,
+      name: 'Fast auto-resolved anomaly',
+      state: 'RESOLVED',
+      createdMs: baseMs + 18 * 60000,
+      recentMs: baseMs + 19 * 60000,
+      epochMs: baseMs + 19 * 60000,
+      summary: `${ev2} | Fast auto-resolved anomaly | RESOLVED`,
+      isTableRow: true,
+    };
+    await workerB.processPortalScanResults([
+      { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: true, incidentItems: [row2AutoResolved], allTableIncidents: [row1Resolved, row2AutoResolved] } },
+    ], baseMs + 20 * 60000);
+    assert.equal(workerB.recordedCalls.length, 2);
+    assert.equal(workerB.recordedCalls[1].options.alarmType, 'resolved');
+    assert.equal(workerB.recordedCalls[1].options.skipPhoneAlert, true);
+    assert.equal(workerB.getHourIncidentCount(hourKey, 'mt'), 2);
+
+    // Check #6: Next check after ev2 auto-resolved -> MUST NOT ring resolved sound again
+    await workerB.processPortalScanResults([
+      { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: true, incidentItems: [row2AutoResolved], allTableIncidents: [row1Resolved, row2AutoResolved] } },
+    ], baseMs + 25 * 60000);
+    assert.equal(workerB.recordedCalls.length, 2);
+
+    // Check #7: Prior-day unresolved incident flips includeYesterday=true on portal target
+    const ev3 = 'cccccccc-1111-2222-3333-666666666666';
+    const oldMs = Date.now() - 26 * 3600000;
+    testDb.upsertActivePortalIncident({
+      portalEmail: 'poc_mt@assertion.cloud',
+      eventId: ev3,
+      name: 'Yesterday open alert',
+      state: 'OPEN',
+      createdMs: oldMs,
+      recentMs: oldMs,
+      nowIso: new Date(oldMs).toISOString(),
+    });
+    const targets = workerB._getPortalTargets();
+    assert.equal(targets[0].includeYesterday, true);
+  } finally {
+    testDb.close();
+    try { fs.rmSync(tmpDbPath, { force: true }); } catch (_) {}
+  }
+});

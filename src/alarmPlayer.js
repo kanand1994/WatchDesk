@@ -46,7 +46,14 @@ process.on('exit', () => { if (active) stopAlarm(); });
 /**
  * Returns dynamic voice speech messages tailored to the specific failure or incident.
  */
-function getSpeechMessagesForReason(reason = '') {
+function getSpeechMessagesForReason(reason = '', alarmType = 'incident') {
+  if (alarmType === 'resolved') {
+    return [
+      'NOTIFICATION! PORTAL INCIDENT RESOLVED! ACKNOWLEDGE ON DASHBOARD!',
+      'UPDATE! SECURITY INCIDENT STATE IS NOW RESOLVED!',
+    ];
+  }
+
   const lower = (reason || '').toLowerCase();
 
   if (lower.includes('internet')) {
@@ -114,7 +121,7 @@ async function playLaptopAlarm(reason = '', options = {}) {
   active = true;
   const alarmVolume = resolveDutyEngineerVolume(options);
   try { audio.setVolume(alarmVolume); } catch (error) { logger.error('Volume control failed: ' + error.message); }
-  const messages = getSpeechMessagesForReason(reason);
+  const messages = getSpeechMessagesForReason(reason, options.alarmType);
   let nextMessage = 0;
   function launch(speech) {
     if (current !== generation) return;
@@ -427,11 +434,11 @@ async function triggerFullAlarm(reason, options = {}) {
   logger.alarm(`ALARM TRIGGERED: ${reason}`);
   logger.alarm(`${'🚨'.repeat(20)}\n`);
 
-  // Fire both in parallel — don't await laptop (it runs in bg), do await OnCall delivery
-  await Promise.all([
-    playLaptopAlarm(reason, options),
-    sendPhoneAlarm(reason, options.title, options),
-  ]);
+  const tasks = [playLaptopAlarm(reason, options)];
+  if (!options.skipPhoneAlert) {
+    tasks.push(sendPhoneAlarm(reason, options.title, options));
+  }
+  await Promise.all(tasks);
 }
 
 module.exports = {

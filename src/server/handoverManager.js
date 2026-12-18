@@ -230,6 +230,7 @@ class HandoverManager {
       currentRosterEngineerId: currentSlot?.userId || null,
       nextRosterEngineerId: nextSlot?.userId || null,
       alarmActive: false,
+      alarmType: null,
       alarmReason: null,
       alarmTargetUserId: null,
     });
@@ -363,6 +364,7 @@ class HandoverManager {
       currentRosterEngineerId: newSlot?.userId || null,
       nextRosterEngineerId: upcomingSlot?.userId || null,
       alarmActive: false,
+      alarmType: null,
       alarmReason: null,
       alarmTargetUserId: null,
     });
@@ -403,13 +405,17 @@ class HandoverManager {
     logger.alarm(`🚨 ${reason}`);
     this.db.logAudit(currentSlot.userId, 'MISSED_SHIFT_START', reason);
 
-    const nextAlarmCount = (broadcaster.getStatus().alarmCount || 0) + 1;
+    const nextStatus = broadcaster.getStatus();
+    const nextAlarmCount = (nextStatus.alarmCount || 0) + 1;
+    const nextAlarmSeq = (nextStatus.alarmSequence || 0) + 1;
     broadcaster.updateStatus({
       state: 'IDLE',
       activeEngineer: null,
       currentRosterEngineerId: currentSlot.userId,
       nextRosterEngineerId: nextSlot?.userId || null,
       alarmActive: true,
+      alarmType: 'incident',
+      alarmSequence: nextAlarmSeq,
       alarmReason: reason,
       alarmTargetUserId: currentSlot.userId,
       alarmCount: nextAlarmCount,
@@ -694,6 +700,7 @@ class HandoverManager {
       currentRosterEngineerId: nextSlot.userId,
       nextRosterEngineerId: afterNextSlot?.userId || null,
       alarmActive: false,
+      alarmType: null,
       alarmReason: null,
       alarmTargetUserId: null,
     });
@@ -756,6 +763,7 @@ class HandoverManager {
       currentRosterEngineerId: snap.currentRosterEngineerId,
       nextRosterEngineerId: snap.nextRosterEngineerId,
       alarmActive: false,
+      alarmType: null,
       alarmReason: null,
       alarmTargetUserId: null,
     });

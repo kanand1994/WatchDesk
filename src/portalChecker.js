@@ -193,12 +193,34 @@ async function ensurePortalLoggedIn(page, portalEmailOverride = null, { signal =
   logger.success(`Successfully authenticated [${portalEmail}] into Assertion Cloud: ${page.url()}`);
 }
 
+function formatPortalDateIst(epochMs = Date.now()) {
+  return new Date(epochMs).toLocaleDateString('en-US', {
+    timeZone: 'Asia/Kolkata',
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+}
+
+function isIstMidnightRolloverWindow(nowMs = Date.now()) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date(nowMs));
+  const map = Object.fromEntries(parts.map((p) => [p.type, Number(p.value)]));
+  return map.hour === 0 && map.minute <= 10;
+}
+
 /**
  * Parses Incident Viewer table rows and timeline markers into deduplicated incident items.
- * Deduplicates Timeline markers against matching table rows within +/- 2 minutes.
+ * Returns cutoff-filtered `incidentItems` plus `allTableIncidents` across all visible rows
+ * so tracked unresolved Event IDs can be monitored until their state becomes RESOLVED.
  */
 function parsePortalIncidents(rows = [], timelineEntries = [], cutoffMs = 0, nowMs = Date.now()) {
   const itemById = new Map();
+  const allTableById = new Map();
   const rowTimestamps = [];
 
   for (const row of rows) {
@@ -223,20 +245,26 @@ function parsePortalIncidents(rows = [], timelineEntries = [], cutoffMs = 0, now
       }
     }
 
+    const name = cells[1] || 'Security Incident';
+    const state = cells[2] || '';
+
     if (parsedTimes.length > 0) {
+      const createdMs = parsedTimes[0];
+      const recentMs = parsedTimes[parsedTimes.length - 1];
+      const id = eventId || `row:${name.toLowerCase().slice(0, 60)}|${Math.floor(createdMs / 60000)}`;
+      const fullItem = { id, name, state, epochMs: recentMs, createdMs, recentMs, summary: rowText, isTableRow: true };
+      allTableById.set(id, fullItem);
+
       const recentTimes = parsedTimes.filter((ts) => ts >= cutoffMs);
       if (recentTimes.length === 0) continue;
       const epochMs = Math.max(...recentTimes);
-      const createdMs = parsedTimes[0];
-      const recentMs = parsedTimes[parsedTimes.length - 1];
-      const name = cells[1] || 'Security Incident';
-      const state = cells[2] || '';
-      const id = eventId || `row:${name.toLowerCase().slice(0, 60)}|${Math.floor(createdMs / 60000)}`;
-      itemById.set(id, { id, name, state, epochMs, createdMs, recentMs, summary: rowText });
+      itemById.set(id, { id, name, state, epochMs, createdMs, recentMs, summary: rowText, isTableRow: true });
     } else {
       // Fail-proof fallback if row has no parseable timestamp
       const id = eventId || `row:${rowText.toLowerCase().slice(0, 80)}`;
-      itemById.set(id, { id, name: cells[1] || 'Security Incident', state: cells[2] || '', epochMs: nowMs, createdMs: nowMs, recentMs: nowMs, summary: rowText });
+      const item = { id, name, state, epochMs: nowMs, createdMs: nowMs, recentMs: nowMs, summary: rowText, isTableRow: true };
+      allTableById.set(id, item);
+      itemById.set(id, item);
     }
   }
 
@@ -261,22 +289,25 @@ function parsePortalIncidents(rows = [], timelineEntries = [], cutoffMs = 0, now
         createdMs: epochMs,
         recentMs: epochMs,
         summary: `Timeline: ${tStr} GMT (IST: ${istStr})`,
+        isTableRow: false,
       });
     }
   }
 
   const incidentItems = [...itemById.values()];
+  const allTableIncidents = [...allTableById.values()];
   return {
     hasIncident: incidentItems.length > 0,
     incidents: incidentItems.map((i) => i.summary),
     incidentItems,
+    allTableIncidents,
   };
 }
 
 /**
  * Performs a single execution of the portal incident check in an isolated BrowserContext.
  */
-async function _executePortalIncidentCheck(lookback = 5, portalEmailOverride = null, { signal = null, portalUrl = null, incidentViewerUrl = null } = {}) {
+async function _executePortalIncidentCheck(lookback = 5, portalEmailOverride = null, { signal = null, portalUrl = null, incidentViewerUrl = null, includeYesterday = false } = {}) {
   if (signal?.aborted) {
     throw new Error('Portal check cancelled (shift stopped).');
   }
@@ -298,6 +329,7 @@ async function _executePortalIncidentCheck(lookback = 5, portalEmailOverride = n
   let hasIncident = false;
   let incidents = [];
   let incidentItems = [];
+  let allTableIncidents = [];
 
   try {
     // 1. Always ensure fresh login with OTP
@@ -323,34 +355,37 @@ async function _executePortalIncidentCheck(lookback = 5, portalEmailOverride = n
     await dateRangeBtn.click();
     await page.waitForTimeout(1000);
 
-    // 3. Select "Today" preset
-    logger.info(`[${portalEmail}] Selecting Today preset...`);
+    // 3. Select "Today" preset (or Yesterday -> Today when tracking unresolved prior-day incidents / midnight)
+    const spanYesterday = Boolean(includeYesterday || isIstMidnightRolloverWindow(now));
+    const todayFormatted = formatPortalDateIst(now);
+    const yesterdayFormatted = formatPortalDateIst(now - 24 * 3600000);
+
+    logger.info(`[${portalEmail}] Selecting ${spanYesterday ? `Yesterday..Today (${yesterdayFormatted} -> ${todayFormatted})` : 'Today'} date range...`);
     const todayBtn = page.locator('button:has-text("Today"), span:has-text("Today"), .rdrStaticRange:has-text("Today")').first();
     if (await todayBtn.isVisible({ timeout: 5000 }).catch(() => false)) {
       await todayBtn.click();
       await page.waitForTimeout(1000);
     }
 
-    const todayFormatted = new Date().toLocaleDateString('en-US', {
-      timeZone: 'Asia/Kolkata',
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric'
-    });
-
     const earlyInput = page.locator('input[placeholder="Early"]').first();
     const contInput = page.locator('input[placeholder="Continuous"]').first();
     if (await earlyInput.isVisible().catch(() => false)) {
-      const val = await earlyInput.inputValue();
-      if (!val) await earlyInput.fill(todayFormatted);
+      if (spanYesterday) {
+        await earlyInput.fill(yesterdayFormatted);
+      } else if (!(await earlyInput.inputValue())) {
+        await earlyInput.fill(todayFormatted);
+      }
     }
     if (await contInput.isVisible().catch(() => false)) {
-      const val = await contInput.inputValue();
-      if (!val) await contInput.fill(todayFormatted);
+      if (spanYesterday) {
+        await contInput.fill(todayFormatted);
+      } else if (!(await contInput.inputValue())) {
+        await contInput.fill(todayFormatted);
+      }
     }
 
     // 4. Click Submit
-    logger.info(`[${portalEmail}] Submitting date filter for today...`);
+    logger.info(`[${portalEmail}] Submitting date filter for ${spanYesterday ? 'yesterday through today' : 'today'}...`);
     const submitBtn = page.locator('button:has-text("Submit")').first();
     await submitBtn.waitFor({ state: 'visible', timeout: 5000 });
     await submitBtn.click();
@@ -400,11 +435,12 @@ async function _executePortalIncidentCheck(lookback = 5, portalEmailOverride = n
       hasIncident = parsed.hasIncident;
       incidents = parsed.incidents;
       incidentItems = parsed.incidentItems;
+      allTableIncidents = parsed.allTableIncidents;
 
       if (hasIncident) {
         logger.alarm(`PORTAL INCIDENT(S) [${portalEmail}] IN LAST ${lookbackMins} MINUTE(S):\n${incidents.join('\n')}`);
       } else {
-        logger.success(`[${portalEmail}] Incidents exist earlier today, but none in the last ${lookbackMins} minute(s).`);
+        logger.success(`[${portalEmail}] Incidents exist in table, but none newly occurred in the last ${lookbackMins} minute(s).`);
       }
     }
   } catch (err) {
@@ -420,10 +456,10 @@ async function _executePortalIncidentCheck(lookback = 5, portalEmailOverride = n
     }
   }
 
-  return { portalEmail, hasIncident, incidents, incidentItems };
+  return { portalEmail, hasIncident, incidents, incidentItems, allTableIncidents };
 }
 
-async function checkPortalIncidents(lookback = 5, maxRetries = 2, portalEmail = null, { signal = null, portalUrl = null, incidentViewerUrl = null } = {}) {
+async function checkPortalIncidents(lookback = 5, maxRetries = 2, portalEmail = null, { signal = null, portalUrl = null, incidentViewerUrl = null, includeYesterday = false } = {}) {
   const targetEmail = String(portalEmail || getDefaultPortalEmail()).trim().toLowerCase();
   let lastErr = null;
 
@@ -439,7 +475,7 @@ async function checkPortalIncidents(lookback = 5, maxRetries = 2, portalEmail = 
           throw new Error('Portal check cancelled (shift stopped).');
         }
       }
-      return await _executePortalIncidentCheck(lookback, targetEmail, { signal, portalUrl, incidentViewerUrl });
+      return await _executePortalIncidentCheck(lookback, targetEmail, { signal, portalUrl, incidentViewerUrl, includeYesterday });
     } catch (err) {
       lastErr = err;
       if (signal?.aborted) throw err;
@@ -452,7 +488,7 @@ async function checkPortalIncidents(lookback = 5, maxRetries = 2, portalEmail = 
 
 /**
  * Checks multiple portal login targets concurrently in isolated BrowserContexts.
- * Accepts string emails or { portalEmail, portalUrl, incidentViewerUrl } objects.
+ * Accepts string emails or { portalEmail, portalUrl, incidentViewerUrl, includeYesterday } objects.
  */
 async function checkMultiplePortalIncidents(portalTargets = [], lookback = 5, maxRetries = 2, { signal = null } = {}) {
   const byEmail = new Map();
@@ -471,6 +507,7 @@ async function checkMultiplePortalIncidents(portalTargets = [], lookback = 5, ma
         signal,
         portalUrl: t.portalUrl || null,
         incidentViewerUrl: t.incidentViewerUrl || null,
+        includeYesterday: Boolean(t.includeYesterday),
       }))
     );
     settled.forEach((res, idx) => {

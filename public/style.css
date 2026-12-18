@@ -873,6 +873,30 @@ html, body {
   color: #820c15;
 }
 
+.alarm-banner.resolved-banner {
+  background: #0e7a4d;
+  border-bottom-color: #095635;
+  animation: resolved-flash 1.8s ease-in-out infinite alternate;
+}
+
+@keyframes resolved-flash {
+  from { background-color: #0e7a4d; }
+  to { background-color: #0b633e; }
+}
+
+.alarm-banner.resolved-banner p {
+  color: #dcfce7;
+}
+
+.alarm-banner.resolved-banner .btn-danger {
+  color: #095635;
+}
+
+.alarm-banner.resolved-banner .btn-danger:hover {
+  background: #ecfdf5;
+  color: #064e3b;
+}
+
 /* ── Tab Content Views & Assertion Page Headers ───────────────────────────── */
 .tab-content {
   display: none;

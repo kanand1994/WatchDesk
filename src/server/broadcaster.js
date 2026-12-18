@@ -16,8 +16,11 @@ let currentStatus = {
   currentRosterEngineerId: null,
   nextRosterEngineerId: null,
   alarmActive: false,
+  alarmType: null, // 'incident' | 'resolved' | null
+  alarmSequence: 0,
   alarmReason: null,
   alarmTargetUserId: null,
+  activePortalIncidents: [],
   lastEmailCheck: null,
   lastPortalCheck: null,
   lastHourlyReport: null,
