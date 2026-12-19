@@ -21,6 +21,16 @@ const cachedUsersById = new Map();
 const framesByTarget = new Map();
 let shiftTargetPicker = null;
 let handoverTargetPicker = null;
+let adminAutoRefreshTimer = null;
+let adminAutoRefreshPaused = false;
+let adminAutoRefreshInFlight = false;
+
+function updateSettingsVersionBadge(versionInfo) {
+  const el = document.getElementById('settingsVersionBadge');
+  if (!el || !versionInfo) return;
+  const label = versionInfo.label || (versionInfo.version ? `v${versionInfo.version}${versionInfo.patchNumber ? ` (Patch #${versionInfo.patchNumber})` : ''}` : null);
+  if (label) el.textContent = label;
+}
 
 const alarmAudio = document.getElementById('alarmAudio');
 if (alarmAudio) alarmAudio.volume = 0.45;
@@ -138,6 +148,7 @@ async function initAuth() {
   try {
     const data = await apiRequest('/api/auth/me');
     currentUser = data.user;
+    if (data.versionInfo) updateSettingsVersionBadge(data.versionInfo);
     onAuthenticated();
   } catch (_) {
     localStorage.removeItem('incident_auth_token');
@@ -206,8 +217,12 @@ function onAuthenticated() {
       eventSource = null;
     }
     switchTab('adminDashboardTab');
+    startAdminAutoRefresh();
   } else {
+    stopAdminAutoRefresh();
     syncBuzzerVolumeUi(getMyAlarmVolume());
+    setAudioButtonUI(isAudioUnlocked && audioCtx?.state === 'running', getMyAlarmVolume());
+    ensureAudioGraph();
     initTargetPickers();
     loadOperationalSettingsForEngineer();
     initEventStream();
@@ -299,6 +314,7 @@ function updateOncallHeaderButton() {
 }
 
 function handleLogout() {
+  stopAdminAutoRefresh();
   stopMicrosoftConnectPolling(true);
   localStorage.removeItem('incident_auth_token');
   authToken = null;
@@ -351,6 +367,7 @@ document.getElementById('logoutBtn')?.addEventListener('click', handleLogout);
 // ── Login Form (Supports Password + Microsoft Authenticator 2FA) ─────────────
 document.getElementById('loginForm')?.addEventListener('submit', async (e) => {
   e.preventDefault();
+  primeAudioFromGesture({ preview: false });
   const username = document.getElementById('username').value.trim();
   const password = document.getElementById('password').value;
   const totpInput = document.getElementById('totpCode');
@@ -421,6 +438,7 @@ function validateTempPasswordClient(pw) {
 // ── First-Time Login Password Reset ──────────────────────────────────────────
 document.getElementById('firstLoginForm')?.addEventListener('submit', async (e) => {
   e.preventDefault();
+  primeAudioFromGesture({ preview: false });
   const newPass = document.getElementById('firstNewPassword').value;
   const confirmPass = document.getElementById('firstConfirmPassword').value;
   const errEl = document.getElementById('firstLoginError');
@@ -652,6 +670,7 @@ let fallbackSirenTimer = null;
 let activeAudioWatchdog = null;
 let currentPlayingAlarmType = null;
 let lastAcknowledgedAlarmSequence = 0;
+let primeGeneration = 0;
 
 function ensureAudioGraph() {
   const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -661,6 +680,23 @@ function ensureAudioGraph() {
     alarmGainNode = audioCtx.createGain();
     alarmGainNode.gain.setValueAtTime(getMyAlarmVolume() / 100, audioCtx.currentTime);
     alarmGainNode.connect(audioCtx.destination);
+    audioCtx.addEventListener('statechange', () => {
+      if (!audioCtx) return;
+      if (audioCtx.state === 'running') {
+        isAudioUnlocked = true;
+        isSoundArmed = true;
+        setAudioButtonUI(true, getMyAlarmVolume());
+        if (isAudioPlaying) {
+          if (currentPlayingAlarmType === 'resolved') {
+            startResolvedChimeLoop();
+          } else if (!alarmBufferSource) {
+            if (!startBufferLoopPlayback()) startOscillatorSiren();
+          }
+        }
+      } else {
+        setAudioButtonUI(false, getMyAlarmVolume());
+      }
+    });
   }
   if (!decodedAlarmBuffer && !alarmBufferLoading) {
     alarmBufferLoading = true;
@@ -669,7 +705,7 @@ function ensureAudioGraph() {
       .then((buf) => audioCtx.decodeAudioData(buf))
       .then((decoded) => {
         decodedAlarmBuffer = decoded;
-        // If emergency alarm is currently ringing via oscillator fallback, seamlessly upgrade to alarm.wav buffer
+        // If emergency alarm is currently ringing via fallback, seamlessly upgrade to alarm.wav buffer
         if (isAudioPlaying && currentPlayingAlarmType !== 'resolved' && !alarmBufferSource && audioCtx?.state === 'running') {
           startBufferLoopPlayback();
         }
@@ -752,7 +788,9 @@ function startOscillatorSiren() {
   const vol = getMyAlarmVolume();
   playOscillatorTone(vol, 900);
   fallbackSirenTimer = setInterval(() => {
-    if (isAudioPlaying && currentPlayingAlarmType !== 'resolved') playOscillatorTone(getMyAlarmVolume(), 900);
+    if (!isAudioPlaying || currentPlayingAlarmType === 'resolved') return;
+    if (startBufferLoopPlayback()) return;
+    playOscillatorTone(getMyAlarmVolume(), 900);
   }, 1150);
 }
 
@@ -822,6 +860,11 @@ function setAudioButtonUI(armed, vol = getMyAlarmVolume()) {
     audioBadge.textContent = `${vol}% • ${armed ? 'Armed' : 'Standby'}`;
     audioBadge.className = `badge ${armed ? 'badge-ok' : 'badge-idle'}`;
   }
+  const topbarBtn = document.getElementById('topbarAudioArmBtn');
+  if (topbarBtn) {
+    topbarBtn.textContent = armed ? `${vol}% ARMED` : 'CLICK TO ARM';
+    topbarBtn.className = `badge ${armed ? 'badge-ok' : 'badge-warning'}`;
+  }
 }
 
 function resetSoundButtonUI() {
@@ -840,6 +883,7 @@ function resetSoundButtonUI() {
  * so Safari and Chrome permanently unlock Web Audio + HTMLAudioElement.
  */
 function primeAudioFromGesture({ preview = false } = {}) {
+  const myGen = ++primeGeneration;
   const vol = getMyAlarmVolume();
   syncBuzzerVolumeUi(vol);
   ensureAudioGraph();
@@ -850,7 +894,7 @@ function primeAudioFromGesture({ preview = false } = {}) {
   }
 
   if (audioCtx) {
-    const resumePromise = audioCtx.state === 'suspended' ? audioCtx.resume().catch(() => {}) : Promise.resolve();
+    const resumePromise = audioCtx.state !== 'running' ? audioCtx.resume().catch(() => {}) : Promise.resolve();
     playSilentUnlockPulse();
     resumePromise.then(() => {
       if (audioCtx && audioCtx.state === 'running') {
@@ -881,7 +925,7 @@ function primeAudioFromGesture({ preview = false } = {}) {
           setAudioButtonUI(true, vol);
           audioPreviewTimer = setTimeout(() => {
             audioPreviewTimer = null;
-            if (!isAudioPlaying) {
+            if (!isAudioPlaying && myGen === primeGeneration) {
               alarmAudio.pause();
               try { alarmAudio.currentTime = 0; } catch (_) {}
             }
@@ -904,7 +948,7 @@ function primeAudioFromGesture({ preview = false } = {}) {
     return;
   }
 
-  // Silent synchronous prime for <audio> element (works in Safari if paused only after play resolves)
+  // Silent synchronous prime for <audio> element (only unmutes cleanly without touching active alarms)
   if (alarmAudio && !isAudioPlaying) {
     alarmAudio.muted = true;
     alarmAudio.volume = vol / 100;
@@ -914,7 +958,7 @@ function primeAudioFromGesture({ preview = false } = {}) {
         isAudioUnlocked = true;
         isSoundArmed = true;
         setAudioButtonUI(true, vol);
-        if (!isAudioPlaying) {
+        if (!isAudioPlaying && myGen === primeGeneration) {
           alarmAudio.pause();
           try { alarmAudio.currentTime = 0; } catch (_) {}
         }
@@ -928,11 +972,23 @@ function primeAudioFromGesture({ preview = false } = {}) {
 
 ['pointerdown', 'keydown'].forEach((evtName) => {
   document.addEventListener(evtName, () => {
-    if (currentUser?.role !== 'DUTY_ENGINEER') return;
-    if (!isAudioUnlocked || (isAudioPlaying && (!audioCtx || audioCtx.state !== 'running'))) {
+    if (currentUser && currentUser.role !== 'DUTY_ENGINEER') return;
+    if (!isAudioUnlocked || !audioCtx || audioCtx.state !== 'running') {
       primeAudioFromGesture({ preview: false });
     }
   }, { passive: true });
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (currentUser?.role !== 'DUTY_ENGINEER') return;
+  if (isAudioPlaying && audioCtx && audioCtx.state !== 'running') {
+    audioCtx.resume().then(() => {
+      if (!isAudioPlaying || audioCtx?.state !== 'running') return;
+      if (currentPlayingAlarmType === 'resolved') startResolvedChimeLoop();
+      else if (!alarmBufferSource && !startBufferLoopPlayback()) startOscillatorSiren();
+    }).catch(() => {});
+  }
 });
 
 document.getElementById('engineerVolumeSlider')?.addEventListener('input', (e) => {
@@ -953,6 +1009,10 @@ document.getElementById('engineerVolumeSlider')?.addEventListener('change', asyn
 });
 
 document.getElementById('enableAudioBtn')?.addEventListener('click', () => {
+  primeAudioFromGesture({ preview: true });
+});
+
+document.getElementById('topbarAudioArmBtn')?.addEventListener('click', () => {
   primeAudioFromGesture({ preview: true });
 });
 
@@ -1001,8 +1061,15 @@ function playBuzzer(alarmType = 'incident') {
 
   isAudioPlaying = true;
   currentPlayingAlarmType = targetType;
-  if (audioCtx && audioCtx.state === 'suspended') {
-    audioCtx.resume().catch(() => {});
+  if (audioCtx && audioCtx.state !== 'running') {
+    audioCtx.resume().then(() => {
+      if (!isAudioPlaying || audioCtx?.state !== 'running') return;
+      if (currentPlayingAlarmType === 'resolved') {
+        startResolvedChimeLoop();
+      } else if (!alarmBufferSource) {
+        if (!startBufferLoopPlayback()) startOscillatorSiren();
+      }
+    }).catch(() => {});
   }
 
   if (targetType === 'resolved') {
@@ -1031,6 +1098,7 @@ function playBuzzer(alarmType = 'incident') {
   if (alarmAudio) {
     alarmAudio.muted = false;
     alarmAudio.volume = vol / 100;
+    const startAtTime = alarmAudio.currentTime || 0;
     const p = alarmAudio.play();
     if (p && typeof p.then === 'function') {
       p.then(() => {
@@ -1039,12 +1107,14 @@ function playBuzzer(alarmType = 'incident') {
           return;
         }
         document.getElementById('alarmAudioUnlockBtn')?.classList.add('hidden');
-        // Watchdog: if media stalls or pauses silently in Safari, engage Web Audio siren
+        // Watchdog: if media stalls, stays muted, or makes no progress in Safari/Chrome, engage Web Audio siren
         activeAudioWatchdog = setTimeout(() => {
-          if (isAudioPlaying && alarmAudio.paused) {
+          if (!isAudioPlaying || alarmBufferSource) return;
+          const stalled = alarmAudio.paused || alarmAudio.muted || alarmAudio.readyState < 2 || alarmAudio.currentTime <= startAtTime;
+          if (stalled) {
             triggerFallbackOrPrompt();
           }
-        }, 400);
+        }, 500);
       }).catch(() => {
         triggerFallbackOrPrompt();
       });
@@ -1612,6 +1682,7 @@ function renderScreencastGrid() {
 // ── Status Application ───────────────────────────────────────────────────────
 function applyStatus(status) {
   latestStatus = status;
+  if (status?.versionInfo) updateSettingsVersionBadge(status.versionInfo);
   const stateBadge = document.getElementById('globalStateBadge');
   const activeEng = document.getElementById('activeEngineerName');
   const netBadge = document.getElementById('internetStatusBadge');
@@ -1719,12 +1790,16 @@ function applyStatus(status) {
     openHoBtn?.classList.add('hidden');
     updateTicker(status.state === 'HALTED' ? 'Halted — Safety stop triggered.' : 'Standby — Automation idle.');
 
-    const canStartRoster = Boolean(isCurrentRosterEngineer);
+    const startWindowClosed = Boolean(status.startWindowClosed);
+    const canStartRoster = Boolean(isCurrentRosterEngineer && !startWindowClosed);
     if (startShiftBtn) startShiftBtn.disabled = !canStartRoster;
     shiftTargetPicker?.setLocked(!canStartRoster);
     if (startRosterNotice) {
       if (canStartRoster) {
         startRosterNotice.classList.add('hidden');
+      } else if (isCurrentRosterEngineer && startWindowClosed) {
+        startRosterNotice.textContent = status.startWindowReason || 'Shift start window closed after 5 minutes. An Admin must reassign this slot.';
+        startRosterNotice.classList.remove('hidden');
       } else {
         const assignedUser = currentRosterId ? cachedUsersById.get(currentRosterId) : null;
         startRosterNotice.textContent = assignedUser
@@ -1929,6 +2004,7 @@ function showHandoverResultBanner(notif) {
 async function checkHandoverNotifications() {
   try {
     const data = await apiRequest('/api/status');
+    if (data.versionInfo) updateSettingsVersionBadge(data.versionInfo);
     if (data.status) applyStatus(data.status);
     if (data.handoverNotification) {
       showHandoverResultBanner(data.handoverNotification);
@@ -2150,10 +2226,11 @@ async function handleAcceptHandover(triggerBtn) {
     });
     modal?.classList.add('hidden');
 
+    if (res.versionInfo) updateSettingsVersionBadge(res.versionInfo);
     showHandoverResultBanner({
       id: `ho_ok_${res.session?.startedAt || Date.now()}`,
       type: 'success',
-      title: 'Handover Successful',
+      title: res.message && /self-claimed|directly/i.test(res.message) ? 'Handover Self-Claimed' : 'Handover Successful',
       message: res.message || 'Handover accepted! Automation has been stopped on the previous engineer\'s side and started under your control.',
     });
   } catch (err) {
@@ -2279,6 +2356,82 @@ function openSettingsSubpage(viewName = 'main') {
   }
 }
 
+function syncAdminAutoRefreshUi(lastUpdatedDate = null) {
+  const paused = adminAutoRefreshPaused;
+  document.querySelectorAll('.admin-refresh-status').forEach((el) => {
+    el.className = `badge admin-refresh-status ${paused ? 'badge-warning' : 'badge-ok'}`;
+    el.innerHTML = paused
+      ? '<span class="status-dot amber"></span> Auto-refresh: Paused'
+      : '<span class="status-dot green-pulse"></span> Auto-refresh: 5s';
+  });
+  document.querySelectorAll('.admin-refresh-toggle-btn').forEach((btn) => {
+    btn.textContent = paused ? 'Resume' : 'Pause';
+  });
+  if (lastUpdatedDate) {
+    const ts = lastUpdatedDate.toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true,
+    });
+    document.querySelectorAll('.admin-refresh-last').forEach((el) => {
+      el.textContent = `Last: ${ts} IST`;
+    });
+  }
+}
+
+async function runAdminAutoRefreshTick() {
+  if (!authToken || currentUser?.role !== 'ADMIN' || adminAutoRefreshPaused || adminAutoRefreshInFlight || document.hidden) {
+    return;
+  }
+  const hasOpenModal = Array.from(document.querySelectorAll('.modal-overlay')).some((m) => !m.classList.contains('hidden'));
+  if (hasOpenModal) return;
+
+  adminAutoRefreshInFlight = true;
+  try {
+    const dashActive = document.getElementById('adminDashboardTab')?.classList.contains('active');
+    const settingsActive = document.getElementById('settingsTab')?.classList.contains('active');
+    const usersVisible = settingsActive && !document.getElementById('settingsViewUsers')?.classList.contains('hidden');
+    const auditsVisible = settingsActive && !document.getElementById('settingsViewAudits')?.classList.contains('hidden');
+
+    if (dashActive) {
+      await loadAdminDashboard();
+    } else if (usersVisible) {
+      await loadUsersTable({ silent: true });
+    } else if (auditsVisible) {
+      await loadAuditsTable({ silent: true });
+    }
+  } finally {
+    adminAutoRefreshInFlight = false;
+  }
+}
+
+function startAdminAutoRefresh() {
+  stopAdminAutoRefresh();
+  adminAutoRefreshPaused = false;
+  syncAdminAutoRefreshUi(new Date());
+  adminAutoRefreshTimer = setInterval(runAdminAutoRefreshTick, 5000);
+}
+
+function stopAdminAutoRefresh() {
+  if (adminAutoRefreshTimer) {
+    clearInterval(adminAutoRefreshTimer);
+    adminAutoRefreshTimer = null;
+  }
+  adminAutoRefreshInFlight = false;
+}
+
+document.querySelectorAll('.admin-refresh-toggle-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    adminAutoRefreshPaused = !adminAutoRefreshPaused;
+    syncAdminAutoRefreshUi();
+    if (!adminAutoRefreshPaused) {
+      runAdminAutoRefreshTick();
+    }
+  });
+});
+
 async function loadAdminDashboard() {
   if (!currentUser || currentUser.role !== 'ADMIN') return;
   try {
@@ -2290,6 +2443,7 @@ async function loadAdminDashboard() {
       apiRequest('/api/audits').catch(() => null),
     ]);
 
+    if (statusRes?.versionInfo) updateSettingsVersionBadge(statusRes.versionInfo);
     if (statusRes?.status) applyStatus(statusRes.status);
 
     if (usersRes?.users) {
@@ -2333,14 +2487,15 @@ async function loadAdminDashboard() {
           const timeStr = new Date(a.timestamp).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
           tr.innerHTML = `
             <td style="font-family:var(--font-mono);font-size:0.78rem;color:var(--text-tertiary);">${timeStr} IST</td>
-            <td><strong>${a.name || 'System'}</strong> <span style="color:var(--text-tertiary);font-size:0.78rem">(@${a.username || 'sys'})</span></td>
-            <td><span class="badge badge-idle">${a.action}</span></td>
-            <td style="font-size:0.8rem;color:var(--text-secondary);">${a.details || ''}</td>
+            <td><strong>${escapeHtml(a.name || 'System')}</strong> <span style="color:var(--text-tertiary);font-size:0.78rem">(@${escapeHtml(a.username || 'sys')})</span></td>
+            <td><span class="badge badge-idle">${escapeHtml(a.action)}</span></td>
+            <td style="font-size:0.8rem;color:var(--text-secondary);">${escapeHtml(a.details || '')}</td>
           `;
           tbody.appendChild(tr);
         });
       }
     }
+    syncAdminAutoRefreshUi(new Date());
   } catch (_) {}
 }
 
@@ -2430,10 +2585,10 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
-async function loadUsersTable() {
+async function loadUsersTable({ silent = false } = {}) {
   const tbody = document.getElementById('usersTableBody');
   if (!tbody) return;
-  tbody.innerHTML = '<tr><td colspan="9">Loading users...</td></tr>';
+  if (!silent) tbody.innerHTML = '<tr><td colspan="9">Loading users...</td></tr>';
 
   try {
     const data = await apiRequest('/api/users');
@@ -2493,8 +2648,9 @@ async function loadUsersTable() {
       `;
       tbody.appendChild(tr);
     });
+    if (currentUser?.role === 'ADMIN') syncAdminAutoRefreshUi(new Date());
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="9" class="alert-error">${escapeHtml(err.message)}</td></tr>`;
+    if (!silent) tbody.innerHTML = `<tr><td colspan="9" class="alert-error">${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -3092,10 +3248,10 @@ document.getElementById('schedClearAllBtn')?.addEventListener('click', async () 
 
 
 // ── Audit Trail ──────────────────────────────────────────────────────────────
-async function loadAuditsTable() {
+async function loadAuditsTable({ silent = false } = {}) {
   const tbody = document.getElementById('auditsTableBody');
   if (!tbody) return;
-  tbody.innerHTML = '<tr><td colspan="4">Loading audit logs...</td></tr>';
+  if (!silent) tbody.innerHTML = '<tr><td colspan="4">Loading audit logs...</td></tr>';
 
   try {
     const data = await apiRequest('/api/audits');
@@ -3105,14 +3261,15 @@ async function loadAuditsTable() {
       const timeStr = new Date(a.timestamp).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
       tr.innerHTML = `
         <td style="font-family:var(--font-mono);font-size:0.78rem;color:var(--text-tertiary);">${timeStr} IST</td>
-        <td><strong>${a.name || 'System'}</strong> <span style="color:var(--text-tertiary);font-size:0.78rem">(@${a.username || 'sys'})</span></td>
-        <td><span class="badge badge-idle">${a.action}</span></td>
-        <td style="font-size:0.8rem;color:var(--text-secondary);">${a.details || ''}</td>
+        <td><strong>${escapeHtml(a.name || 'System')}</strong> <span style="color:var(--text-tertiary);font-size:0.78rem">(@${escapeHtml(a.username || 'sys')})</span></td>
+        <td><span class="badge badge-idle">${escapeHtml(a.action)}</span></td>
+        <td style="font-size:0.8rem;color:var(--text-secondary);">${escapeHtml(a.details || '')}</td>
       `;
       tbody.appendChild(tr);
     });
+    if (currentUser?.role === 'ADMIN') syncAdminAutoRefreshUi(new Date());
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="4" class="alert-error">${err.message}</td></tr>`;
+    if (!silent) tbody.innerHTML = `<tr><td colspan="4" class="alert-error">${escapeHtml(err.message)}</td></tr>`;
   }
 }
 

@@ -202,6 +202,22 @@ function formatPortalDateIst(epochMs = Date.now()) {
   });
 }
 
+function getIstDateParts(epochMs = Date.now()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date(epochMs));
+  const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  return {
+    year: Number(map.year),
+    month: Number(map.month),
+    day: Number(map.day),
+    ym: `${map.year}-${map.month}`,
+  };
+}
+
 function isIstMidnightRolloverWindow(nowMs = Date.now()) {
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Asia/Kolkata',
@@ -211,6 +227,110 @@ function isIstMidnightRolloverWindow(nowMs = Date.now()) {
   }).formatToParts(new Date(nowMs));
   const map = Object.fromEntries(parts.map((p) => [p.type, Number(p.value)]));
   return map.hour === 0 && map.minute <= 10;
+}
+
+async function clickRdrDay(page, dayNum) {
+  const clicked = await page.evaluate((targetDay) => {
+    const days = Array.from(document.querySelectorAll('.rdrCalendarWrapper .rdrDay:not(.rdrDayPassive):not(.rdrDayDisabled)'));
+    const match = days.find((btn) => {
+      const span = btn.querySelector('.rdrDayNumber span') || btn.querySelector('.rdrDayNumber');
+      return span && span.textContent.trim() === String(targetDay);
+    });
+    if (!match) return false;
+    match.click();
+    return true;
+  }, dayNum).catch(() => false);
+  if (clicked) {
+    await page.waitForTimeout(300);
+  }
+  return clicked;
+}
+
+/**
+ * Selects either Today or Yesterday->Today in the portal's react-date-range picker
+ * without attempting .fill() on readonly inputs.
+ */
+async function selectPortalDateRange(page, nowMs = Date.now(), spanYesterday = false, portalEmail = '') {
+  const todayFormatted = formatPortalDateIst(nowMs);
+  const yesterdayFormatted = formatPortalDateIst(nowMs - 24 * 3600000);
+
+  logger.info(`[${portalEmail}] Selecting ${spanYesterday ? `Yesterday..Today (${yesterdayFormatted} -> ${todayFormatted})` : 'Today'} date range...`);
+
+  const todayBtn = page.locator('button:has-text("Today"), span:has-text("Today"), .rdrStaticRange:has-text("Today")').first();
+  if (await todayBtn.isVisible({ timeout: 5000 }).catch(() => false)) {
+    await todayBtn.click();
+    await page.waitForTimeout(500);
+  }
+
+  const earlyInput = page.locator('input[placeholder="Early"]').first();
+  const contInput = page.locator('input[placeholder="Continuous"]').first();
+  const earlyVisible = await earlyInput.isVisible().catch(() => false);
+  const contVisible = await contInput.isVisible().catch(() => false);
+
+  if (spanYesterday) {
+    const earlyReadonly = earlyVisible
+      ? await earlyInput.evaluate((el) => el.hasAttribute('readonly') || el.readOnly).catch(() => true)
+      : true;
+    const contReadonly = contVisible
+      ? await contInput.evaluate((el) => el.hasAttribute('readonly') || el.readOnly).catch(() => true)
+      : true;
+
+    if (!earlyReadonly && !contReadonly) {
+      await earlyInput.fill(yesterdayFormatted);
+      await contInput.fill(todayFormatted);
+      return;
+    }
+
+    const yesterdayParts = getIstDateParts(nowMs - 24 * 3600000);
+    const todayParts = getIstDateParts(nowMs);
+    let selectedRange = false;
+
+    if (yesterdayParts.ym !== todayParts.ym) {
+      const prevBtn = page.locator('.rdrCalendarWrapper button.rdrPprevButton').first();
+      const nextBtn = page.locator('.rdrCalendarWrapper button.rdrNextButton').first();
+      if (await prevBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+        await prevBtn.click();
+        await page.waitForTimeout(300);
+        const pickedY = await clickRdrDay(page, yesterdayParts.day);
+        if (await nextBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+          await nextBtn.click();
+          await page.waitForTimeout(300);
+        }
+        const pickedT = pickedY ? await clickRdrDay(page, todayParts.day) : false;
+        selectedRange = pickedY && pickedT;
+      }
+    } else {
+      const pickedY = await clickRdrDay(page, yesterdayParts.day);
+      const pickedT = pickedY ? await clickRdrDay(page, todayParts.day) : false;
+      selectedRange = pickedY && pickedT;
+    }
+
+    if (!selectedRange) {
+      const last7Btn = page.locator('.rdrStaticRange:has-text("Last 7 Days"), button:has-text("Last 7 Days")').first();
+      if (await last7Btn.isVisible({ timeout: 1500 }).catch(() => false)) {
+        await last7Btn.click();
+        await page.waitForTimeout(300);
+      } else {
+        logger.warn(`[${portalEmail}] Could not pick Yesterday..Today on readonly date picker; keeping Today filter.`);
+        if (await todayBtn.isVisible().catch(() => false)) {
+          await todayBtn.click();
+          await page.waitForTimeout(300);
+        }
+      }
+    }
+    return;
+  }
+
+  if (earlyVisible) {
+    const val = await earlyInput.inputValue().catch(() => '');
+    const isRo = await earlyInput.evaluate((el) => el.hasAttribute('readonly') || el.readOnly).catch(() => true);
+    if (!val && !isRo) await earlyInput.fill(todayFormatted);
+  }
+  if (contVisible) {
+    const val = await contInput.inputValue().catch(() => '');
+    const isRo = await contInput.evaluate((el) => el.hasAttribute('readonly') || el.readOnly).catch(() => true);
+    if (!val && !isRo) await contInput.fill(todayFormatted);
+  }
 }
 
 /**
@@ -357,32 +477,7 @@ async function _executePortalIncidentCheck(lookback = 5, portalEmailOverride = n
 
     // 3. Select "Today" preset (or Yesterday -> Today when tracking unresolved prior-day incidents / midnight)
     const spanYesterday = Boolean(includeYesterday || isIstMidnightRolloverWindow(now));
-    const todayFormatted = formatPortalDateIst(now);
-    const yesterdayFormatted = formatPortalDateIst(now - 24 * 3600000);
-
-    logger.info(`[${portalEmail}] Selecting ${spanYesterday ? `Yesterday..Today (${yesterdayFormatted} -> ${todayFormatted})` : 'Today'} date range...`);
-    const todayBtn = page.locator('button:has-text("Today"), span:has-text("Today"), .rdrStaticRange:has-text("Today")').first();
-    if (await todayBtn.isVisible({ timeout: 5000 }).catch(() => false)) {
-      await todayBtn.click();
-      await page.waitForTimeout(1000);
-    }
-
-    const earlyInput = page.locator('input[placeholder="Early"]').first();
-    const contInput = page.locator('input[placeholder="Continuous"]').first();
-    if (await earlyInput.isVisible().catch(() => false)) {
-      if (spanYesterday) {
-        await earlyInput.fill(yesterdayFormatted);
-      } else if (!(await earlyInput.inputValue())) {
-        await earlyInput.fill(todayFormatted);
-      }
-    }
-    if (await contInput.isVisible().catch(() => false)) {
-      if (spanYesterday) {
-        await contInput.fill(todayFormatted);
-      } else if (!(await contInput.inputValue())) {
-        await contInput.fill(todayFormatted);
-      }
-    }
+    await selectPortalDateRange(page, now, spanYesterday, portalEmail);
 
     // 4. Click Submit
     logger.info(`[${portalEmail}] Submitting date filter for ${spanYesterday ? 'yesterday through today' : 'today'}...`);
@@ -526,6 +621,7 @@ module.exports = {
   checkPortalIncidents,
   checkMultiplePortalIncidents,
   parsePortalIncidents,
+  selectPortalDateRange,
   parseGmtTimestamp,
   parseIstTimestamp,
 };

@@ -70,11 +70,15 @@ class HandoverManager {
   getRosterSnapshot(nowMs = this.now()) {
     const currentSlot = this.db.getRosterSlotAt(nowMs);
     const nextSlot = this.db.getNextRosterSlotAt(nowMs);
+    const targetUser = currentSlot?.userId ? { id: currentSlot.userId } : null;
+    const startEligibility = this.getShiftStartEligibility(targetUser, nowMs, currentSlot);
     return {
       currentSlot,
       nextSlot,
       currentRosterEngineerId: currentSlot?.userId || null,
       nextRosterEngineerId: nextSlot?.userId || null,
+      startWindowClosed: Boolean(startEligibility.missedDeadline),
+      startWindowReason: startEligibility.missedDeadline ? startEligibility.reason : null,
     };
   }
 
@@ -83,8 +87,50 @@ class HandoverManager {
     broadcaster.updateStatus({
       currentRosterEngineerId: snap.currentRosterEngineerId,
       nextRosterEngineerId: snap.nextRosterEngineerId,
+      startWindowClosed: snap.startWindowClosed,
+      startWindowReason: snap.startWindowReason,
     });
     return snap;
+  }
+
+  getShiftStartEligibility(user = null, nowMs = this.now(), currentSlotOverride = null) {
+    const currentSlot = currentSlotOverride || this.db.getRosterSlotAt(nowMs);
+    if (!currentSlot || !currentSlot.userId) {
+      return {
+        allowed: false,
+        missedDeadline: false,
+        reason: `No Duty Engineer is assigned to the current shift slot (${currentSlot?.label || 'current slot'}) in the Weekly Roster.`,
+        currentSlot,
+      };
+    }
+    if (user && currentSlot.userId !== user.id) {
+      return {
+        allowed: false,
+        missedDeadline: false,
+        reason: `Only the Duty Engineer assigned to the current shift (${currentSlot.userName} @${currentSlot.username} for ${currentSlot.label}) can start or run this shift.`,
+        currentSlot,
+      };
+    }
+    const graceEndMs = currentSlot.slotStartMs + MISSED_START_GRACE_MS;
+    if (nowMs <= graceEndMs) {
+      return { allowed: true, missedDeadline: false, graceEndMs, reason: null, currentSlot };
+    }
+
+    const manualOverrideMs = currentSlot.manualOverrideAt ? Date.parse(currentSlot.manualOverrideAt) : NaN;
+    if (Number.isFinite(manualOverrideMs) && manualOverrideMs > graceEndMs) {
+      return { allowed: true, missedDeadline: false, graceEndMs, exception: 'admin_reassigned', reason: null, currentSlot };
+    }
+    if (this.db.hasServerRestartedExecutionInSlot(currentSlot.userId, currentSlot.slotStartMs, currentSlot.slotEndMs)) {
+      return { allowed: true, missedDeadline: false, graceEndMs, exception: 'server_restarted', reason: null, currentSlot };
+    }
+
+    return {
+      allowed: false,
+      missedDeadline: true,
+      graceEndMs,
+      reason: `Shift start window closed at ${formatIstClock(graceEndMs)} IST. You did not take handover or start your shift within 5 minutes of ${formatIstClock(currentSlot.slotStartMs)} IST. An Admin must reassign this slot.`,
+      currentSlot,
+    };
   }
 
   _resolveSelectionForStart(options = {}) {
@@ -116,18 +162,11 @@ class HandoverManager {
   }
 
   _assertCurrentRosterEngineer(user, nowMs = Date.now()) {
-    const currentSlot = this.db.getRosterSlotAt(nowMs);
-    if (!currentSlot || !currentSlot.userId) {
-      throw new Error(
-        `No Duty Engineer is assigned to the current shift slot (${currentSlot?.label || 'current slot'}) in the Weekly Roster.`
-      );
+    const elig = this.getShiftStartEligibility(user, nowMs);
+    if (!elig.allowed) {
+      throw new Error(elig.reason);
     }
-    if (currentSlot.userId !== user.id) {
-      throw new Error(
-        `Only the Duty Engineer assigned to the current shift (${currentSlot.userName} @${currentSlot.username} for ${currentSlot.label}) can start or run this shift.`
-      );
-    }
-    return currentSlot;
+    return elig.currentSlot;
   }
 
   /**
@@ -229,6 +268,8 @@ class HandoverManager {
       selectedClients: selection.clientIds,
       currentRosterEngineerId: currentSlot?.userId || null,
       nextRosterEngineerId: nextSlot?.userId || null,
+      startWindowClosed: false,
+      startWindowReason: null,
       alarmActive: false,
       alarmType: null,
       alarmReason: null,
@@ -363,6 +404,8 @@ class HandoverManager {
       selectedClients: [],
       currentRosterEngineerId: newSlot?.userId || null,
       nextRosterEngineerId: upcomingSlot?.userId || null,
+      startWindowClosed: false,
+      startWindowReason: null,
       alarmActive: false,
       alarmType: null,
       alarmReason: null,
@@ -408,11 +451,14 @@ class HandoverManager {
     const nextStatus = broadcaster.getStatus();
     const nextAlarmCount = (nextStatus.alarmCount || 0) + 1;
     const nextAlarmSeq = (nextStatus.alarmSequence || 0) + 1;
+    const snap = this.getRosterSnapshot(slotLookupMs);
     broadcaster.updateStatus({
       state: 'IDLE',
       activeEngineer: null,
       currentRosterEngineerId: currentSlot.userId,
       nextRosterEngineerId: nextSlot?.userId || null,
+      startWindowClosed: snap.startWindowClosed,
+      startWindowReason: snap.startWindowReason,
       alarmActive: true,
       alarmType: 'incident',
       alarmSequence: nextAlarmSeq,
@@ -597,6 +643,7 @@ class HandoverManager {
     const previousExecutionId = this.activeSession.executionId;
     const previousEngineer = { ...this.activeSession.dutyEngineer };
     const targetUser = { id: acceptingUser.id, username: acceptingUser.username, name: acceptingUser.name };
+    const wasRequested = Boolean(this.pendingHandover && this.pendingHandover.toUser.id === acceptingUser.id);
     const shiftId = (this.pendingHandover && this.pendingHandover.shiftId) || null;
 
     // 1. Stop automation on Engineer A's side
@@ -605,7 +652,7 @@ class HandoverManager {
     this.pendingHandover = null;
 
     logger.section('HANDOVER ACCEPTED — TRANSFERRING AUTOMATION');
-    logger.info(`${targetUser.name} accepted handover from ${previousEngineer.name}. Stopping automation on ${previousEngineer.name}'s side...`);
+    logger.info(`${targetUser.name} ${wasRequested ? 'accepted handover from' : 'self-claimed handover from'} ${previousEngineer.name}. Stopping automation on ${previousEngineer.name}'s side...`);
 
     if (this.onStopAutomation) {
       try {
@@ -617,13 +664,26 @@ class HandoverManager {
 
     this.logStore.closeShiftLog(Date.now(), `Handed over to ${targetUser.name} (@${targetUser.username})`);
 
-    // 2. Mark previous shift completed in DB
+    // 2. Mark previous shift completed in DB & record audit trail (including explicit notice if outgoing didn't initiate)
     this.db.recordShiftHandover(previousExecutionId, targetUser.id);
-    this.db.logAudit(
-      targetUser.id,
-      'HANDOVER_ACCEPTED',
-      `Handover accepted by ${targetUser.name}; automation stopped for ${previousEngineer.name} and started for ${targetUser.name}`
-    );
+    if (!wasRequested) {
+      this.db.logAudit(
+        previousEngineer.id,
+        'HANDOVER_NOT_GIVEN',
+        `${previousEngineer.name} (@${previousEngineer.username}) did not give handover to incoming engineer ${targetUser.name} (@${targetUser.username}); ${targetUser.name} took handover directly.`
+      );
+      this.db.logAudit(
+        targetUser.id,
+        'HANDOVER_SELF_CLAIMED',
+        `${targetUser.name} (@${targetUser.username}) self-claimed shift handover because ${previousEngineer.name} (@${previousEngineer.username}) did not give handover.`
+      );
+    } else {
+      this.db.logAudit(
+        targetUser.id,
+        'HANDOVER_ACCEPTED',
+        `Handover accepted by ${targetUser.name}; automation stopped for ${previousEngineer.name} and started for ${targetUser.name}`
+      );
+    }
 
     // 3. Start new shift session under Engineer B aligned to the upcoming slot's end time
     const startedAt = options.nowMs || this.now();
@@ -666,21 +726,27 @@ class HandoverManager {
     const expiresAt = Date.now() + HANDOVER_NOTIF_TTL_MS;
     this.handoverNotifications.set(previousEngineer.id, {
       id: notifId,
-      type: 'success',
-      title: 'Handover Successful',
-      message: `${targetUser.name} (@${targetUser.username}) accepted the handover. Automation has been stopped on your side and started under ${targetUser.name}.`,
+      type: wasRequested ? 'success' : 'warning',
+      title: wasRequested ? 'Handover Successful' : 'Handover Taken Over',
+      message: wasRequested
+        ? `${targetUser.name} (@${targetUser.username}) accepted the handover. Automation has been stopped on your side and started under ${targetUser.name}.`
+        : `${targetUser.name} (@${targetUser.username}) took the handover directly because you did not send a handover request. Automation has been stopped on your side.`,
       previousEngineer,
       activeEngineer: targetUser,
+      selfClaimed: !wasRequested,
       timestamp: startedAt,
       expiresAt,
     });
     this.handoverNotifications.set(targetUser.id, {
       id: notifId,
       type: 'success',
-      title: 'Handover Successful',
-      message: `You accepted the handover from ${previousEngineer.name} (@${previousEngineer.username}). Automation has been stopped on ${previousEngineer.name}'s side and is now running under your control.`,
+      title: wasRequested ? 'Handover Successful' : 'Handover Self-Claimed',
+      message: wasRequested
+        ? `You accepted the handover from ${previousEngineer.name} (@${previousEngineer.username}). Automation has been stopped on ${previousEngineer.name}'s side and is now running under your control.`
+        : `You took handover directly from ${previousEngineer.name} (@${previousEngineer.username}) because they did not send a handover request. Automation has been stopped on their side and is now running under your control.`,
       previousEngineer,
       activeEngineer: targetUser,
+      selfClaimed: !wasRequested,
       timestamp: startedAt,
       expiresAt,
     });
@@ -699,6 +765,8 @@ class HandoverManager {
       selectedClients: selection.clientIds,
       currentRosterEngineerId: nextSlot.userId,
       nextRosterEngineerId: afterNextSlot?.userId || null,
+      startWindowClosed: false,
+      startWindowReason: null,
       alarmActive: false,
       alarmType: null,
       alarmReason: null,
@@ -709,6 +777,7 @@ class HandoverManager {
       id: notifId,
       previousEngineer,
       activeEngineer: this.activeSession.dutyEngineer,
+      selfClaimed: !wasRequested,
       newEndTime,
       completedAt: startedAt,
     });
@@ -728,7 +797,7 @@ class HandoverManager {
       }
     }
 
-    return this.activeSession;
+    return { ...this.activeSession, selfClaimed: !wasRequested };
   }
 
   /**
@@ -762,6 +831,8 @@ class HandoverManager {
       selectedClients: [],
       currentRosterEngineerId: snap.currentRosterEngineerId,
       nextRosterEngineerId: snap.nextRosterEngineerId,
+      startWindowClosed: snap.startWindowClosed,
+      startWindowReason: snap.startWindowReason,
       alarmActive: false,
       alarmType: null,
       alarmReason: null,

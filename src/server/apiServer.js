@@ -23,6 +23,29 @@ const { getShiftLogStore } = require('../shiftLogStore');
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const PUBLIC_DIR = path.join(__dirname, '..', '..', 'public');
 const SOUNDS_DIR = path.join(__dirname, '..', '..', 'sounds');
+const ROOT_DIR = path.join(__dirname, '..', '..');
+
+function loadAppVersionInfo() {
+  let pkg = {};
+  try { pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8')); } catch (_) {}
+  let version = String(pkg.releaseVersion || pkg.version || '1.1').trim();
+  let patchNumber = Number(pkg.patchNumber || 1);
+  try {
+    const vFile = fs.readFileSync(path.join(ROOT_DIR, 'VERSION'), 'utf8').trim();
+    if (vFile) version = vFile;
+  } catch (_) {}
+  try {
+    const pFile = parseInt(fs.readFileSync(path.join(ROOT_DIR, 'PATCH'), 'utf8').trim(), 10);
+    if (Number.isFinite(pFile) && pFile > 0) patchNumber = pFile;
+  } catch (_) {}
+  const cleanVer = version.startsWith('v') ? version : `v${version}`;
+  return {
+    version: cleanVer.replace(/^v/, ''),
+    patchNumber,
+    label: `${cleanVer} (Patch #${patchNumber})`,
+  };
+}
+const APP_VERSION_INFO = loadAppVersionInfo();
 
 const db = getDb();
 const shiftLogStore = getShiftLogStore();
@@ -84,8 +107,10 @@ handoverManager.setAutomationHooks({
   stop: () => worker.stopWorker(),
 });
 handoverManager.syncRosterToStatus();
+broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
 setInterval(() => {
-  try { handoverManager.syncRosterToStatus(); } catch (_) {}
+  try { handoverManager.syncRosterToStatus();
+broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO }); } catch (_) {}
 }, 60 * 1000).unref();
 
 function sendJson(res, statusCode, data) {
@@ -470,7 +495,7 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && pathname === '/api/auth/me') {
       const user = getAuthenticatedUser(req);
       if (!user) return sendJson(res, 401, { error: 'Unauthorized' });
-      return sendJson(res, 200, { user: formatSessionUser(user) });
+      return sendJson(res, 200, { user: formatSessionUser(user), versionInfo: APP_VERSION_INFO });
     }
 
     if (method === 'PUT' && pathname === '/api/auth/alarm-volume') {
@@ -572,6 +597,7 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && pathname === '/api/status') {
       const user = getAuthenticatedUser(req);
       const rosterSnapshot = handoverManager.syncRosterToStatus();
+broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
       return sendJson(res, 200, {
         status: broadcaster.getStatus(),
         activeSession: handoverManager.getActiveSession(),
@@ -579,6 +605,7 @@ const server = http.createServer(async (req, res) => {
         handoverNotification: user ? handoverManager.getUserNotification(user.id) : null,
         rosterSnapshot,
         frames: broadcaster.getFrames(),
+        versionInfo: APP_VERSION_INFO,
       });
     }
 
@@ -641,7 +668,10 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, {
           success: true,
           session,
-          message: 'Handover successful! Automation has been stopped on the previous engineer\'s side and started under your control.',
+          versionInfo: APP_VERSION_INFO,
+          message: session?.selfClaimed
+            ? 'Handover self-claimed! Automation has been stopped on the previous engineer\'s side and started under your control.'
+            : 'Handover successful! Automation has been stopped on the previous engineer\'s side and started under your control.',
         });
       } catch (err) {
         return sendJson(res, 400, { error: err.message });
@@ -927,6 +957,7 @@ const server = http.createServer(async (req, res) => {
 
       db.logAudit(user.id, 'SHIFT_UPDATED', `Updated shift for day ${dayOfWeek} (${startTime}-${endTime}) to user #${userId || 'none'}`);
       handoverManager.syncRosterToStatus();
+broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
       return sendJson(res, 200, { success: true, shifts: db.listShifts() });
     }
 
@@ -953,6 +984,7 @@ const server = http.createServer(async (req, res) => {
 
       db.logAudit(user.id, 'SHIFTS_BATCH_UPDATED', `Batch assigned ${assignments.length} shift slots`);
       handoverManager.syncRosterToStatus();
+broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
       return sendJson(res, 200, { success: true, shifts: db.listShifts() });
     }
 
@@ -998,6 +1030,7 @@ const server = http.createServer(async (req, res) => {
         db.clearRosterOverride(shiftDate, slotDef.startTime);
         db.logAudit(user.id, 'ROSTER_REVERTED', `Reverted shift ${shiftDate} (${slotDef.label}) to weekly template`);
         handoverManager.syncRosterToStatus();
+broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
         return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(shiftDate) });
       }
 
@@ -1035,6 +1068,7 @@ const server = http.createServer(async (req, res) => {
           `Updated weekly template day ${effectiveDow} (${slotDef.label}) to ${assignedUser ? assignedUser.name : 'Unassigned'}`
         );
         handoverManager.syncRosterToStatus();
+broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
         return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(isValidIsoDate(shiftDate) ? shiftDate : null) });
       }
 
@@ -1058,6 +1092,7 @@ const server = http.createServer(async (req, res) => {
         `Assigned ${assignedUser ? assignedUser.name : 'Unassigned'} for ${shiftDate} (${slotDef.label})${cleanReason ? ` — Reason: ${cleanReason}` : ''}`
       );
       handoverManager.syncRosterToStatus();
+broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
       return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(shiftDate) });
     }
 
@@ -1122,6 +1157,7 @@ const server = http.createServer(async (req, res) => {
       const targetMonday = isValidIsoDate(weekStart) ? getMondayOfIsoDate(weekStart) : null;
       db.logAudit(user.id, 'ROSTER_BATCH_UPDATED', `Updated ${mapped.length} roster slots (${scope}${targetMonday ? ` for week ${targetMonday}` : ''})`);
       handoverManager.syncRosterToStatus();
+broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
       return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(targetMonday) });
     }
 
@@ -1378,7 +1414,13 @@ const server = http.createServer(async (req, res) => {
 
     // ── Health ───────────────────────────────────────────────────────────────
     if (method === 'GET' && pathname === '/api/health') {
-      return sendJson(res, 200, { status: 'healthy', timestamp: new Date().toISOString() });
+      return sendJson(res, 200, {
+        status: 'healthy',
+        version: APP_VERSION_INFO.version,
+        patchNumber: APP_VERSION_INFO.patchNumber,
+        versionLabel: APP_VERSION_INFO.label,
+        timestamp: new Date().toISOString(),
+      });
     }
 
     return sendJson(res, 404, { error: 'Route not found' });

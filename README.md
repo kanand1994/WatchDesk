@@ -24,10 +24,10 @@ Safety-critical, 24/7 incident monitoring platform designed to run on a Cloud Se
 ```bash
 cd /tmp
 # If the repository is Public:
-curl -fLO https://github.com/kanand1994/WatchDesk/releases/download/v1.0.0/watch-desk-1.0.0.tar.gz
-# (If Private, download watch-desk-1.0.0.tar.gz from GitHub Releases in a browser and scp it to /tmp/)
-tar -xzf watch-desk-1.0.0.tar.gz
-cd watch-desk-1.0.0
+curl -fLO https://github.com/kanand1994/WatchDesk/releases/download/v1.1/watch-desk-1.1.tar.gz
+# (If Private, download watch-desk-1.1.tar.gz from GitHub Releases in a browser and scp it to /tmp/)
+tar -xzf watch-desk-1.1.tar.gz
+cd watch-desk-1.1
 ```
 
 ---

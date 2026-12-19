@@ -176,6 +176,16 @@
 
           <div class="status-divider engineer-only"></div>
 
+          <div class="status-chip engineer-only">
+            <span class="status-label">Buzzer</span>
+            <button id="topbarAudioArmBtn" type="button" class="badge badge-warning"
+              style="cursor:pointer;border:none;font:inherit;" title="Click to arm & test alarm sound">
+              CLICK TO ARM
+            </button>
+          </div>
+
+          <div class="status-divider engineer-only"></div>
+
           <div class="status-chip">
             <span class="status-label">Time</span>
             <span id="istClock" class="clock-value">--:--:-- IST</span>
@@ -471,8 +481,13 @@
            ADMIN LANDING: Dashboard
            ────────────────────────────────────────────────────────────────────────── -->
       <main id="adminDashboardTab" class="tab-content admin-only">
-        <div class="page-heading-center">
+        <div class="page-heading-center" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.75rem;text-align:left;">
           <h2>Dashboard</h2>
+          <div class="admin-autorefresh-bar">
+            <span class="badge badge-ok admin-refresh-status"><span class="status-dot green-pulse"></span> Auto-refresh: 5s</span>
+            <span class="admin-refresh-last">Last: --:--:-- IST</span>
+            <button type="button" class="btn btn-outline btn-xs admin-refresh-toggle-btn">Pause</button>
+          </div>
         </div>
 
         <section class="metrics-grid">
@@ -651,7 +666,10 @@
             <span class="breadcrumb-sep">/</span>
             <span class="breadcrumb-current" id="settingsBreadcrumbCurrent">main</span>
           </div>
-          <button type="button" id="settingsBackBtn" class="btn btn-outline btn-sm hidden">← Back to Settings</button>
+          <div class="settings-header-right">
+            <button type="button" id="settingsBackBtn" class="btn btn-outline btn-sm hidden">← Back to Settings</button>
+            <span id="settingsVersionBadge" class="badge badge-role" title="Installed Watch Desk version and patch number">v1.1 (Patch #1)</span>
+          </div>
         </div>
 
         <div id="settingsAlertSuccess" class="alert-success hidden" style="margin: 0 auto 1.15rem; max-width: 960px;">
@@ -896,12 +914,19 @@
 
         <!-- SUB-PAGE 2 (Admin): User Management -->
         <section id="settingsViewUsers" class="settings-subpage hidden">
-          <div class="panel-header">
+          <div class="panel-header" style="flex-wrap:wrap;gap:0.75rem;">
             <div>
               <h3>User &amp; Duty Engineer Management</h3>
               <p class="subtitle">Create and assign operators with Admin or Duty Engineer privileges, 2FA status, and password enforcement.</p>
             </div>
-            <button type="button" id="createUserModalBtn" class="btn btn-primary">+ Create New User</button>
+            <div style="display:flex;align-items:center;gap:0.65rem;flex-wrap:wrap;">
+              <div class="admin-autorefresh-bar">
+                <span class="badge badge-ok admin-refresh-status"><span class="status-dot green-pulse"></span> Auto-refresh: 5s</span>
+                <span class="admin-refresh-last">Last: --:--:-- IST</span>
+                <button type="button" class="btn btn-outline btn-xs admin-refresh-toggle-btn">Pause</button>
+              </div>
+              <button type="button" id="createUserModalBtn" class="btn btn-primary">+ Create New User</button>
+            </div>
           </div>
 
           <div class="table-responsive">
@@ -1052,10 +1077,15 @@
 
         <!-- SUB-PAGE 5 (Admin): Audit Trail -->
         <section id="settingsViewAudits" class="settings-subpage hidden">
-          <div class="panel-header">
+          <div class="panel-header" style="flex-wrap:wrap;gap:0.75rem;">
             <div>
               <h3>Security &amp; Operational Audit Trail</h3>
               <p class="subtitle">Immutable record of logins, shift handovers, safety halts, and alarm acknowledgments.</p>
+            </div>
+            <div class="admin-autorefresh-bar">
+              <span class="badge badge-ok admin-refresh-status"><span class="status-dot green-pulse"></span> Auto-refresh: 5s</span>
+              <span class="admin-refresh-last">Last: --:--:-- IST</span>
+              <button type="button" class="btn btn-outline btn-xs admin-refresh-toggle-btn">Pause</button>
             </div>
           </div>
 

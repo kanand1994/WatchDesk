@@ -319,6 +319,7 @@ class AutomationDb {
         original_user_id INTEGER REFERENCES users(id),
         reason TEXT,
         is_reassignment INTEGER NOT NULL DEFAULT 1,
+        manual_override_at TEXT,
         updated_by INTEGER REFERENCES users(id),
         updated_at TEXT NOT NULL,
         UNIQUE(shift_date, start_time)
@@ -352,6 +353,7 @@ class AutomationDb {
     try { this.db.exec('ALTER TABLE users ADD COLUMN microsoft_email TEXT'); } catch (_) {}
     try { this.db.exec('ALTER TABLE users ADD COLUMN microsoft_verified_at TEXT'); } catch (_) {}
     try { this.db.exec('ALTER TABLE roster_overrides ADD COLUMN is_reassignment INTEGER NOT NULL DEFAULT 1'); } catch (_) {}
+    try { this.db.exec('ALTER TABLE roster_overrides ADD COLUMN manual_override_at TEXT'); } catch (_) {}
     try {
       this.db.prepare(`
         UPDATE shift_executions
@@ -729,7 +731,7 @@ class AutomationDb {
   getRosterSlotAt(nowMs = Date.now()) {
     const win = getRosterSlotWindowAt(nowMs);
     const override = this.db.prepare(`
-      SELECT ro.user_id, ro.is_reassignment, u.name as user_name, u.username, u.active as user_active
+      SELECT ro.user_id, ro.is_reassignment, ro.manual_override_at, ro.updated_at, u.name as user_name, u.username, u.active as user_active
       FROM roster_overrides ro
       LEFT JOIN users u ON ro.user_id = u.id
       WHERE ro.shift_date = ? AND ro.start_time = ?
@@ -742,7 +744,13 @@ class AutomationDb {
         userName: override.user_name,
         username: override.username,
       } : { userId: null, userName: null, username: null };
-      return { ...win, ...activeUser, isOverride: Boolean(override.is_reassignment) };
+      return {
+        ...win,
+        ...activeUser,
+        isOverride: Boolean(override.is_reassignment),
+        manualOverrideAt: override.manual_override_at || null,
+        updatedAt: override.updated_at || null,
+      };
     }
 
     const template = this.db.prepare(`
@@ -760,10 +768,12 @@ class AutomationDb {
         userName: template.user_name,
         username: template.username,
         isOverride: false,
+        manualOverrideAt: null,
+        updatedAt: null,
       };
     }
 
-    return { ...win, userId: null, userName: null, username: null, isOverride: false };
+    return { ...win, userId: null, userName: null, username: null, isOverride: false, manualOverrideAt: null, updatedAt: null };
   }
 
   getNextRosterSlotAt(nowMs = Date.now()) {
@@ -771,7 +781,7 @@ class AutomationDb {
     return this.getRosterSlotAt(current.slotEndMs + 1000);
   }
 
-  assignRosterOverride({ shiftDate, dayOfWeek, startTime, endTime, userId, reason = '', updatedBy = null, isReassignment = true }) {
+  assignRosterOverride({ shiftDate, dayOfWeek, startTime, endTime, userId, reason = '', updatedBy = null, isReassignment = true, nowIso = null }) {
     if (!isValidIsoDate(shiftDate)) {
       throw new Error('Invalid shiftDate. Expected YYYY-MM-DD.');
     }
@@ -793,11 +803,12 @@ class AutomationDb {
       ? (existingOverride?.original_user_id ?? template?.user_id ?? null)
       : null;
     const effectiveReassignment = Boolean(isReassignment && originalUserId && originalUserId !== normalizedUserId) ? 1 : 0;
-    const now = new Date().toISOString();
+    const now = nowIso || new Date().toISOString();
+    const manualOverrideAt = isReassignment ? now : null;
 
     this.db.prepare(`
-      INSERT INTO roster_overrides (shift_date, day_of_week, start_time, end_time, user_id, original_user_id, reason, is_reassignment, updated_by, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO roster_overrides (shift_date, day_of_week, start_time, end_time, user_id, original_user_id, reason, is_reassignment, manual_override_at, updated_by, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(shift_date, start_time) DO UPDATE SET
         day_of_week = excluded.day_of_week,
         end_time = excluded.end_time,
@@ -808,9 +819,10 @@ class AutomationDb {
         END,
         reason = excluded.reason,
         is_reassignment = excluded.is_reassignment,
+        manual_override_at = excluded.manual_override_at,
         updated_by = excluded.updated_by,
         updated_at = excluded.updated_at
-    `).run(shiftDate, effectiveDow, startTime, endTime, normalizedUserId, originalUserId, String(reason || '').trim(), effectiveReassignment, updatedBy || null, now);
+    `).run(shiftDate, effectiveDow, startTime, endTime, normalizedUserId, originalUserId, String(reason || '').trim(), effectiveReassignment, manualOverrideAt, updatedBy || null, now);
   }
 
   clearRosterOverride(shiftDate, startTime) {
@@ -861,14 +873,29 @@ class AutomationDb {
     return stmt.all(limit);
   }
 
-  recordShiftStart(dutyEngineerId, shiftId = null) {
-    const now = new Date().toISOString();
+  recordShiftStart(dutyEngineerId, shiftId = null, startedAtIso = new Date().toISOString()) {
     const stmt = this.db.prepare(`
       INSERT INTO shift_executions (shift_id, duty_engineer_id, status, started_at)
       VALUES (?, ?, 'RUNNING', ?)
     `);
-    const res = stmt.run(shiftId, dutyEngineerId, now);
+    const res = stmt.run(shiftId, dutyEngineerId, startedAtIso);
     return res.lastInsertRowid;
+  }
+
+  hasServerRestartedExecutionInSlot(userId, slotStartMs, slotEndMs) {
+    if (!userId) return false;
+    const startIso = new Date(slotStartMs).toISOString();
+    const endIso = new Date(slotEndMs).toISOString();
+    const rows = this.db.prepare(`
+      SELECT id FROM shift_executions
+      WHERE duty_engineer_id = ?
+        AND started_at >= ?
+        AND started_at < ?
+        AND status = 'HALTED'
+        AND halt_reason = 'Server restarted'
+      LIMIT 1
+    `).all(userId, startIso, endIso);
+    return rows.length > 0;
   }
 
   recordShiftHandover(executionId, toUserId) {

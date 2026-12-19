@@ -1,6 +1,8 @@
 {
   "name": "incident-automation",
-  "version": "1.0.0",
+  "version": "1.1.0",
+  "releaseVersion": "1.1",
+  "patchNumber": 1,
   "description": "Fail-proof 8-hour incident monitoring \u2014 email, portal, Teams, alarms",
   "main": "index.js",
   "scripts": {

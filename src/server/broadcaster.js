@@ -15,6 +15,9 @@ let currentStatus = {
   selectedClients: [],
   currentRosterEngineerId: null,
   nextRosterEngineerId: null,
+  startWindowClosed: false,
+  startWindowReason: null,
+  versionInfo: null,
   alarmActive: false,
   alarmType: null, // 'incident' | 'resolved' | null
   alarmSequence: 0,

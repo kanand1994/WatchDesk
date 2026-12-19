@@ -1,0 +1,17 @@
+# Changelog
+
+## v1.1 (Patch #1)
+
+### Added
+- **5-Minute Shift Start Lockout**: Assigned Duty Engineers must start or take handover within 5 minutes (`12:05 PM`, `8:05 PM`, `4:05 AM` IST); past `:05`, Shift Start is blocked unless an Admin reassigns the slot or the server restarted mid-shift.
+- **Explicit Audit Trail for Self-Claimed Handovers**: Incoming Duty Engineers can self-claim handover during the 5-minute handover window (`11:55–12:00`, `19:55–20:00`, `03:55–04:00` IST) when the outgoing engineer fails to initiate it, recording `HANDOVER_NOT_GIVEN` and `HANDOVER_SELF_CLAIMED` in the Admin Audit Trail.
+- **Persistent Portal Incident Lifecycle & Resolved Sound**: Tracks portal `Event ID`s across 5-minute checks, handovers, and restarts; repeats emergency buzzer every 5 minutes until `RESOLVED` (with Grafana OnCall fired once on first detection), then rings a distinct Resolved chime once and stops.
+- **Admin Dashboard 5-Second Auto-Refresh**: Auto-refreshes Admin Dashboard, User Management, and Audit Trail every 5 seconds with a Pause/Resume toggle and last-updated timestamp.
+- **Settings Version & Patch Display**: Displays `v1.1 (Patch #1)` in the top-right corner of Settings for all users, plus `/api/health` and `/api/status` version metadata.
+- **One-Command Server Patcher**: Added `deploy/patch.sh` to apply release patches cleanly without erasing existing users, settings, logs, browser sessions, or SSL configuration.
+
+### Fixed
+- **Portal Midnight `readonly` Date Picker Crash**: Fixed Assertion Portal `Yesterday -> Today` date selection at `00:00–00:10 IST` by clicking `react-date-range` calendar cells instead of calling `.fill()` on `readonly` inputs.
+- **Cross-Browser Buzzer Reliability (Chrome & Safari)**: Fixed un-unlocked login/reloaded tabs, Safari `interrupted` `AudioContext` state, async `resume()` race, and stalled `<audio>` detection; added clickable topbar Buzzer arm indicator.
+- **Handover & Alarm Scoping**: Restricted handover notifications to participating engineers, alarm banner/stop permissions to the target active Duty Engineer, Weekly Roster enforcement across Start Shift & Handover, and fixed false `"Reassigned"` labels on fresh/auto-rotated weeks.
+- **Teams Delivery Verification & Nginx SSE**: Verified Teams compose box clearance and chat pane rendering without duplicate retries, and updated Nginx SSE proxy route from `/api/events` to `/api/stream`.

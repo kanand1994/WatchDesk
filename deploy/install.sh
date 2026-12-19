@@ -146,13 +146,19 @@ log "Deploying application files to ${INSTALL_DIR}..."
 if [[ -f "${SOURCE_DIR}/VERSION" ]]; then
   cp -f "${SOURCE_DIR}/VERSION" "${INSTALL_DIR}/VERSION"
 else
-  (cd "${SOURCE_DIR}" && node -p "require('./package.json').version" > "${INSTALL_DIR}/VERSION")
+  (cd "${SOURCE_DIR}" && node -p "const p=require('./package.json'); p.releaseVersion || p.version" > "${INSTALL_DIR}/VERSION")
+fi
+if [[ -f "${SOURCE_DIR}/PATCH" ]]; then
+  cp -f "${SOURCE_DIR}/PATCH" "${INSTALL_DIR}/PATCH"
+else
+  (cd "${SOURCE_DIR}" && node -p "require('./package.json').patchNumber || 1" > "${INSTALL_DIR}/PATCH")
 fi
 cp -f "${SOURCE_DIR}/index.js" "${INSTALL_DIR}/index.js"
 cp -f "${SOURCE_DIR}/package.json" "${INSTALL_DIR}/package.json"
 cp -f "${SOURCE_DIR}/package-lock.json" "${INSTALL_DIR}/package-lock.json"
 cp -f "${SOURCE_DIR}/.env.example" "${INSTALL_DIR}/.env.example"
 cp -f "${SOURCE_DIR}/README.md" "${INSTALL_DIR}/README.md"
+[[ -f "${SOURCE_DIR}/CHANGELOG.md" ]] && cp -f "${SOURCE_DIR}/CHANGELOG.md" "${INSTALL_DIR}/CHANGELOG.md"
 cp -f "${DEPLOY_DIR}/install.sh" "${INSTALL_DIR}/install.sh"
 cp -f "${DEPLOY_DIR}/uninstall.sh" "${INSTALL_DIR}/uninstall.sh"
 cp -f "${DEPLOY_DIR}/watch-desk.service" "${INSTALL_DIR}/watch-desk.service"

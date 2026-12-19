@@ -130,12 +130,13 @@ test('handover manager enforces single-runner mutual exclusion and roster assign
   // Unassigned slot must reject startShift
   assert.throws(() => hm.startShift(eng1), /No Duty Engineer is assigned/i);
 
-  assignSlotPair(db, eng1.id, eng2.id);
+  const { cur } = assignSlotPair(db, eng1.id, eng2.id);
+  hm.now = () => cur.slotStartMs + 2 * 60000;
 
   // Non-assigned engineer must be rejected even when idle
   assert.throws(() => hm.startShift(eng2), /Only the Duty Engineer assigned to the current shift/i);
 
-  // Assigned Engineer 1 starts shift
+  // Assigned Engineer 1 starts shift within 5-min start window
   const session = hm.startShift(eng1);
   assert.equal(session.dutyEngineer.id, eng1.id);
   assert.equal(hm.isAutomationRunning(), true);
@@ -160,9 +161,9 @@ test('handover manager 5-minute window transfer between Engineer A and Engineer 
   const eng2 = makeEngineerReady(db, 'engineer2');
   const { cur, nxt } = assignSlotPair(db, eng1.id, eng2.id);
 
-  // Start mid-shift
-  const midShiftMs = cur.slotStartMs + 60 * 60000;
-  hm.now = () => midShiftMs;
+  // Start within 5-min start window
+  const startMs = cur.slotStartMs + 2 * 60000;
+  hm.now = () => startMs;
   hm.startShift(eng1);
   assert.equal(hm.getActiveSession().dutyEngineer.username, 'engineer1');
 
@@ -170,9 +171,10 @@ test('handover manager 5-minute window transfer between Engineer A and Engineer 
   assert.throws(() => hm.requestHandover(eng1, eng2), /5-minute handover window/i);
   await assert.rejects(() => hm.acceptHandover(eng2), /5-minute handover window/i);
 
-  // Inside 5-min window (e.g. 3 min before boundary): Engineer B accepts -> aligned to next slot end
+  // Inside 5-min window (e.g. 3 min before boundary): Engineer A requests, Engineer B accepts -> aligned to next slot end
   const windowMs = cur.slotEndMs - 3 * 60000;
   hm.now = () => windowMs;
+  hm.requestHandover(eng1, eng2);
   const newSession = await hm.acceptHandover(eng2);
   assert.equal(newSession.dutyEngineer.username, 'engineer2');
   assert.equal(newSession.endTime, nxt.slotEndMs);
@@ -200,7 +202,7 @@ test('handover manager auto-stops cleanly at boundary and rings only next assign
     stop: () => { stoppedCalled = true; },
   });
 
-  hm.now = () => cur.slotStartMs + 60 * 60000;
+  hm.now = () => cur.slotStartMs + 2 * 60000;
   hm.startShift(eng1);
 
   // At boundary (12:00 / 20:00 / 04:00): stops cleanly to IDLE with NO alarm
@@ -773,7 +775,7 @@ test('two-phase handover flow: A requests -> automation stays running -> B accep
   const { cur, nxt } = assignSlotPair(db, eng1.id, eng2.id);
 
   // 1. Engineer A starts shift -> automation starts
-  hm.now = () => cur.slotStartMs + 30 * 60000;
+  hm.now = () => cur.slotStartMs + 2 * 60000;
   hm.startShift(eng1);
   assert.equal(startCount, 1);
   assert.equal(stopCount, 0);
@@ -868,7 +870,7 @@ test('HTTP API two-phase handover endpoints: request, status notification, accep
 
     const baseNow = Date.now();
     const { cur } = assignSlotPair(db, userA.id, userB.id, baseNow);
-    hm.now = () => cur.slotStartMs + 30 * 60000;
+    hm.now = () => cur.slotStartMs + 2 * 60000;
 
     // 1. A starts shift
     const startRes = await simulateRequest('/api/shift/start', {
@@ -1074,7 +1076,7 @@ test('Grafana Cloud OnCall per-duty-engineer routing, privacy, no Admin/fallback
     const readyEng1 = makeEngineerReady(db, 'engineer1');
     const readyEng2 = makeEngineerReady(db, 'engineer2');
     const { cur } = assignSlotPair(db, readyEng1.id, readyEng2.id);
-    hm.now = () => cur.slotStartMs + 30 * 60000;
+    hm.now = () => cur.slotStartMs + 2 * 60000;
     hm.startShift(readyEng1);
     received.length = 0;
     await hm.autoStopAtSlotBoundary();
@@ -1170,7 +1172,7 @@ test('all three fixed roster boundaries (11:55-12:00, 19:55-20:00, 03:55-04:00 I
   assignSlotPair(db, eng1.id, eng2.id, istTime(2026, 12, 18, 10, 0));
 
   try {
-    hm.now = () => istTime(2026, 12, 18, 10, 0);
+    hm.now = () => istTime(2026, 12, 18, 4, 2);
     const s1 = hm.startShift(eng1);
     assert.equal(s1.endTime, istTime(2026, 12, 18, 12, 0));
     assert.equal(s1.overlapStartTime, istTime(2026, 12, 18, 11, 55));
@@ -1483,7 +1485,7 @@ test('HTTP shift start and handover enforce client selection and reject Coming S
     }
 
     const { cur } = assignSlotPair(db, user1.id, user2.id);
-    hm.now = () => cur.slotStartMs + 30 * 60000;
+    hm.now = () => cur.slotStartMs + 2 * 60000;
 
     // Empty client selection must be rejected
     const emptyStart = await simulateRequest('/api/shift/start', {
@@ -1583,8 +1585,9 @@ test('dashboard alarmCount updates on broadcaster when alarms ring, handover rej
   const { cur } = assignSlotPair(db, eng1.id, eng2.id);
   const hm = new HandoverManager(db);
   hm.setAutomationHooks({ start: () => { }, stop: async () => { } });
-  hm.now = () => cur.slotEndMs - 2 * 60000;
+  hm.now = () => cur.slotStartMs + 2 * 60000;
   hm.startShift(eng1);
+  hm.now = () => cur.slotEndMs - 2 * 60000;
   assert.throws(() => hm.requestHandover(eng1, adminUser), /Duty Engineer/i);
 
   const eng1Login = await simulateRequest('/api/auth/login', {
@@ -1963,6 +1966,7 @@ test('per-engineer Microsoft isolation, mandatory 2FA + Microsoft gates, and SMT
   const freshEng1 = memDb.getUserByUsername('engineer1');
   const freshEng2 = memDb.getUserByUsername('engineer2');
   const { cur } = assignSlotPair(memDb, freshEng1.id, freshEng2.id);
+  hm.now = () => cur.slotStartMs + 2 * 60000;
 
   assert.throws(() => hm.startShift(freshEng1), /Authenticator \(2FA\) is mandatory/i);
 
@@ -1970,8 +1974,8 @@ test('per-engineer Microsoft isolation, mandatory 2FA + Microsoft gates, and SMT
   assert.throws(() => hm.startShift(memDb.getUserByUsername('engineer1')), /Microsoft account.*mandatory/i);
 
   const readyEng1 = makeEngineerReady(memDb, 'engineer1');
-  hm.now = () => cur.slotEndMs - 2 * 60000;
   hm.startShift(readyEng1);
+  hm.now = () => cur.slotEndMs - 2 * 60000;
   hm.requestHandover(readyEng1, freshEng2);
 
   // Incoming Engineer B without 2FA must be rejected
@@ -2233,7 +2237,7 @@ test('permanent user deletion and date-aware weekly roster reassignment + templa
   // Cannot delete a user who has an active shift
   const readyTemp = makeEngineerReady(db, tempUname);
   const { cur: delCur } = assignSlotPair(db, tempUserId, eng2.id);
-  hm.now = () => delCur.slotStartMs + 30 * 60000;
+  hm.now = () => delCur.slotStartMs + 2 * 60000;
   hm.startShift(readyTemp);
   const activeDeleteErr = await simulateRequest(`/api/users/${tempUserId}`, {
     method: 'DELETE',
@@ -2537,5 +2541,288 @@ test('portal unresolved Event ID repeats alarm every 5m without duplicate OnCall
   } finally {
     testDb.close();
     try { fs.rmSync(tmpDbPath, { force: true }); } catch (_) {}
+  }
+});
+
+test('selectPortalDateRange handles readonly react-date-range inputs cleanly without fill timeout', async () => {
+  const { chromium } = require('playwright');
+  const { selectPortalDateRange } = require('../src/portalChecker');
+
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`
+      <div>
+        <button class="rdrStaticRange">Today</button>
+        <input readonly placeholder="Early" value="Dec 20, 2026" />
+        <input readonly placeholder="Continuous" value="Dec 20, 2026" />
+        <div class="rdrCalendarWrapper">
+          <button class="rdrPprevButton">Prev</button>
+          <button class="rdrNextButton">Next</button>
+          <button class="rdrDay"><span class="rdrDayNumber"><span>19</span></span></button>
+          <button class="rdrDay"><span class="rdrDayNumber"><span>20</span></span></button>
+          <button class="rdrDay"><span class="rdrDayNumber"><span>31</span></span></button>
+          <button class="rdrDay"><span class="rdrDayNumber"><span>1</span></span></button>
+        </div>
+      </div>
+      <script>
+        window.__clicked = [];
+        document.querySelectorAll('.rdrStaticRange, .rdrPprevButton, .rdrNextButton, .rdrDay').forEach((el) => {
+          el.addEventListener('click', () => window.__clicked.push(el.innerText.trim()));
+        });
+      </script>
+    `);
+
+    // 1. Same month midnight window (Dec 19 -> Dec 20, 2026)
+    const dec20MidnightIst = Date.UTC(2026, 11, 19, 18, 32, 0); // 00:02 IST Dec 20
+    await selectPortalDateRange(page, dec20MidnightIst, true, 'poc_mt@assertion.cloud');
+    const clicksSameMonth = await page.evaluate(() => window.__clicked.splice(0));
+    assert.deepEqual(clicksSameMonth, ['Today', '19', '20']);
+
+    // 2. Month boundary midnight window (Dec 31 -> Jan 1)
+    const jan1MidnightIst = Date.UTC(2026, 11, 31, 18, 32, 0); // 00:02 IST Jan 1, 2027
+    await selectPortalDateRange(page, jan1MidnightIst, true, 'poc_mt@assertion.cloud');
+    const clicksAcrossMonth = await page.evaluate(() => window.__clicked.splice(0));
+    assert.deepEqual(clicksAcrossMonth, ['Today', 'Prev', '31', 'Next', '1']);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('browser audio topbar arming and alarm playback activate cleanly for target Duty Engineer', async () => {
+  const { chromium } = require('playwright');
+  const alarmBuf = fs.readFileSync(path.join(__dirname, '..', 'sounds', 'alarm.wav'));
+  const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'));
+  const styleCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'));
+  const appJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'));
+
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    await page.route('**/*', async (route) => {
+      const u = route.request().url();
+      if (u.endsWith('/alarm.wav')) return route.fulfill({ status: 200, contentType: 'audio/wav', headers: { 'Accept-Ranges': 'bytes' }, body: alarmBuf });
+      if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
+      if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
+      if (u.includes('/api/auth/me')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 2, username: 'eng1', name: 'Eng 1', role: 'DUTY_ENGINEER', totpEnabled: true, microsoftConnected: true, alarmVolumePercent: 45 } }) });
+      }
+      if (u.includes('/api/status')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, currentRosterEngineerId: 2, nextRosterEngineerId: 3, alarmActive: false, alarmSequence: 0 } }) });
+      }
+      if (u.includes('/api/stream')) {
+        return route.fulfill({ status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: ': ok\n\n' });
+      }
+      if (u.includes('/api/alarm/stop')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true }) });
+      }
+      if (u.includes('/api/')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ users: [], settings: { clients: [] }, roster: { days: [], slots: [] }, alerts: [] }) });
+      }
+      return route.fulfill({ status: 200, contentType: 'text/html', body: indexHtml });
+    });
+
+    await page.addInitScript(() => localStorage.setItem('incident_auth_token', 'fake'));
+    await page.goto('http://watchdesk.test/', { waitUntil: 'networkidle' });
+    await page.click('#topbarAudioArmBtn');
+    await page.waitForTimeout(1350);
+
+    const armedText = await page.textContent('#topbarAudioArmBtn');
+    assert.match(armedText, /45% ARMED/i);
+
+    await page.evaluate(() => {
+      applyStatus({ state: 'RUNNING', activeEngineer: { id: 2, username: 'eng1', name: 'Eng 1' }, alarmActive: true, alarmType: 'incident', alarmSequence: 1, alarmReason: 'TEST INCIDENT' });
+    });
+    await page.waitForTimeout(400);
+
+    const activeState = await page.evaluate(() => ({
+      isAudioPlaying,
+      ctxState: audioCtx?.state,
+      hasBufSrc: Boolean(alarmBufferSource),
+      bannerVisible: !document.getElementById('alarmBanner')?.classList.contains('hidden'),
+    }));
+    assert.equal(activeState.isAudioPlaying, true);
+    assert.equal(activeState.ctxState, 'running');
+    assert.equal(activeState.hasBufSrc, true);
+    assert.equal(activeState.bannerVisible, true);
+
+    await page.click('#silenceAlarmBtn');
+    await page.waitForTimeout(100);
+    const stopped = await page.evaluate(() => isAudioPlaying);
+    assert.equal(stopped, false);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('5-min shift start lockout blocks starts after :05 except Admin reassignment or mid-shift server restart', async () => {
+  const db = new AutomationDb(':memory:');
+  const hm = new HandoverManager(db);
+  hm.setAutomationHooks({ start: () => {}, stop: async () => {} });
+
+  const eng1 = makeEngineerReady(db, 'engineer1');
+  const eng2 = makeEngineerReady(db, 'engineer2');
+  const IST = (5 * 60 + 30) * 60000;
+  const istTime = (y, m, d, hh, mm, ss = 0) => Date.UTC(y, m - 1, d, hh, mm, ss) - IST;
+
+  try {
+    // Slot 12:00 - 20:00 IST on 2026-12-20
+    const { cur } = assignSlotPair(db, eng1.id, eng2.id, istTime(2026, 12, 20, 12, 1));
+
+    // 1. After 12:05:00 (e.g. 12:05:30 IST): fresh start MUST be rejected
+    hm.now = () => istTime(2026, 12, 20, 12, 5, 30);
+    assert.throws(() => hm.startShift(eng1), /Shift start window closed/i);
+    const snap = hm.syncRosterToStatus();
+    assert.equal(snap.startWindowClosed, true);
+
+    // 2. Exception A: Server restarted mid-shift (prior shift_execution halted with 'Server restarted')
+    const restartedExecId = db.recordShiftStart(eng1.id, null, new Date(istTime(2026, 12, 20, 12, 2)).toISOString());
+    db.recordShiftHalt(restartedExecId, 'Server restarted');
+    const resumed = hm.startShift(eng1);
+    assert.equal(resumed.dutyEngineer.id, eng1.id);
+    await hm.stopShift(eng1, 'Cleanup');
+
+    // 3. Slot 20:00 - 04:00 IST: locked after 20:05, unlocked ONLY when Admin explicitly reassigns after 20:05
+    const nightCur = db.getRosterSlotAt(istTime(2026, 12, 20, 20, 1));
+    db.assignRosterOverride({
+      shiftDate: nightCur.shiftDate,
+      dayOfWeek: nightCur.dayOfWeek,
+      startTime: nightCur.startTime,
+      endTime: nightCur.endTime,
+      userId: eng1.id,
+      updatedBy: 1,
+      isReassignment: false,
+      nowIso: new Date(istTime(2026, 12, 20, 19, 0)).toISOString(),
+    });
+    hm.now = () => istTime(2026, 12, 20, 20, 6);
+    assert.throws(() => hm.startShift(eng1), /Shift start window closed/i);
+
+    // Admin reassigns slot to eng2 at 20:08 -> eng2 is allowed to start
+    db.assignRosterOverride({
+      shiftDate: nightCur.shiftDate,
+      dayOfWeek: nightCur.dayOfWeek,
+      startTime: nightCur.startTime,
+      endTime: nightCur.endTime,
+      userId: eng2.id,
+      reason: 'Reassigned after missed start',
+      updatedBy: 1,
+      isReassignment: true,
+      nowIso: new Date(istTime(2026, 12, 20, 20, 8)).toISOString(),
+    });
+    hm.now = () => istTime(2026, 12, 20, 20, 9);
+    const reassignedSession = hm.startShift(eng2);
+    assert.equal(reassignedSession.dutyEngineer.id, eng2.id);
+    await hm.stopShift(eng2, 'Cleanup');
+  } finally {
+    hm.clearTimers();
+    db.close();
+  }
+});
+
+test('self-claimed handover without request records HANDOVER_NOT_GIVEN and HANDOVER_SELF_CLAIMED in Audit Trail', async () => {
+  const db = new AutomationDb(':memory:');
+  const hm = new HandoverManager(db);
+  hm.setAutomationHooks({ start: () => {}, stop: async () => {} });
+
+  const eng1 = makeEngineerReady(db, 'engineer1');
+  const eng2 = makeEngineerReady(db, 'engineer2');
+  const { cur } = assignSlotPair(db, eng1.id, eng2.id);
+
+  try {
+    hm.now = () => cur.slotStartMs + 2 * 60000;
+    hm.startShift(eng1);
+
+    // Jump to 5-min handover window WITHOUT eng1 requesting handover
+    hm.now = () => cur.slotEndMs - 2 * 60000;
+    const sessionB = await hm.acceptHandover(eng2);
+    assert.equal(sessionB.dutyEngineer.id, eng2.id);
+    assert.equal(sessionB.selfClaimed, true);
+
+    const audits = db.getRecentAudits(10);
+    const notGiven = audits.find((a) => a.action === 'HANDOVER_NOT_GIVEN');
+    const selfClaimed = audits.find((a) => a.action === 'HANDOVER_SELF_CLAIMED');
+    assert.ok(notGiven && notGiven.details.includes('did not give handover'));
+    assert.ok(selfClaimed && selfClaimed.details.includes('self-claimed'));
+
+    await hm.stopShift(eng2, 'Cleanup');
+  } finally {
+    hm.clearTimers();
+    db.close();
+  }
+});
+
+test('release version v1.1 (Patch #1) exposed by API and Settings top-right badge + Admin 5s auto-refresh toggle works', async () => {
+  const { chromium } = require('playwright');
+  const pkg = require('../package.json');
+  assert.equal(pkg.releaseVersion, '1.1');
+  assert.equal(pkg.patchNumber, 1);
+
+  const healthRes = await simulateRequest('/api/health');
+  assert.equal(healthRes.status, 200);
+  assert.equal(healthRes.body.version, '1.1');
+  assert.equal(healthRes.body.patchNumber, 1);
+  assert.equal(healthRes.body.versionLabel, 'v1.1 (Patch #1)');
+
+  const statusRes = await simulateRequest('/api/status');
+  assert.equal(statusRes.status, 200);
+  assert.equal(statusRes.body.versionInfo?.label, 'v1.1 (Patch #1)');
+
+  const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'));
+  const styleCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'));
+  const appJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'));
+
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    let dashStatusHits = 0;
+    await page.route('**/*', async (route) => {
+      const u = route.request().url();
+      if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
+      if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
+      if (u.includes('/api/auth/me')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 1, username: 'admin', name: 'Admin', role: 'ADMIN', totpEnabled: true }, versionInfo: { version: '1.1', patchNumber: 1, label: 'v1.1 (Patch #1)' } }) });
+      }
+      if (u.includes('/api/status')) {
+        dashStatusHits += 1;
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.1', patchNumber: 1, label: 'v1.1 (Patch #1)' } }, versionInfo: { version: '1.1', patchNumber: 1, label: 'v1.1 (Patch #1)' } }) });
+      }
+      if (u.includes('/api/users')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ users: [] }) });
+      }
+      if (u.includes('/api/settings')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ settings: { clients: [] } }) });
+      }
+      if (u.includes('/api/roster')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ roster: { days: [], slots: [] } }) });
+      }
+      if (u.includes('/api/audits')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ audits: [] }) });
+      }
+      return route.fulfill({ status: 200, contentType: 'text/html', body: indexHtml });
+    });
+
+    await page.addInitScript(() => localStorage.setItem('incident_auth_token', 'fake-admin'));
+    await page.goto('http://watchdesk.test/', { waitUntil: 'networkidle' });
+
+    // Confirm Settings top-right version badge shows v1.1 (Patch #1)
+    await page.click('[data-tab="settingsTab"]');
+    const badgeVisible = await page.isVisible('#settingsVersionBadge');
+    const badgeText = await page.textContent('#settingsVersionBadge');
+    assert.equal(badgeVisible, true);
+    assert.equal(badgeText.trim(), 'v1.1 (Patch #1)');
+
+    // Return to Admin Dashboard and test Pause/Resume auto-refresh toggle
+    await page.click('[data-tab="adminDashboardTab"]');
+    const refreshStatus = await page.textContent('#adminDashboardTab .admin-refresh-status');
+    assert.match(refreshStatus, /Auto-refresh: 5s/i);
+    await page.click('#adminDashboardTab .admin-refresh-toggle-btn');
+    const pausedStatus = await page.textContent('#adminDashboardTab .admin-refresh-status');
+    assert.match(pausedStatus, /Paused/i);
+    await page.click('#adminDashboardTab .admin-refresh-toggle-btn');
+    const resumedStatus = await page.textContent('#adminDashboardTab .admin-refresh-status');
+    assert.match(resumedStatus, /Auto-refresh: 5s/i);
+    assert.ok(dashStatusHits >= 2);
+  } finally {
+    await browser.close();
   }
 });
