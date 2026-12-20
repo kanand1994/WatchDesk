@@ -59,6 +59,16 @@ for file in install.sh uninstall.sh patch.sh watch-desk.service nginx-watch-desk
   fi
 done
 chmod 755 "${INSTALL_DIR}/install.sh" "${INSTALL_DIR}/uninstall.sh" "${INSTALL_DIR}/patch.sh" 2>/dev/null || true
+ASTERISK_SRC=""
+if [[ -d "${SOURCE_DIR}/asterisk" ]]; then
+  ASTERISK_SRC="${SOURCE_DIR}/asterisk"
+elif [[ -d "${SOURCE_DIR}/deploy/asterisk" ]]; then
+  ASTERISK_SRC="${SOURCE_DIR}/deploy/asterisk"
+fi
+if [[ -n "${ASTERISK_SRC}" ]]; then
+  rm -rf "${INSTALL_DIR:?}/asterisk"
+  cp -r "${ASTERISK_SRC}" "${INSTALL_DIR}/asterisk"
+fi
 
 for dir in src public sounds scripts; do
   rm -rf "${INSTALL_DIR:?}/${dir}"
@@ -68,6 +78,13 @@ done
 if [[ "${LOCK_CHANGED}" == "true" || ! -d "${INSTALL_DIR}/node_modules" ]]; then
   echo "Dependencies changed; running npm ci --omit=dev..."
   (cd "${INSTALL_DIR}" && npm ci --omit=dev)
+fi
+
+# v1.2 routes phone alerts through ALERT_PHONE_PROVIDER (unset = self-hosted Asterisk).
+# Existing installs keep Grafana Cloud OnCall until an admin switches deliberately.
+if [[ -f "${INSTALL_DIR}/.env" ]] && ! grep -qE '^ALERT_PHONE_PROVIDER=' "${INSTALL_DIR}/.env"; then
+  echo "Pinning ALERT_PHONE_PROVIDER=grafana in .env (keeps the current Grafana Cloud OnCall phone alerts)..."
+  printf '\n# Phone alert provider: asterisk | grafana | none (added by patch.sh v1.2)\nALERT_PHONE_PROVIDER=grafana\n' >> "${INSTALL_DIR}/.env"
 fi
 
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}"
@@ -93,6 +110,11 @@ for _ in $(seq 1 15); do
     PATCH_VAL="$(cat "${INSTALL_DIR}/PATCH" 2>/dev/null || echo "1")"
     echo "Patch applied successfully! Watch Desk v$(cat "${INSTALL_DIR}/VERSION") (Patch #${PATCH_VAL}) is running on port ${PORT}."
     echo "Backup saved at: ${BACKUP_DIR}"
+    if [[ -f "${INSTALL_DIR}/.voice-install-state" && -n "${ASTERISK_SRC}" ]]; then
+      VOICE_CIDR_HINT="$(grep -E '^VOICE_CIDR_INSTALLED=' "${INSTALL_DIR}/.voice-install-state" | cut -d"'" -f2 || true)"
+      echo "Voice alerts: Asterisk configs were NOT changed. To apply this release's Asterisk templates run:"
+      echo "  sudo bash ${ASTERISK_SRC}/install-asterisk.sh --configs-only --voice-cidr ${VOICE_CIDR_HINT:-<CIDR>}"
+    fi
     exit 0
   fi
   sleep 1

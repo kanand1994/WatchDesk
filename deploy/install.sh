@@ -5,6 +5,7 @@ set -euo pipefail
 # Usage:
 #   sudo ./install.sh
 #   sudo ./install.sh --domain watchdesk.company.com --email admin@company.com --enable-https
+#   sudo ./install.sh --with-voice --voice-cidr 10.20.0.0/16   # + self-hosted Asterisk voice alerts
 
 APP_NAME="watch-desk"
 SERVICE_USER="watchdesk"
@@ -16,6 +17,8 @@ DOMAIN=""
 EMAIL=""
 ENABLE_HTTPS="false"
 SKIP_VERIFY="false"
+WITH_VOICE="false"
+VOICE_CIDR=""
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEPLOY_DIR="${SCRIPT_DIR}"
@@ -45,6 +48,8 @@ while [[ $# -gt 0 ]]; do
     --port) PORT="${2:-3000}"; shift 2 ;;
     --enable-https) ENABLE_HTTPS="true"; shift ;;
     --skip-verify) SKIP_VERIFY="true"; shift ;;
+    --with-voice) WITH_VOICE="true"; shift ;;
+    --voice-cidr) VOICE_CIDR="${2:-}"; shift 2 ;;
     -h|--help)
       cat <<EOF
 Usage: sudo ./install.sh [options]
@@ -53,6 +58,9 @@ Usage: sudo ./install.sh [options]
   --port <port>       Internal Node.js port (default: 3000)
   --enable-https      Attempt Certbot HTTPS setup after Nginx starts
   --skip-verify       Skip SHA-256 package integrity check
+  --with-voice        Also build Asterisk 22 LTS and set up self-hosted voice alerts
+  --voice-cidr <cidr> Required with --with-voice: office/VPN network the phones register
+                      from (e.g. 10.20.0.0/16). SIP/RTP are accepted only from there.
 EOF
       exit 0
       ;;
@@ -61,6 +69,13 @@ EOF
 done
 
 [[ "${EUID}" -eq 0 ]] || die "Run as root: sudo ./install.sh"
+if [[ "${WITH_VOICE}" == "true" ]]; then
+  [[ -n "${VOICE_CIDR}" ]] || die "--with-voice requires --voice-cidr <CIDR> (the network your phones register from). There is no default."
+  [[ "${VOICE_CIDR}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] || die "Invalid --voice-cidr '${VOICE_CIDR}' (expected e.g. 10.20.0.0/16)."
+  [[ -f "${DEPLOY_DIR}/asterisk/install-asterisk.sh" ]] || die "asterisk/install-asterisk.sh not found next to install.sh."
+elif [[ -n "${VOICE_CIDR}" ]]; then
+  die "--voice-cidr only makes sense together with --with-voice."
+fi
 command -v dnf >/dev/null 2>&1 || die "dnf not found — this installer targets RHEL 9.x (or Rocky/Alma 9)."
 
 if [[ -z "${DOMAIN}" && -t 0 ]]; then
@@ -170,6 +185,10 @@ for dir in src public sounds scripts; do
   rm -rf "${INSTALL_DIR:?}/${dir}"
   cp -r "${SOURCE_DIR}/${dir}" "${INSTALL_DIR}/${dir}"
 done
+if [[ -d "${DEPLOY_DIR}/asterisk" ]]; then
+  rm -rf "${INSTALL_DIR:?}/asterisk"
+  cp -r "${DEPLOY_DIR}/asterisk" "${INSTALL_DIR}/asterisk"
+fi
 
 # 7. Create .env on first install only (never overwrite existing customer settings/secrets)
 SCHEME="http"
@@ -315,6 +334,16 @@ ENABLED_CERTBOT_TIMER='${ENABLED_CERTBOT_TIMER}'
 EOF
 chmod 600 "${STATE_FILE}"
 
+# 12. Optional self-hosted voice alerts (Asterisk). Runs from the root-owned release
+#     directory, not the service-owned copy in ${INSTALL_DIR}.
+VOICE_STATUS="not installed (re-run with --with-voice --voice-cidr <CIDR> to add)"
+if [[ "${WITH_VOICE}" == "true" ]]; then
+  log "Installing self-hosted voice alerts (Asterisk) for voice network ${VOICE_CIDR}..."
+  bash "${DEPLOY_DIR}/asterisk/install-asterisk.sh" --voice-cidr "${VOICE_CIDR}" --app-dir "${INSTALL_DIR}" \
+    || die "Voice setup failed. See ${INSTALL_DIR}/voice-install.log or /tmp/watchdesk-asterisk-install.log"
+  VOICE_STATUS="Asterisk installed, phones allowed from ${VOICE_CIDR} (see voice-install.log)"
+fi
+
 mv -f "${LOG_FILE}" "${INSTALL_DIR}/install.log" 2>/dev/null || true
 
 HOST_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
@@ -335,6 +364,7 @@ cat <<EOF
   Config (.env)  : ${INSTALL_DIR}/.env
   Nginx Site     : ${NGINX_CONF} (${HTTPS_STATUS})
   Web Console    : ${ACCESS_URL}
+  Voice Alerts   : ${VOICE_STATUS}
 
   Next Steps:
   1. Open ${ACCESS_URL} in your browser.

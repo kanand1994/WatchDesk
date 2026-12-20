@@ -1,0 +1,29 @@
+[Unit]
+Description=Asterisk PBX for Watch Desk self-hosted voice alerts
+After=network-online.target
+Wants=network-online.target
+Before=watch-desk.service
+
+[Service]
+Type=simple
+User=asterisk
+Group=asterisk
+ExecStart=/usr/sbin/asterisk -f -n -C /etc/asterisk/asterisk.conf
+ExecReload=/usr/sbin/asterisk -rx "core reload"
+ExecStop=/usr/sbin/asterisk -rx "core stop gracefully"
+RuntimeDirectory=asterisk
+RuntimeDirectoryMode=0750
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+LimitNOFILE=8192
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=asterisk
+
+[Install]
+WantedBy=multi-user.target

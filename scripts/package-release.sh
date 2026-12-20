@@ -32,6 +32,8 @@ for dir in src public sounds scripts; do
   cp -r "${dir}" "${STAGE_DIR}/${dir}"
 done
 rm -f "${STAGE_DIR}/scripts/package-release.sh"
+cp -r deploy/asterisk "${STAGE_DIR}/asterisk"
+chmod 755 "${STAGE_DIR}/asterisk/install-asterisk.sh"
 
 # Remove macOS / dev / local state artifacts and extended attributes (e.g. com.apple.provenance)
 find "${STAGE_DIR}" -name ".DS_Store" -delete

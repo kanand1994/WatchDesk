@@ -568,6 +568,65 @@ test('endpoint monitor: offline > 3 min raises buzzer + warning + audit once; cl
   assert.equal(status.voiceEndpointWarning, null);
 });
 
+test('voice_provision: keeps passwords, adds/rotates/removes extensions, rejects duplicates and unsafe values', () => {
+  const { planProvisioning, renderUsersConf, parseUsersConf, newSipPassword } = require('../src/voice/provision');
+  let n = 0;
+  const generate = () => `GeneratedPassw0rd_${String(++n).padStart(6, '0')}`;
+  const users = [
+    { id: 1, username: 'alice', voice_endpoint: 'PJSIP/1001', active: 1 },
+    { id: 2, username: 'bob', voice_endpoint: 'PJSIP/1002', active: 1 },
+    { id: 3, username: 'carol', voice_endpoint: 'PJSIP/1003', active: 0 },
+    { id: 4, username: 'dave', voice_endpoint: 'SIP/trunk-later', active: 1 },
+    { id: 5, username: 'erin', voice_endpoint: '', active: 1 },
+  ];
+  const first = planProvisioning(users, '', { generate });
+  assert.deepEqual(first.created.map((d) => d.ext), ['1001', '1002'], 'inactive, non-PJSIP and empty are skipped');
+  const text = renderUsersConf(first.entries);
+  assert.match(text, /^\[1001\]\(watchdesk-endpoint\)$/m);
+  assert.match(text, /^\[1002\]\(watchdesk-auth\)\nusername = 1002\npassword = GeneratedPassw0rd_000002$/m);
+  assert.ok(!/alice|bob/.test(text), 'no WatchDesk usernames in the Asterisk file');
+  assert.deepEqual([...parseUsersConf(text)], [['1001', 'GeneratedPassw0rd_000001'], ['1002', 'GeneratedPassw0rd_000002']]);
+
+  // Re-run: unchanged passwords; bob rotated; alice removed (deactivated); carol reactivated.
+  users[0].active = 0;
+  users[2].active = 1;
+  const second = planProvisioning(users, text, { generate, rotateUserIds: new Set([2]) });
+  assert.deepEqual(second.removed, ['1001']);
+  assert.deepEqual(second.rotated.map((d) => d.ext), ['1002']);
+  assert.deepEqual(second.created.map((d) => d.ext), ['1003']);
+  const third = planProvisioning(users, renderUsersConf(second.entries), { generate });
+  assert.equal(third.created.length + third.rotated.length, 0, 'idempotent');
+  assert.deepEqual(third.kept.map((d) => d.ext), ['1002', '1003']);
+
+  users.push({ id: 6, username: 'frank', voice_endpoint: 'PJSIP/1002', active: 1 });
+  assert.throws(() => planProvisioning(users, '', { generate }), /1002 is assigned to two users/);
+  assert.throws(() => renderUsersConf([{ ext: '1001', userId: 1, password: 'short' }]), /Unsafe SIP password/);
+  assert.throws(() => renderUsersConf([{ ext: '10]01', userId: 1, password: newSipPassword() }]), /Unsafe extension/);
+  assert.match(newSipPassword(), /^[A-Za-z0-9_-]{24}$/);
+});
+
+test('doctor --voice: required modules come from modules.conf; module show parsing', () => {
+  const { requiredModules, parseModuleShow, missingOrStopped } = require('../src/voice/doctor');
+  const required = requiredModules(fs.readFileSync(path.join(__dirname, '..', 'deploy', 'asterisk', 'conf', 'modules.conf'), 'utf8'));
+  for (const m of ['pbx_config.so', 'app_playback.so', 'app_read.so', 'app_echo.so', 'res_curl.so', 'func_curl.so', 'res_stasis.so', 'res_ari.so',
+    'res_ari_channels.so', 'res_ari_endpoints.so', 'res_pjsip_authenticator_digest.so', 'res_pjsip_registrar.so', 'res_pjsip_nat.so', 'res_pjsip_acl.so',
+    'codec_ulaw.so', 'format_wav.so', 'res_security_log.so']) {
+    assert.ok(required.includes(m), `${m} is required`);
+  }
+  const sample = [
+    'Module                         Description                              Use Count  Status      Support Level',
+    'app_echo.so                    Simple Echo Application                  0          Running              core',
+    'res_curl.so                    cURL Resource Module                     1          Running              core',
+    'func_curl.so                   Load external URL                        0          Not Running          core',
+    'res_ari.so                     Asterisk RESTful Interface               5          Running              core',
+    '4 modules loaded',
+  ].join('\n');
+  const shown = parseModuleShow(sample);
+  assert.equal(shown.get('app_echo.so'), 'Running');
+  assert.equal(shown.get('func_curl.so'), 'Not Running');
+  assert.deepEqual(missingOrStopped(['app_echo.so', 'func_curl.so', 'res_ari.so', 'app_read.so'], shown), ['func_curl.so (Not Running)', 'app_read.so (not loaded)']);
+});
+
 const { EventEmitter } = require('node:events');
 
 function simulateRequest(server, pathname, { method = 'GET', token = null, body = null } = {}) {
