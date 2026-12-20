@@ -10,7 +10,8 @@
 - **Voice Escalation card** on the engineer and Admin dashboards: live calls, joined alerts, an **Acknowledge & Stop Calls** button, the call log and a "nobody dialable" error (`VOICE_NO_DIALABLE_TARGET`).
 - **Phone readiness**: User Management shows each extension online/offline. Start Shift / Accept Handover warns when the engineer's or backup's phone is offline (or the engineer uses iOS) and continues only after **I understand, continue** (audited as `VOICE_OFFLINE_ACKNOWLEDGED`). During a shift the on-shift phone is checked every 60 s; offline for more than 3 minutes raises the engineer's buzzer, a dashboard warning and `VOICE_ENDPOINT_OFFLINE` (cleared with `VOICE_ENDPOINT_ONLINE`).
 - **Test calls** for engineers (themselves) and Admins (anyone), plus echo test extension `600` on every phone.
-- **Installer**: `sudo ./install.sh --with-voice --voice-cidr <CIDR>` builds Asterisk 22 LTS from source (SHA-256 verified), configures it, opens SIP/RTP only to that network, provisions extensions and runs health checks. `scripts/voice_provision.js` creates/rotates SIP accounts from User Management; `node scripts/doctor.js --voice` checks the whole voice stack.
+- **Installer**: `sudo ./install.sh --with-voice --voice-cidr <CIDR>` builds Asterisk 22 LTS from source, configures it, opens SIP/RTP only to that network, provisions extensions and runs health checks. `voice_provision.js` creates/rotates SIP accounts from User Management, and `voice_doctor.js` checks the whole voice stack. Both run as root from a root-owned copy in `/usr/local/lib/watch-desk/voice/`.
+- **Voice system down**: if Asterisk is unreachable for more than 3 minutes, every dashboard (Admins included) shows a distinct **Voice system down** warning and `VOICE_ASTERISK_UNREACHABLE` is audited once. The on-shift engineer's phone also counts as offline. `VOICE_ASTERISK_REACHABLE` is audited when it recovers.
 
 ### Changed
 - **Phone provider switch** `ALERT_PHONE_PROVIDER=asterisk|grafana|none` (unset = `asterisk`). The Grafana Cloud OnCall path is unchanged. **`patch.sh` pins `ALERT_PHONE_PROVIDER=grafana` on existing servers**, so upgrading never changes how phones ring until an Admin switches deliberately.
@@ -18,6 +19,8 @@
 - The dashboard **Acknowledge** button and `/api/alarm/stop` also acknowledge the voice escalation.
 
 ### Security
+- **Signed Asterisk source**: the build stops unless `asterisk-<version>.tar.gz.asc` verifies against the pinned Asterisk Development Team release key (`F2FC93DB7587BD1FB49E045A5D984BE337191CE7`; sources in the README). The tarball SHA-256 is pinned in addition after the staging run.
+- **No root execution of service-writable code (voice parts)**: the voice tools root runs are installed root-owned (`root:root 0755`) in `/usr/local/lib/watch-desk/voice/` and use Node built-ins only. The voice install state lives in root-only `/var/lib/watch-desk-voice/` and is parsed, never sourced. `install-asterisk.sh` refuses to run from `/opt/watch-desk` and refuses to write through symlinks there.
 - SIP and RTP are accepted only from `--voice-cidr`: firewalld rich rules in the default zone plus a PJSIP ACL on registrations and contacts. No anonymous/guest endpoint, no outbound dialling, one phone per extension, 24-character random SIP passwords.
 - ARI listens on `127.0.0.1` only; its password is generated, kept in `.env` (mode 600) and stored as a SHA-512 crypt hash in `ari.conf`. Phone acknowledgements arrive on a separate loopback-only listener and are verified with a per-call HMAC token.
 - Failed SIP registrations are written to `/var/log/asterisk/security.log` (fail2ban optional, see README).
@@ -25,6 +28,9 @@
 ### Known limitations (Phase 1)
 - **iOS**: Linphone on iPhone cannot reliably ring in the background without Apple push through a third-party service. iOS engineers rely on the console/browser buzzer; this is shown in settings, User Management and the Start Shift check.
 - Softphone extensions only; a SIP trunk to real phone numbers is a later configuration change (the dial target is already an abstract `PJSIP/...` string).
+
+### Known issue / follow-up (pre-existing, not changed in this release)
+- `/opt/watch-desk` is owned by the `watchdesk` service account, yet root still uses some of it. `install.sh`, `uninstall.sh` and `patch.sh` are copied there and may be run as root from that path. `uninstall.sh` and `install.sh` also `source` `/opt/watch-desk/.install-state`, and `chmod`/`chown` files there. A compromised service account could therefore get code executed as root. Until this is fixed, run these scripts only from a root-owned extracted release directory. Follow-up: root-owned install state and scripts, as already done for the voice parts above.
 
 ## v1.1 (Patch #1)
 

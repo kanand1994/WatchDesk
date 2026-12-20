@@ -114,16 +114,19 @@ sudo ./install.sh --with-voice --voice-cidr 10.20.0.0/16      # use YOUR office/
 sudo bash ./asterisk/install-asterisk.sh --voice-cidr 10.20.0.0/16
 ```
 `install-asterisk.sh` does the following:
-1. Builds Asterisk 22 LTS from source and verifies the tarball's SHA-256. It prints the hash; pin it on later installs with `--asterisk-sha256`.
+1. Builds Asterisk 22 LTS from source. It refuses to build unless the tarball's OpenPGP signature verifies against the pinned Asterisk release key (see [Asterisk source verification](#asterisk-source-verification)). It also prints the SHA-256; after staging this is pinned as well (`--asterisk-sha256`).
 2. Installs `espeak-ng` + `sox` for the spoken prompts.
 3. Writes `/etc/asterisk`, the systemd unit, logrotate and the firewalld rules.
 4. Generates the ARI password into `/opt/watch-desk/.env` and runs the health checks.
+5. Installs the voice tools that run as root into a **root-owned** directory, `/usr/local/lib/watch-desk/voice/`. Root never executes code from `/opt/watch-desk`, which the service account can write to.
+
+Run it from the extracted release directory; it refuses to run from `/opt/watch-desk`.
 
 If `ALERT_PHONE_PROVIDER` is already set (for example `grafana`, pinned by `patch.sh` on upgraded servers), it is left alone. Switch it to `asterisk` in `/opt/watch-desk/.env` once the phones are tested, then `sudo systemctl restart watch-desk`.
 
 ### Give each engineer an extension
 1. Admin → **Settings → User Management → Set Ext.**, e.g. `PJSIP/1001`.
-2. On the server: `sudo node /opt/watch-desk/scripts/voice_provision.js`. It prints **new SIP passwords once**. Hand each engineer only their own line. Re-running keeps existing passwords. Use `--rotate <username>` (or `--rotate-all`) for new ones; deactivated users are removed.
+2. On the server: `sudo node /usr/local/lib/watch-desk/voice/scripts/voice_provision.js`. It prints **new SIP passwords once**. Hand each engineer only their own line. Re-running keeps existing passwords. Use `--rotate <username>` (or `--rotate-all`) for new ones; deactivated users are removed.
 
 ### Linphone setup (Android)
 1. Install **Linphone**. In the assistant choose **Use SIP account**: *Username* = extension (e.g. `1001`), *Password* = from step 2 above, *Domain* = the server's address on the voice network, *Transport* = **UDP**.
@@ -136,6 +139,7 @@ If `ALERT_PHONE_PROVIDER` is already set (for example `grafana`, pinned by `patc
 ### During a shift
 - Start Shift / Accept Handover checks that your phone and your backup's phone are online. If not, it lists the problems and continues only after **I understand, continue**, which is written to the audit log.
 - Your phone is checked every 60 s. Offline for more than 3 minutes raises your browser buzzer and a dashboard warning (`VOICE_ENDPOINT_OFFLINE` in the audit trail).
+- If Asterisk itself is unreachable for more than 3 minutes, every dashboard (Admins included) shows **Voice system down**, because nobody can be phoned. This is audited as `VOICE_ASTERISK_UNREACHABLE`, and the on-shift engineer also gets the phone-offline buzzer. It clears automatically (`VOICE_ASTERISK_REACHABLE`).
 
 ### Security notes
 - PJSIP ACL + firewalld rich rules restrict SIP/RTP to `--voice-cidr`. Rich rules are used instead of a dedicated source zone, because such a zone would also capture SSH/HTTPS from that range. There is no anonymous or guest access, no outbound dialling, and only one phone per extension.
@@ -143,9 +147,20 @@ If `ALERT_PHONE_PROVIDER` is already set (for example `grafana`, pinned by `patc
 - Failed registrations are logged to `/var/log/asterisk/security.log` and `messages.log`. **fail2ban (optional, EPEL):** `sudo dnf install fail2ban`, then enable the stock `asterisk` jail with `logpath = /var/log/asterisk/messages.log` in `/etc/fail2ban/jail.d/asterisk.local`.
 - SELinux stays enforcing. The installer only relabels files and reports any denials; policy additions are reviewed from `audit2allow` output on staging (see `docs/voice-staging-test.md`).
 
+### Asterisk source verification
+The installer downloads `asterisk-<version>.tar.gz` and its `.asc` signature from `downloads.asterisk.org`. It fetches the release key from `keyserver.ubuntu.com` (fallback: `keys.openpgp.org`), or uses a file you pass with `--asterisk-gpg-key <file>` on offline hosts.
+
+The keyserver is not trusted: the key must have the fingerprint pinned in `deploy/asterisk/install-asterisk.sh`, and the signature must be a valid `GOODSIG`/`VALIDSIG` from that key. Otherwise the install stops. An expired, revoked, missing or foreign signature also stops the install.
+
+Pinned key: **Asterisk Development Team `<asteriskteam@digium.com>`**, fingerprint **`F2FC 93DB 7587 BD1F B49E 045A 5D98 4BE3 3719 1CE7`** (long ID `5D984BE337191CE7`). Asterisk does not publish this fingerprint on an official web page. It was cross-checked against:
+- [Debian's asterisk changelog](http://metadata.ftp-master.debian.org/changelogs/main/a/asterisk/unstable_changelog): entry `1:16.12.0~dfsg-1` "Add new upstream signing key F2FC93DB7587BD1FB49E045A5D984BE337191CE7 Asterisk Development Team", and `1:22.1.0` "trust only upstream team signing key 5D984BE337191CE7".
+- [Asterisk community forum](https://community.asterisk.org/t/gpg-key-for-downloads-asterisk-org/87164): `gpg --verify` of downloads.asterisk.org tarballs reports "Good signature from Asterisk Development Team", key `5D984BE337191CE7`.
+
+If Asterisk ever rotates this key, the install fails closed; update the fingerprint in the script only after confirming the new key from these sources.
+
 ### Troubleshooting
 ```bash
-sudo node /opt/watch-desk/scripts/doctor.js --voice      # modules, ARI, ack listener, sounds, TTS
+sudo node /usr/local/lib/watch-desk/voice/scripts/voice_doctor.js      # modules, ARI, ack listener, sounds, TTS
 sudo asterisk -rx "pjsip show contacts"                   # which phones are registered
 sudo journalctl -u asterisk -n 50; sudo tail -f /var/log/asterisk/messages.log
 ```
@@ -229,8 +244,8 @@ Visit **http://localhost:3000** in any modern browser.
 | `npm run setup -- --user <username>` | Optional local CLI helper to log into an engineer's Microsoft profile on desktop |
 | `npm test` | Runs full verification suite (`node --test` integration checks + OTP extraction cases) |
 | `npm run doctor` | Verifies India timezone, desktop audio dependencies, writable paths, and Chromium launch |
-| `sudo node scripts/doctor.js --voice` | Verifies the self-hosted voice stack (Asterisk modules, ARI, ack listener, prompts, TTS) |
-| `sudo node scripts/voice_provision.js` | Creates/updates Asterisk SIP extensions from User Management (`--rotate <user>`, `--dry-run`) |
+| `sudo node /usr/local/lib/watch-desk/voice/scripts/voice_doctor.js` | Verifies the self-hosted voice stack (Asterisk modules, ARI, ack listener, prompts, TTS) |
+| `sudo node /usr/local/lib/watch-desk/voice/scripts/voice_provision.js` | Creates/updates Asterisk SIP extensions from User Management (`--rotate <user>`, `--dry-run`) |
 | `npm run test:voice` | Runs the voice escalation tests against a mock Asterisk ARI |
 | `npm run stop:alarm` | Externally cancels active local desktop alarms and resets volume to 25% |
 | `npm run start:cli` | Runs legacy standalone CLI mode |
@@ -278,7 +293,8 @@ Visit **http://localhost:3000** in any modern browser.
 ├── deploy/asterisk/                 # Asterisk 22 LTS installer, config templates, systemd unit (--with-voice)
 └── scripts/
     ├── test_voice.js                # Voice escalation tests against a mock Asterisk ARI
-    ├── voice_provision.js           # WatchDesk users -> Asterisk PJSIP extensions
+    ├── voice_provision.js           # WatchDesk users -> Asterisk PJSIP extensions (root-owned copy runs it)
+    ├── voice_doctor.js              # Voice stack health check (root-owned copy runs it)
     ├── test_enterprise.js           # RBAC, 2FA, Microsoft gates, mail fallback, handover & abort tests
     ├── test_parity.js               # Timezone, Teams (You) formatting & portal deduplication tests
     ├── test_reporting.js            # Legacy CLI gated reporting tests

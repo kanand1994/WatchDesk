@@ -13,11 +13,16 @@ Placeholders: `<CIDR>` = office/VPN range the phones use, `<SERVER>` = the serve
 - [ ] `getenforce` prints `Enforcing`; `systemctl is-active firewalld` prints `active`.
 - [ ] Fresh install: `sudo ./install.sh --with-voice --voice-cidr <CIDR>`. For an existing install: `sudo bash ./asterisk/install-asterisk.sh --voice-cidr <CIDR>`.
 - [ ] Without `--voice-cidr`, or with `0.0.0.0/0`, the installer refuses to run.
-- [ ] Log shows `SHA-256 verified against official asterisk-22.x.y.tar.gz.sha256: <hash>`.
-      **Send back:** the version and hash, so they can be pinned (`--asterisk-sha256`).
+- [ ] Log shows `OpenPGP signature verified: asterisk-22.x.y.tar.gz signed by F2FC93DB7587BD1FB49E045A5D984BE337191CE7`, then `SHA-256 of the verified tarball: <hash>`.
+      **Send back:** the version and hash, so they can be pinned (`ASTERISK_SHA256`).
+- [ ] Negative test (it stops before building anything): export any other public key, e.g. `gpg --export -a <some-other-key> > /tmp/wrong.asc`, then run
+      `sudo bash ./asterisk/install-asterisk.sh --voice-cidr <CIDR> --asterisk-version 22.11.0 --asterisk-gpg-key /tmp/wrong.asc`.
+      The install must stop with "The imported key is not F2FC93DB…", and Asterisk is not rebuilt or reconfigured.
+- [ ] Running `sudo bash /opt/watch-desk/asterisk/install-asterisk.sh ...` is impossible (the file is not there) and the installer refuses any copy under `/opt/watch-desk`.
+- [ ] `ls -ld /usr/local/lib/watch-desk/voice /usr/local/lib/watch-desk/voice/scripts/*` shows `root root`, with no write bit for group/other. `ls -ld /var/lib/watch-desk-voice` shows `drwx------ root root`.
 - [ ] `/usr/sbin/asterisk -V` prints `Asterisk 22.x.y`.
 - [ ] `systemctl status asterisk watch-desk`: both `active (running)`.
-- [ ] `sudo node /opt/watch-desk/scripts/doctor.js --voice` prints `Voice check: all good.`
+- [ ] `sudo node /usr/local/lib/watch-desk/voice/scripts/voice_doctor.js` prints `Voice check: all good.`
       **Send back:** the full output if anything fails.
 - [ ] `sudo asterisk -rx "module show like pjsip"` lists `res_pjsip_registrar.so`, `res_pjsip_authenticator_digest.so`, `res_pjsip_nat.so` and `res_pjsip_acl.so` as **Running**. `res_pjsip_endpoint_identifier_anonymous.so` is **not** loaded.
 - [ ] `sudo firewall-cmd --list-rich-rules` shows exactly 3 rules for `<CIDR>`: 5060/udp, 5060/tcp, 10000-10100/udp.
@@ -27,7 +32,7 @@ Placeholders: `<CIDR>` = office/VPN range the phones use, `<SERVER>` = the serve
 ## 2. Provision two extensions
 
 - [ ] As Admin, open User Management → **Set Ext.**: engineer A = `PJSIP/1001`, engineer B = `PJSIP/1002`.
-- [ ] `sudo node /opt/watch-desk/scripts/voice_provision.js` prints `new 2` and two credential lines.
+- [ ] `sudo node /usr/local/lib/watch-desk/voice/scripts/voice_provision.js` prints `new 2` and two credential lines.
 - [ ] `ls -l /etc/asterisk/pjsip_watchdesk_users.conf` shows `-rw-r----- root asterisk`.
 - [ ] Running it again prints `new 0, unchanged 2` and no passwords.
 - [ ] User Management shows both extensions as **Offline** (no phone registered yet).
@@ -77,6 +82,11 @@ Placeholders: `<CIDR>` = office/VPN range the phones use, `<SERVER>` = the serve
 - [ ] During a running shift, leave phone A offline. After 3 to 4 minutes A's browser buzzer sounds, the dashboard shows "PHONE OFFLINE", and `VOICE_ENDPOINT_OFFLINE` is audited.
 - [ ] Turn phone A back on. The warning clears, the buzzer stops (if it was the phone-offline alarm), and `VOICE_ENDPOINT_ONLINE` is audited.
 
+## 8b. Voice system down
+
+- [ ] `sudo systemctl stop asterisk`. Within 3 to 4 minutes **both** the engineer and Admin dashboards show **Voice system down**, and `VOICE_ASTERISK_UNREACHABLE` is audited once. With a shift running, the on-shift engineer also gets the phone-offline buzzer.
+- [ ] `sudo systemctl start asterisk`. Within about 1 minute the warning clears and `VOICE_ASTERISK_REACHABLE` is audited.
+
 ## 9. Restart mid-escalation
 
 - [ ] Start an escalation, and while phone A is ringing run `sudo systemctl restart watch-desk`.
@@ -100,4 +110,4 @@ Placeholders: `<CIDR>` = office/VPN range the phones use, `<SERVER>` = the serve
 
 ---
 
-**Send back summary:** the Asterisk version + SHA-256, the `doctor.js --voice` output, any `audit2allow` output, and any unticked box with what you saw.
+**Send back summary:** the Asterisk version + SHA-256, the `voice_doctor.js` output, any `audit2allow` output, and any unticked box with what you saw.
