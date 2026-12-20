@@ -405,6 +405,7 @@
       </section>
 
       <!-- Self-hosted Voice Escalation (rendered by app.js when ALERT_PHONE_PROVIDER=asterisk) -->
+      <div id="voiceEndpointWarning" class="alert-error hidden" role="alert" style="margin-bottom:1rem;"></div>
       <section id="voiceEscalationPanel" class="settings-card settings-card-wide voice-panel hidden"></section>
 
       <!-- Live Terminal Console -->
@@ -573,6 +574,7 @@
           </div>
         </section>
 
+        <div id="adminVoiceEndpointWarning" class="alert-error hidden" role="alert" style="margin-bottom:1rem;"></div>
         <section id="adminVoiceEscalationPanel" class="settings-card settings-card-wide voice-panel hidden"></section>
 
         <section class="settings-card settings-card-wide" style="margin-bottom: 1.15rem;">
@@ -1215,6 +1217,17 @@
               <span id="myVoiceEndpoint" style="font-family: var(--font-mono);">Not assigned</span><br>
               Extensions and SIP passwords are assigned by an Admin. Your phone must be on the office network or VPN, with Linphone allowed to run in the background.
             </div>
+            <div class="form-group" style="margin: 1rem 0 0;">
+              <label for="myVoiceDevice">Phone platform (Linphone runs on)</label>
+              <select id="myVoiceDevice" class="select-control" style="width: 100%;">
+                <option value="">Not set</option>
+                <option value="android">Android</option>
+                <option value="ios">iPhone (iOS)</option>
+              </select>
+            </div>
+            <div id="myVoiceIosNote" class="alert-error hidden" style="margin: 0.75rem 0 0;">
+              iOS (Phase 1): Linphone on iPhone cannot reliably ring while it is in the background, because that needs Apple push via a third-party service. Keep the WatchDesk console open during your shift: the browser buzzer is your primary alert. Phone calls are best-effort only.
+            </div>
             <div id="myVoiceSuccess" class="alert-success hidden" style="margin: 1rem 0 0;"></div>
             <div id="myVoiceError" class="alert-error hidden" style="margin: 1rem 0 0;"></div>
             <div class="modal-footer" style="justify-content: flex-end; margin-top: 0.75rem;">
@@ -1411,6 +1424,22 @@
           <button type="submit" class="btn btn-primary">Create User</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Modal: Voice readiness warnings before Start Shift / Accept Handover -->
+  <div id="voiceReadinessModal" class="modal-overlay hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Voice alerts are not fully ready</h3>
+        <p class="subtitle">Phone escalation may not reach the right person during this shift:</p>
+      </div>
+      <ul id="voiceReadinessList" style="margin: 0 0 1rem 1.1rem; line-height: 1.5; color: var(--text-secondary);"></ul>
+      <p class="subtitle" style="margin-bottom: 1rem;">Fix the phone (open Linphone, check network/VPN) or continue anyway. Continuing is recorded in the audit log.</p>
+      <div class="modal-footer">
+        <button type="button" id="voiceReadinessCancelBtn" class="btn btn-outline">Cancel</button>
+        <button type="button" id="voiceReadinessContinueBtn" class="btn btn-warning">I understand, continue</button>
+      </div>
     </div>
   </div>
 

@@ -2384,6 +2384,8 @@ input:focus {
 
 /* ── Self-hosted voice escalation ───────────────────────────────────────── */
 .voice-panel { margin-bottom: 1.15rem; }
+/* Opened on top of the Accept Handover modal. */
+#voiceReadinessModal.modal-overlay { z-index: 110; }
 .voice-panel .voice-open-summary { display: flex; flex-wrap: wrap; gap: 0.5rem 1.25rem; align-items: center; font-size: 0.82rem; margin-bottom: 0.75rem; }
 .voice-panel .voice-keys { display: flex; flex-wrap: wrap; gap: 0.35rem; }
 .voice-settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0 1rem; }

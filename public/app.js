@@ -102,9 +102,48 @@ async function apiRequest(endpoint, method = 'GET', body = null) {
     if (res.status === 401 && authToken && !isCredentialEndpoint) {
       handleLogout();
     }
-    throw new Error(data.error || `HTTP error ${res.status}`);
+    const err = new Error(data.error || `HTTP error ${res.status}`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
   }
   return data;
+}
+
+/**
+ * Shift start / handover accept: if the server's voice readiness check finds problems,
+ * show them and retry only after an explicit "I understand, continue" (audited server-side).
+ */
+function confirmVoiceReadiness(readiness) {
+  const modal = document.getElementById('voiceReadinessModal');
+  const list = document.getElementById('voiceReadinessList');
+  if (!modal || !list) return Promise.resolve(false);
+  list.innerHTML = (readiness?.warnings || []).map((w) => `<li>${escapeHtml(w)}</li>`).join('');
+  modal.classList.remove('hidden');
+  return new Promise((resolve) => {
+    const okBtn = document.getElementById('voiceReadinessContinueBtn');
+    const cancelBtn = document.getElementById('voiceReadinessCancelBtn');
+    const done = (ok) => {
+      modal.classList.add('hidden');
+      okBtn.removeEventListener('click', onOk);
+      cancelBtn.removeEventListener('click', onCancel);
+      resolve(ok);
+    };
+    const onOk = () => done(true);
+    const onCancel = () => done(false);
+    okBtn.addEventListener('click', onOk);
+    cancelBtn.addEventListener('click', onCancel);
+  });
+}
+
+async function apiRequestWithVoiceReadiness(endpoint, body) {
+  try {
+    return await apiRequest(endpoint, 'POST', body);
+  } catch (err) {
+    if (err.data?.code !== 'VOICE_NOT_READY') throw err;
+    if (!(await confirmVoiceReadiness(err.data.voiceReadiness))) return null;
+    return apiRequest(endpoint, 'POST', { ...body, voiceOfflineAcknowledged: true });
+  }
 }
 
 // ── Auth Handling ────────────────────────────────────────────────────────────
@@ -511,6 +550,9 @@ function populateMyOncallForm() {
   document.getElementById('myVoiceError')?.classList.add('hidden');
   const epEl = document.getElementById('myVoiceEndpoint');
   if (epEl) epEl.textContent = currentUser?.voiceEndpoint || 'Not assigned — ask an Admin';
+  const devEl = document.getElementById('myVoiceDevice');
+  if (devEl) devEl.value = currentUser?.voiceDevice || '';
+  document.getElementById('myVoiceIosNote')?.classList.toggle('hidden', currentUser?.voiceDevice !== 'ios');
   const input = document.getElementById('myOncallWebhookInput');
   const errEl = document.getElementById('myOncallError');
   const okEl = document.getElementById('myOncallSuccess');
@@ -680,6 +722,41 @@ async function placeTestCall(userId, okEl, errEl) {
 document.getElementById('testMyVoiceBtn')?.addEventListener('click', () => {
   placeTestCall(null, document.getElementById('myVoiceSuccess'), document.getElementById('myVoiceError'));
 });
+
+document.getElementById('myVoiceDevice')?.addEventListener('change', async (e) => {
+  const errEl = document.getElementById('myVoiceError');
+  errEl?.classList.add('hidden');
+  try {
+    const res = await apiRequest('/api/auth/voice-device', 'PUT', { device: e.target.value });
+    if (currentUser) currentUser.voiceDevice = res.voiceDevice;
+    document.getElementById('myVoiceIosNote')?.classList.toggle('hidden', res.voiceDevice !== 'ios');
+  } catch (err) {
+    if (errEl) { errEl.textContent = err.message; errEl.classList.remove('hidden'); }
+  }
+});
+
+const VOICE_STATE_BADGE = {
+  online: ['badge-ok', 'green', 'Online'],
+  offline: ['badge-down', 'red', 'Offline'],
+  not_provisioned: ['badge-down', 'red', 'Not provisioned'],
+  unknown: ['badge-warning', 'amber', 'Unknown'],
+  error: ['badge-warning', 'amber', 'Asterisk unreachable'],
+};
+
+function voiceStateBadge(state) {
+  const b = VOICE_STATE_BADGE[state];
+  if (!b) return '';
+  return `<br><span class="badge ${b[0]}" style="font-size:0.62rem;margin-top:2px;"><span class="status-dot ${b[1]}"></span>${b[2]}</span>`;
+}
+
+function renderVoiceEndpointWarning(warning) {
+  ['voiceEndpointWarning', 'adminVoiceEndpointWarning'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = warning ? `📵 ${warning.message}` : '';
+    el.classList.toggle('hidden', !warning);
+  });
+}
 
 // ── Microsoft Authenticator (TOTP) Setup ─────────────────────────────────────
 async function loadTotpEnrollmentQr() {
@@ -1803,6 +1880,7 @@ function applyStatus(status) {
     loadVoiceStatus();
   }
   if (status?.versionInfo) updateSettingsVersionBadge(status.versionInfo);
+  renderVoiceEndpointWarning(currentUser?.phoneProvider === 'asterisk' ? status?.voiceEndpointWarning : null);
   const stateBadge = document.getElementById('globalStateBadge');
   const activeEng = document.getElementById('activeEngineerName');
   const netBadge = document.getElementById('internetStatusBadge');
@@ -2163,7 +2241,7 @@ document.getElementById('startShiftBtn')?.addEventListener('click', async () => 
   // Synchronously prime audio within click gesture BEFORE await fetch (critical for Safari)
   primeAudioFromGesture({ preview: false });
   try {
-    await apiRequest('/api/shift/start', 'POST', {
+    await apiRequestWithVoiceReadiness('/api/shift/start', {
       mode: 'roster_slot',
       selectedClients,
       backupUserId: getSelectedBackupUserId(),
@@ -2342,10 +2420,11 @@ async function handleAcceptHandover(triggerBtn) {
       triggerBtn.textContent = 'Stopping Previous & Starting Automation...';
     }
 
-    const res = await apiRequest('/api/shift/handover/accept', 'POST', {
+    const res = await apiRequestWithVoiceReadiness('/api/shift/handover/accept', {
       selectedClients,
       backupUserId: getSelectedBackupUserId(),
     });
+    if (!res) return; // engineer chose not to continue after voice warnings
     modal?.classList.add('hidden');
 
     if (res.versionInfo) updateSettingsVersionBadge(res.versionInfo);
@@ -2737,7 +2816,13 @@ async function loadUsersTable({ silent = false } = {}) {
   if (!silent) tbody.innerHTML = '<tr><td colspan="10">Loading users...</td></tr>';
 
   try {
-    const data = await apiRequest('/api/users');
+    const [data, voiceStates] = await Promise.all([
+      apiRequest('/api/users'),
+      currentUser.phoneProvider === 'asterisk'
+        ? apiRequest('/api/voice/endpoints').catch(() => ({ endpoints: [] }))
+        : Promise.resolve({ endpoints: [] }),
+    ]);
+    const voiceStateById = new Map((voiceStates.endpoints || []).map((e) => [e.userId, e]));
     cachedUsersById.clear();
     tbody.innerHTML = '';
     data.users.forEach((u, index) => {
@@ -2766,7 +2851,7 @@ async function loadUsersTable({ silent = false } = {}) {
         </td>
         <td>${oncallBadge}</td>
         <td>${u.voice_endpoint
-          ? `<span class="badge badge-ok" style="font-family:var(--font-mono);">${escapeHtml(u.voice_endpoint)}</span>`
+          ? `<span class="badge badge-ok" style="font-family:var(--font-mono);">${escapeHtml(u.voice_endpoint)}</span>${voiceStateBadge(voiceStateById.get(u.id)?.state)}${u.voice_device === 'ios' ? '<br><span class="badge badge-warning" style="font-size:0.62rem;margin-top:2px;" title="Phase 1: iOS relies on console/buzzer">iOS</span>' : ''}`
           : '<span class="badge badge-idle"><span class="status-dot gray"></span>Not Set</span>'}</td>
         <td>
           <span class="badge ${u.active ? 'badge-ok' : 'badge-down'}">

@@ -19,6 +19,7 @@ const { AutomationDb } = require('../src/db/database');
 const { createAriClient } = require('../src/voice/ari');
 const { VoiceEscalationManager, deriveAlertKey } = require('../src/voice/escalation');
 const { prepareSound, speechTextFor } = require('../src/voice/tts');
+const { getEndpointState, checkVoiceReadiness, EndpointMonitor, parsePjsipEndpoint } = require('../src/voice/endpoints');
 
 const silentLogger = { info() {}, warn() {}, error() {}, success() {}, alarm() {}, section() {} };
 
@@ -35,7 +36,7 @@ function listen(server) {
  *   badtoken - answers and CURLs the ack listener with a forged token
  */
 function createMockAri() {
-  const state = { behaviour: {}, originates: [], channels: new Map(), hangups: [], ackPort: null, ackResponses: [] };
+  const state = { behaviour: {}, originates: [], channels: new Map(), hangups: [], ackPort: null, ackResponses: [], endpoints: {} };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
     const send = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(body ? JSON.stringify(body) : ''); };
@@ -67,6 +68,12 @@ function createMockAri() {
         }, 20);
       }
       return send(200, { id, state: 'Down' });
+    }
+    const ep = url.pathname.match(/^\/ari\/endpoints\/PJSIP\/(.+)$/);
+    if (ep && req.method === 'GET') {
+      const st = state.endpoints[decodeURIComponent(ep[1])];
+      if (st === 'http500') return send(500, { message: 'boom' });
+      return st ? send(200, { technology: 'PJSIP', resource: ep[1], state: st }) : send(404, { message: 'Endpoint not found' });
     }
     const m = url.pathname.match(/^\/ari\/channels\/(.+)$/);
     if (m && req.method === 'GET') {
@@ -433,6 +440,134 @@ test('Emergency Stop cancel: CANCELLED (not acked), ringing call hung up, no mor
 
 // ── Wiring: provider switch, chain resolution, handover backup and HTTP API ──
 
+test('endpoint state: PJSIP via ARI; none / unsupported / not provisioned / ARI errors', async () => {
+  const mock = createMockAri();
+  const port = await listen(mock.server);
+  const ari = createAriClient({ url: `http://127.0.0.1:${port}/ari`, user: 'watchdesk', password: 'test-pass' });
+  mock.state.endpoints = { 1001: 'online', 1002: 'offline', 1003: 'http500' };
+  try {
+    assert.deepEqual(parsePjsipEndpoint('PJSIP/1001'), { tech: 'PJSIP', resource: '1001' });
+    assert.equal(parsePjsipEndpoint('PJSIP/trunk/0123'), null);
+    assert.equal(await getEndpointState(ari, 'PJSIP/1001'), 'online');
+    assert.equal(await getEndpointState(ari, 'PJSIP/1002'), 'offline');
+    assert.equal(await getEndpointState(ari, 'PJSIP/1009'), 'not_provisioned');
+    assert.equal(await getEndpointState(ari, 'PJSIP/1003'), 'error');
+    assert.equal(await getEndpointState(ari, ''), 'none');
+    assert.equal(await getEndpointState(ari, 'SIP/1001'), 'unsupported', 'trunks / other techs are not state-checked');
+    const dead = createAriClient({ url: 'http://127.0.0.1:1/ari', user: 'x', password: 'y', timeoutMs: 500 });
+    assert.equal(await getEndpointState(dead, 'PJSIP/1001'), 'error');
+  } finally {
+    await new Promise((resolve) => mock.server.close(resolve));
+  }
+});
+
+test('voice readiness: offline primary/backup, iOS, no backup and Asterisk down produce warnings', async () => {
+  const db = new AutomationDb(':memory:');
+  const mk = (n, ep, device) => {
+    const id = Number(db.createUser(n, n.toUpperCase(), `${n}@example.invalid`, 'DUTY_ENGINEER', 'Passw0rd!x'));
+    if (ep) db.setUserVoiceEndpoint(id, ep);
+    if (device) db.setUserVoiceDevice(id, device);
+    return id;
+  };
+  const a = mk('r_a', 'PJSIP/2001');
+  const b = mk('r_b', 'PJSIP/2002');
+  const ios = mk('r_ios', 'PJSIP/2003', 'ios');
+  const noExt = mk('r_none', null);
+  const states = { 2001: 'online', 2002: 'online', 2003: 'online' };
+  let down = false;
+  const ari = { async getEndpoint(_t, r) { if (down) throw new Error('ECONNREFUSED'); return states[r] ? { state: states[r] } : null; } };
+
+  let r = await checkVoiceReadiness({ db, ari, primaryUserId: a, backupUserId: b });
+  assert.equal(r.ok, true, JSON.stringify(r.warnings));
+  assert.deepEqual(r.items.map((i) => [i.role, i.state, i.auto]), [['primary', 'online', false], ['backup', 'online', false]]);
+
+  r = await checkVoiceReadiness({ db, ari, primaryUserId: a, autoBackupUserId: b });
+  assert.equal(r.ok, true);
+  assert.equal(r.items[1].auto, true, 'automatic backup = next roster engineer');
+
+  states[2001] = 'offline';
+  r = await checkVoiceReadiness({ db, ari, primaryUserId: a, backupUserId: b });
+  assert.equal(r.ok, false);
+  assert.match(r.warnings[0], /Your phone is offline/);
+
+  states[2001] = 'online';
+  states[2002] = 'offline';
+  r = await checkVoiceReadiness({ db, ari, primaryUserId: a, backupUserId: b });
+  assert.match(r.warnings.join('\n'), /chosen backup R_B's phone is offline/);
+
+  r = await checkVoiceReadiness({ db, ari, primaryUserId: ios, backupUserId: a });
+  assert.equal(r.ok, false, 'iOS always needs the explicit confirmation in Phase 1');
+  assert.match(r.warnings.join('\n'), /iOS: .*browser buzzer is your primary alert/);
+
+  r = await checkVoiceReadiness({ db, ari, primaryUserId: noExt, autoBackupUserId: noExt });
+  assert.match(r.warnings.join('\n'), /no voice extension/);
+  assert.match(r.warnings.join('\n'), /No backup engineer is available/, 'backup equal to primary is not a backup');
+
+  down = true;
+  r = await checkVoiceReadiness({ db, ari, primaryUserId: a, backupUserId: b });
+  assert.equal(r.ok, false);
+  assert.match(r.warnings[0], /Asterisk is not reachable/);
+  assert.equal(r.warnings.length, 1, 'ARI down is reported once, not per phone');
+});
+
+test('endpoint monitor: offline > 3 min raises buzzer + warning + audit once; cleared when back or on handover', async () => {
+  const db = new AutomationDb(':memory:');
+  const mk = (n, ep) => {
+    const id = Number(db.createUser(n, n.toUpperCase(), `${n}@example.invalid`, 'DUTY_ENGINEER', 'Passw0rd!x'));
+    db.setUserVoiceEndpoint(id, ep);
+    return db.getUserById(id);
+  };
+  const a = mk('m_a', 'PJSIP/3001');
+  const b = mk('m_b', 'PJSIP/3002');
+  const states = { 3001: 'offline', 3002: 'offline' };
+  const ari = { async getEndpoint(_t, r) { return { state: states[r] }; } };
+  let status = { alarmActive: false, alarmSequence: 0 };
+  const broadcaster = { getStatus: () => ({ ...status }), updateStatus: (p) => { status = { ...status, ...p }; } };
+  let t = 0;
+  let onShift = { id: a.id, name: a.name };
+  const mon = new EndpointMonitor({ db, ari, getOnShiftUser: () => onShift, broadcaster, logger: silentLogger, now: () => t });
+  const audits = (action) => db.getRecentAudits(50).filter((x) => x.action === action);
+
+  await mon.tick();
+  t = 120000; await mon.tick();
+  assert.equal(status.alarmActive, false, 'not before 3 minutes');
+  t = 180000; await mon.tick();
+  assert.equal(status.alarmActive, true);
+  assert.equal(status.alarmTargetUserId, a.id, 'buzzer goes to the on-shift engineer');
+  assert.match(status.alarmReason, /PHONE OFFLINE: M_A/);
+  assert.equal(status.voiceEndpointWarning.userId, a.id);
+  t = 240000; await mon.tick();
+  assert.equal(audits('VOICE_ENDPOINT_OFFLINE').length, 1, 'alerted once per outage');
+  assert.equal(status.alarmSequence, 1);
+
+  states[3001] = 'online';
+  t = 300000; await mon.tick();
+  assert.equal(status.voiceEndpointWarning, null);
+  assert.equal(status.alarmActive, false, 'our own buzzer is silenced when the phone returns');
+  assert.equal(audits('VOICE_ENDPOINT_ONLINE').length, 1);
+
+  // Another alarm already owns the buzzer: we add the warning but never overwrite or silence it.
+  states[3001] = 'offline';
+  status = { ...status, alarmActive: true, alarmReason: 'PORTAL FAILURE', alarmSequence: 7 };
+  t = 400000; await mon.tick();
+  t = 600000; await mon.tick();
+  assert.equal(status.alarmReason, 'PORTAL FAILURE');
+  assert.ok(status.voiceEndpointWarning);
+  // Handover to B: A's warning cleared, B gets its own 3-minute grace.
+  onShift = { id: b.id, name: b.name };
+  t = 610000; await mon.tick();
+  assert.equal(status.voiceEndpointWarning, null);
+  assert.equal(status.alarmReason, 'PORTAL FAILURE', 'unrelated alarm untouched');
+  t = 700000; await mon.tick();
+  assert.equal(status.voiceEndpointWarning, null);
+  t = 800000; await mon.tick();
+  assert.equal(status.voiceEndpointWarning.userId, b.id);
+  // Shift ends: warning cleared.
+  onShift = null;
+  await mon.tick();
+  assert.equal(status.voiceEndpointWarning, null);
+});
+
 const { EventEmitter } = require('node:events');
 
 function simulateRequest(server, pathname, { method = 'GET', token = null, body = null } = {}) {
@@ -624,6 +759,48 @@ test('HTTP API: voice extension admin-only + private, console ack RBAC, /api/ala
     process.env.ALERT_PHONE_PROVIDER = 'grafana';
     assert.equal((await simulateRequest(server, '/api/voice/test-call', { method: 'POST', token: tok(e1), body: {} })).status, 400);
     assert.equal((await simulateRequest(server, '/api/voice/ack', { method: 'GET' })).status, 404, 'phone ack path is not served by the public server');
+
+    // Registration state + Start Shift readiness gate (shift internals stubbed: only the gate is under test).
+    process.env.ALERT_PHONE_PROVIDER = 'asterisk';
+    db.setUserVoiceEndpoint(outsider.id, 'PJSIP/1003');
+    mock.state.endpoints = { 1001: 'offline', 1003: 'online' };
+    const eps = await simulateRequest(server, '/api/voice/endpoints', { token: tok(outsider) });
+    assert.equal(eps.status, 200);
+    const e1Ep = eps.body.endpoints.find((x) => x.userId === e1.id);
+    assert.equal(e1Ep.state, 'offline');
+    assert.equal(e1Ep.endpoint, undefined, 'no dial strings in the state list');
+    assert.equal((await simulateRequest(server, '/api/auth/voice-device', { method: 'PUT', token: tok(e1), body: { device: 'pager' } })).status, 400);
+    assert.equal((await simulateRequest(server, '/api/auth/voice-device', { method: 'PUT', token: tok(e1), body: { device: 'ios' } })).status, 200);
+    assert.equal(db.getUserById(e1.id).voice_device, 'ios');
+
+    const hmGate = getHandoverManager();
+    const orig = { elig: hmGate.getShiftStartEligibility, start: hmGate.startShift, active: hmGate.activeSession };
+    hmGate.activeSession = null;
+    hmGate.getShiftStartEligibility = () => ({ allowed: true });
+    hmGate.startShift = () => ({ stub: true });
+    try {
+      const startBody = { mode: 'roster_slot', backupUserId: outsider.id };
+      const blocked = await simulateRequest(server, '/api/shift/start', { method: 'POST', token: tok(e1), body: startBody });
+      assert.equal(blocked.status, 409);
+      assert.equal(blocked.body.code, 'VOICE_NOT_READY');
+      assert.match(blocked.body.voiceReadiness.warnings.join('\n'), /Your phone is offline/);
+      assert.match(blocked.body.voiceReadiness.warnings.join('\n'), /iOS/);
+      const goOn = await simulateRequest(server, '/api/shift/start', { method: 'POST', token: tok(e1), body: { ...startBody, voiceOfflineAcknowledged: true } });
+      assert.equal(goOn.status, 200);
+      const ackAudit = db.getRecentAudits(50).find((a) => a.action === 'VOICE_OFFLINE_ACKNOWLEDGED');
+      assert.ok(ackAudit, 'continuing despite warnings is audited');
+      assert.match(ackAudit.details, /Start Shift despite voice warnings: .*offline/);
+
+      mock.state.endpoints[1001] = 'online';
+      db.setUserVoiceDevice(e1.id, 'android');
+      const before = db.getRecentAudits(200).filter((a) => a.action === 'VOICE_OFFLINE_ACKNOWLEDGED').length;
+      assert.equal((await simulateRequest(server, '/api/shift/start', { method: 'POST', token: tok(e1), body: startBody })).status, 200, 'all online -> no prompt');
+      assert.equal(db.getRecentAudits(200).filter((a) => a.action === 'VOICE_OFFLINE_ACKNOWLEDGED').length, before);
+    } finally {
+      hmGate.getShiftStartEligibility = orig.elig;
+      hmGate.startShift = orig.start;
+      hmGate.activeSession = orig.active;
+    }
   } finally {
     process.env = prev;
     await new Promise((x) => setTimeout(x, 300));

@@ -15,6 +15,7 @@ const { getHandoverManager } = require('./handoverManager');
 const { getWorker } = require('./automationWorker');
 const { stopAlarm, acknowledgePhoneAlerts, sendPhoneAlarm, isValidHttpUrl, getPhoneProvider } = require('../alarmPlayer');
 const { getVoiceManager, defaultResolveChain } = require('../voice/escalation');
+const { checkVoiceReadiness, getEndpointState, EndpointMonitor } = require('../voice/endpoints');
 const { sendSystemEmail } = require('../mailService');
 const { pruneBrowserCache, hasSavedSessionFiles, getEngineerSessionDir } = require('../browserSession');
 const { MicrosoftConnectManager } = require('./microsoftConnect');
@@ -202,8 +203,34 @@ function formatSessionUser(user) {
     oncallConfigured: isEngineer && isValidHttpUrl(user.oncall_webhook_url),
     voiceEndpoint: user.voice_endpoint || '',
     voiceConfigured: Boolean(String(user.voice_endpoint || '').trim()),
+    voiceDevice: user.voice_device || '',
     phoneProvider: getPhoneProvider(),
   };
+}
+
+/**
+ * Start Shift / Accept Handover voice readiness. Returns null when the shift may start,
+ * else a 409 payload; the UI then asks for an explicit "I understand, continue".
+ */
+async function voiceReadinessGate(user, body, autoBackupUserId) {
+  if (getPhoneProvider() !== 'asterisk') return { blocked: null, warnings: [] };
+  const readiness = await checkVoiceReadiness({
+    db,
+    ari: getVoiceManager().ari,
+    primaryUserId: user.id,
+    backupUserId: body.backupUserId,
+    autoBackupUserId,
+  });
+  if (readiness.ok || body.voiceOfflineAcknowledged === true) return { blocked: null, warnings: readiness.warnings };
+  return {
+    blocked: { error: 'Voice alert readiness check found problems.', code: 'VOICE_NOT_READY', voiceReadiness: readiness },
+    warnings: readiness.warnings,
+  };
+}
+
+function auditVoiceWarningsAcknowledged(user, warnings, action) {
+  if (!warnings.length) return;
+  db.logAudit(user.id, 'VOICE_OFFLINE_ACKNOWLEDGED', `${user.name} continued ${action} despite voice warnings: ${warnings.join(' | ')}`);
 }
 
 function sanitizeSettingsForRequester(settings, requester) {
@@ -640,7 +667,14 @@ broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
       if (!user) return sendJson(res, 401, { error: 'Unauthorized' });
 
       const body = await parseJsonBody(req);
+      let voiceWarnings = [];
       try {
+        // Cheap roster check first so engineers aren't asked about phones for a shift they can't start.
+        if (!handoverManager.getActiveSession() && handoverManager.getShiftStartEligibility(user).allowed) {
+          const gate = await voiceReadinessGate(user, body, db.getNextRosterSlotAt(Date.now())?.userId || null);
+          if (gate.blocked) return sendJson(res, 409, gate.blocked);
+          voiceWarnings = gate.warnings;
+        }
         const session = handoverManager.startShift(user, {
           mode: body.mode,
           targetTime: body.targetTime,
@@ -649,6 +683,7 @@ broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
           selectedClients: body.selectedClients,
           backupUserId: body.backupUserId,
         });
+        auditVoiceWarningsAcknowledged(user, voiceWarnings, 'Start Shift');
         return sendJson(res, 200, { success: true, session });
       } catch (err) {
         return sendJson(res, 400, { error: err.message });
@@ -680,10 +715,19 @@ broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
 
       const body = await parseJsonBody(req);
       try {
+        const incomingSlot = db.getNextRosterSlotAt(Date.now());
+        let voiceWarnings = [];
+        if (incomingSlot?.userId === user.id) {
+          const afterIncoming = db.getRosterSlotAt(incomingSlot.slotEndMs + 1000);
+          const gate = await voiceReadinessGate(user, body, afterIncoming?.userId || null);
+          if (gate.blocked) return sendJson(res, 409, gate.blocked);
+          voiceWarnings = gate.warnings;
+        }
         const session = await handoverManager.acceptHandover(user, {
           selectedClients: body.selectedClients,
           backupUserId: body.backupUserId,
         });
+        auditVoiceWarningsAcknowledged(user, voiceWarnings, 'Accept Handover');
         return sendJson(res, 200, {
           success: true,
           session,
@@ -775,6 +819,35 @@ broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
         recentEscalations: db.listRecentVoiceEscalations(10),
         calls,
       });
+    }
+
+    if (method === 'GET' && pathname === '/api/voice/endpoints') {
+      const user = getAuthenticatedUser(req);
+      if (!user) return sendJson(res, 401, { error: 'Unauthorized' });
+      const provider = getPhoneProvider();
+      if (provider !== 'asterisk') return sendJson(res, 200, { provider, endpoints: [] });
+      const ari = getVoiceManager().ari;
+      const users = db.listUsers().filter((u) => u.active);
+      // State only; dial strings stay admin/self-only via /api/users.
+      const endpoints = await Promise.all(users.map(async (u) => ({
+        userId: u.id,
+        state: await getEndpointState(ari, u.voice_endpoint),
+        device: u.voice_device || '',
+      })));
+      return sendJson(res, 200, { provider, endpoints });
+    }
+
+    if (method === 'PUT' && pathname === '/api/auth/voice-device') {
+      const user = getAuthenticatedUser(req);
+      if (!user) return sendJson(res, 401, { error: 'Unauthorized' });
+      const body = await parseJsonBody(req);
+      const device = String(body.device || '');
+      if (device && !['android', 'ios'].includes(device)) {
+        return sendJson(res, 400, { error: 'device must be "android", "ios" or empty.' });
+      }
+      db.setUserVoiceDevice(user.id, device);
+      db.logAudit(user.id, 'USER_VOICE_DEVICE_UPDATED', `User ${user.username} set their phone platform to ${device || 'unset'}`);
+      return sendJson(res, 200, { success: true, voiceDevice: device });
     }
 
     if (method === 'POST' && pathname === '/api/voice/ack') {
@@ -1559,6 +1632,14 @@ function startServer(port = PORT) {
         vm.startAckListener(voiceCfg.ackPort);
         logger.info(`Voice ack listener bound to 127.0.0.1:${voiceCfg.ackPort} (Asterisk dialplan only, not proxied by nginx).`);
         vm.resumeOpen();
+        new EndpointMonitor({
+          db,
+          ari: vm.ari,
+          getOnShiftUser: () => handoverManager.getActiveSession()?.dutyEngineer || null,
+          broadcaster,
+          logger,
+        }).start();
+        logger.info('Voice endpoint monitor: on-shift phone checked every 60 s; offline > 3 min raises the buzzer.');
       }
       resolve(server);
     });

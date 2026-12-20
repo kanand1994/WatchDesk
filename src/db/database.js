@@ -389,6 +389,7 @@ class AutomationDb {
     try { this.db.exec('ALTER TABLE users ADD COLUMN microsoft_email TEXT'); } catch (_) {}
     try { this.db.exec('ALTER TABLE users ADD COLUMN microsoft_verified_at TEXT'); } catch (_) {}
     try { this.db.exec('ALTER TABLE users ADD COLUMN voice_endpoint TEXT'); } catch (_) {}
+    try { this.db.exec('ALTER TABLE users ADD COLUMN voice_device TEXT'); } catch (_) {}
     try { this.db.exec('ALTER TABLE shift_executions ADD COLUMN backup_user_id INTEGER'); } catch (_) {}
     try { this.db.exec('ALTER TABLE roster_overrides ADD COLUMN is_reassignment INTEGER NOT NULL DEFAULT 1'); } catch (_) {}
     try { this.db.exec('ALTER TABLE roster_overrides ADD COLUMN manual_override_at TEXT'); } catch (_) {}
@@ -434,13 +435,13 @@ class AutomationDb {
   }
 
   getUserById(id) {
-    const stmt = this.db.prepare('SELECT id, username, name, email, role, totp_enabled, must_change_password, oncall_webhook_url, alarm_volume_percent, microsoft_connected, microsoft_email, microsoft_verified_at, voice_endpoint, active, created_at FROM users WHERE id = ?');
+    const stmt = this.db.prepare('SELECT id, username, name, email, role, totp_enabled, must_change_password, oncall_webhook_url, alarm_volume_percent, microsoft_connected, microsoft_email, microsoft_verified_at, voice_endpoint, voice_device, active, created_at FROM users WHERE id = ?');
     const rows = stmt.all(id);
     return rows.length > 0 ? rows[0] : null;
   }
 
   listUsers() {
-    const stmt = this.db.prepare('SELECT id, username, name, email, role, totp_enabled, must_change_password, oncall_webhook_url, alarm_volume_percent, microsoft_connected, microsoft_email, microsoft_verified_at, voice_endpoint, active, created_at FROM users ORDER BY id ASC');
+    const stmt = this.db.prepare('SELECT id, username, name, email, role, totp_enabled, must_change_password, oncall_webhook_url, alarm_volume_percent, microsoft_connected, microsoft_email, microsoft_verified_at, voice_endpoint, voice_device, active, created_at FROM users ORDER BY id ASC');
     return stmt.all();
   }
 
@@ -472,6 +473,12 @@ class AutomationDb {
 
   setUserVoiceEndpoint(id, endpoint) {
     this.db.prepare('UPDATE users SET voice_endpoint = ? WHERE id = ?').run(String(endpoint || '').trim(), id);
+  }
+
+  /** Phone platform the engineer runs Linphone on: 'android' | 'ios' | '' (unknown). */
+  setUserVoiceDevice(id, device) {
+    const clean = ['android', 'ios'].includes(device) ? device : '';
+    this.db.prepare('UPDATE users SET voice_device = ? WHERE id = ?').run(clean, id);
   }
 
   setUserAlarmVolume(id, volumePercent) {

@@ -32,6 +32,7 @@ let currentStatus = {
   teamsMsgCount: 0,
   alarmCount: 0,
   internetStatus: 'OK',
+  voiceEndpointWarning: null, // { userId, name, state, since, message } while on-shift phone is offline
 };
 
 const framesByTarget = new Map();
