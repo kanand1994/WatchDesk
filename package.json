@@ -22,7 +22,8 @@
     "stop:alarm": "node scripts/stop_alarm.js",
     "doctor": "node scripts/doctor.js",
     "package": "bash scripts/package-release.sh",
-    "test": "node --test scripts/test_parity.js scripts/test_reporting.js scripts/test_enterprise.js && node scripts/test_otp_extraction.js"
+    "test:voice": "node --test scripts/test_voice.js",
+    "test": "node --test scripts/test_parity.js scripts/test_reporting.js scripts/test_enterprise.js scripts/test_voice.js && node scripts/test_otp_extraction.js"
   },
   "keywords": [],
   "author": "",
