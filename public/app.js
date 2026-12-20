@@ -305,7 +305,9 @@ function updateReadinessUI() {
 
 function updateOncallHeaderButton() {
   if (!currentUser || currentUser.role !== 'DUTY_ENGINEER') return;
-  const armed = Boolean(currentUser.oncallConfigured || currentUser.oncallWebhookUrl);
+  const armed = currentUser.phoneProvider === 'asterisk'
+    ? Boolean(currentUser.voiceConfigured)
+    : Boolean(currentUser.oncallConfigured || currentUser.oncallWebhookUrl);
   const badge = document.getElementById('engSettingOncallBadge');
   if (badge) {
     badge.textContent = armed ? 'Configured' : 'Not Set';
@@ -502,6 +504,13 @@ document.getElementById('forgotPasswordForm')?.addEventListener('submit', async 
 
 // ── Personal Grafana Cloud OnCall Setup (Per-Engineer) ───────────────────────
 function populateMyOncallForm() {
+  const isAsterisk = currentUser?.phoneProvider === 'asterisk';
+  document.getElementById('myVoiceCard')?.classList.toggle('hidden', !isAsterisk);
+  document.getElementById('myOncallCard')?.classList.toggle('hidden', currentUser?.phoneProvider !== 'grafana');
+  document.getElementById('myVoiceSuccess')?.classList.add('hidden');
+  document.getElementById('myVoiceError')?.classList.add('hidden');
+  const epEl = document.getElementById('myVoiceEndpoint');
+  if (epEl) epEl.textContent = currentUser?.voiceEndpoint || 'Not assigned — ask an Admin';
   const input = document.getElementById('myOncallWebhookInput');
   const errEl = document.getElementById('myOncallError');
   const okEl = document.getElementById('myOncallSuccess');
@@ -564,6 +573,111 @@ document.getElementById('testMyOncallBtn')?.addEventListener('click', async () =
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = 'Send Test Phone Alert'; }
   }
+});
+
+// ── Self-hosted Voice Escalation (Asterisk) ─────────────────────────────────
+const VOICE_RESULT_BADGE = {
+  acked: 'badge-ok', answered: 'badge-ok', calling: 'badge-idle', ringing: 'badge-idle',
+  no_answer: 'badge-warning', no_ack: 'badge-warning', stopped: 'badge-idle', cancelled: 'badge-idle',
+  no_endpoint: 'badge-warning', originate_failed: 'badge-down',
+};
+const VOICE_RESULT_LABEL = {
+  acked: 'Acknowledged', answered: 'Answered', calling: 'Dialing', ringing: 'Ringing', no_answer: 'No answer',
+  no_ack: 'Answered, no ack', stopped: 'Stopped', cancelled: 'Cancelled', no_endpoint: 'No extension',
+  originate_failed: 'Call failed',
+};
+let lastVoiceCallsVersion = null;
+
+function formatIstTime(iso) {
+  if (!iso) return '—';
+  return new Date(iso).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true });
+}
+
+function renderVoicePanel(el, data) {
+  if (!el) return;
+  const open = data.summary?.open;
+  const last = (data.recentEscalations || [])[0];
+  let statusTag = '<span class="badge badge-ok"><span class="status-dot green"></span>No open escalation</span>';
+  if (open) statusTag = '<span class="badge badge-down"><span class="status-dot red"></span>CALLING</span>';
+  else if (last && last.status === 'UNACKED') statusTag = '<span class="badge badge-down"><span class="status-dot red"></span>LAST ESCALATION UNACKNOWLEDGED</span>';
+
+  const openHtml = open ? `
+    <div class="voice-open-summary">
+      <span><strong>Escalation #${open.id}</strong></span>
+      <span>Round ${open.round || 1} / ${open.rounds}</span>
+      <span>${open.current ? `Calling <strong>${escapeHtml(open.current.name)}</strong> (${escapeHtml(open.current.tier)}, attempt ${open.current.attempt})` : 'Waiting for next call'}</span>
+      <button type="button" class="btn btn-success btn-sm" data-voice-ack="${open.id}">Acknowledge &amp; Stop Calls</button>
+    </div>
+    <div class="voice-keys" style="margin-bottom:0.75rem;">
+      ${open.alertKeys.map((k, i) => `<span class="tag" title="${escapeHtml(open.reasons[i] || '')}">${escapeHtml(k)}</span>`).join('')}
+    </div>` : (last ? `<p class="subtitle" style="margin:0 0 0.75rem;">Last: #${last.id} ${escapeHtml(last.status)}${last.acked_by_name ? ` by ${escapeHtml(last.acked_by_name)} via ${escapeHtml(last.acked_via || '')}` : ''} · ${escapeHtml(formatIstTime(last.closed_at || last.created_at))} IST · ${escapeHtml((last.alert_keys || []).join(', '))}</p>` : '');
+
+  const rows = (data.calls || []).slice(0, 15).map((c) => `
+    <tr>
+      <td style="font-family:var(--font-mono);font-size:0.75rem;">${escapeHtml(formatIstTime(c.started_at))}</td>
+      <td>${c.escalation_id ? `#${c.escalation_id}` : 'Test'}</td>
+      <td>${escapeHtml(c.user_name || '—')}</td>
+      <td>${escapeHtml(c.tier)}${c.round ? ` · R${c.round}/A${c.attempt}` : ''}</td>
+      <td><span class="badge ${VOICE_RESULT_BADGE[c.result] || 'badge-idle'}">${escapeHtml(VOICE_RESULT_LABEL[c.result] || c.result)}</span></td>
+      <td style="color:var(--text-secondary);font-size:0.78rem;">${escapeHtml(c.detail || '')}</td>
+    </tr>`).join('');
+
+  el.innerHTML = `
+    <div class="panel-header" style="margin-bottom:0.75rem;">
+      <div>
+        <h3>Voice Escalation</h3>
+        <p class="subtitle">Self-hosted phone calls: on-shift engineer &rarr; backup &rarr; admins. Press 1 on the call or acknowledge here.</p>
+      </div>
+      ${statusTag}
+    </div>
+    ${openHtml}
+    <div class="table-responsive">
+      <table class="data-table">
+        <thead><tr><th>Time (IST)</th><th>Escalation</th><th>Called</th><th>Tier</th><th>Result</th><th>Detail</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="6" style="text-align:center;color:var(--text-tertiary);">No calls yet.</td></tr>'}</tbody>
+      </table>
+    </div>`;
+}
+
+async function loadVoiceStatus() {
+  if (!currentUser || currentUser.phoneProvider !== 'asterisk') return;
+  try {
+    const data = await apiRequest('/api/voice/status');
+    lastVoiceCallsVersion = data.summary?.callsVersion ?? lastVoiceCallsVersion;
+    const el = document.getElementById(currentUser.role === 'ADMIN' ? 'adminVoiceEscalationPanel' : 'voiceEscalationPanel');
+    el?.classList.remove('hidden');
+    renderVoicePanel(el, data);
+  } catch (_) { }
+}
+
+document.addEventListener('click', async (e) => {
+  const btn = e.target.closest('button[data-voice-ack]');
+  if (!btn) return;
+  btn.disabled = true;
+  try {
+    await apiRequest('/api/voice/ack', 'POST', { escalationId: parseInt(btn.getAttribute('data-voice-ack'), 10) });
+  } catch (err) {
+    alert(`Could not acknowledge: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    loadVoiceStatus();
+  }
+});
+
+async function placeTestCall(userId, okEl, errEl) {
+  okEl?.classList.add('hidden');
+  errEl?.classList.add('hidden');
+  try {
+    const res = await apiRequest('/api/voice/test-call', 'POST', userId ? { userId } : {});
+    if (okEl) { okEl.textContent = res.message; okEl.classList.remove('hidden'); } else alert(res.message);
+    setTimeout(loadVoiceStatus, 1500);
+  } catch (err) {
+    if (errEl) { errEl.textContent = err.message; errEl.classList.remove('hidden'); } else alert(`Test call failed: ${err.message}`);
+  }
+}
+
+document.getElementById('testMyVoiceBtn')?.addEventListener('click', () => {
+  placeTestCall(null, document.getElementById('myVoiceSuccess'), document.getElementById('myVoiceError'));
 });
 
 // ── Microsoft Authenticator (TOTP) Setup ─────────────────────────────────────
@@ -1682,6 +1796,11 @@ function renderScreencastGrid() {
 // ── Status Application ───────────────────────────────────────────────────────
 function applyStatus(status) {
   latestStatus = status;
+  const voiceVersion = status?.voiceEscalation?.callsVersion;
+  if (voiceVersion !== undefined && voiceVersion !== lastVoiceCallsVersion && currentUser?.role === 'DUTY_ENGINEER') {
+    lastVoiceCallsVersion = voiceVersion;
+    loadVoiceStatus();
+  }
   if (status?.versionInfo) updateSettingsVersionBadge(status.versionInfo);
   const stateBadge = document.getElementById('globalStateBadge');
   const activeEng = document.getElementById('activeEngineerName');
@@ -2046,6 +2165,7 @@ document.getElementById('startShiftBtn')?.addEventListener('click', async () => 
     await apiRequest('/api/shift/start', 'POST', {
       mode: 'roster_slot',
       selectedClients,
+      backupUserId: getSelectedBackupUserId(),
     });
   } catch (err) {
     alert(`Could not start shift: ${err.message}`);
@@ -2223,6 +2343,7 @@ async function handleAcceptHandover(triggerBtn) {
 
     const res = await apiRequest('/api/shift/handover/accept', 'POST', {
       selectedClients,
+      backupUserId: getSelectedBackupUserId(),
     });
     modal?.classList.add('hidden');
 
@@ -2445,15 +2566,17 @@ async function loadAdminDashboard() {
 
     if (statusRes?.versionInfo) updateSettingsVersionBadge(statusRes.versionInfo);
     if (statusRes?.status) applyStatus(statusRes.status);
+    loadVoiceStatus();
 
     if (usersRes?.users) {
       const engineers = usersRes.users.filter((u) => u.role === 'DUTY_ENGINEER' && u.active);
       const ready2fa = engineers.filter((u) => u.totp_enabled).length;
-      const readyOncall = engineers.filter((u) => u.oncall_configured).length;
+      const isVoice = currentUser.phoneProvider === 'asterisk';
+      const readyOncall = engineers.filter((u) => (isVoice ? u.voice_configured : u.oncall_configured)).length;
       const countEl = document.getElementById('adminDashEngCount');
       const subEl = document.getElementById('adminDashEngSub');
       if (countEl) countEl.textContent = String(engineers.length);
-      if (subEl) subEl.textContent = `${ready2fa} 2FA ready · ${readyOncall} OnCall set`;
+      if (subEl) subEl.textContent = `${ready2fa} 2FA ready · ${readyOncall} ${isVoice ? 'voice ext. set' : 'OnCall set'}`;
     }
 
     if (settingsRes?.settings?.clients) {
@@ -2539,11 +2662,33 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
 });
 
 // ── User Management ──────────────────────────────────────────────────────────
+function getSelectedBackupUserId() {
+  const val = document.getElementById('shiftBackupSelect')?.value;
+  return val ? parseInt(val, 10) : undefined;
+}
+
+function populateBackupSelect(users = []) {
+  const group = document.getElementById('shiftBackupGroup');
+  const sel = document.getElementById('shiftBackupSelect');
+  if (!group || !sel) return;
+  const show = currentUser?.role === 'DUTY_ENGINEER' && currentUser.phoneProvider === 'asterisk';
+  group.classList.toggle('hidden', !show);
+  if (!show) return;
+  const prev = sel.value;
+  const others = users.filter((u) => u.active && u.role === 'DUTY_ENGINEER' && u.id !== currentUser.id);
+  sel.innerHTML = '<option value="">Auto (next roster engineer)</option>' + others
+    .map((u) => `<option value="${u.id}">${escapeHtml(u.name)} (@${escapeHtml(u.username)})${u.voice_configured ? '' : ' — no ext.'}</option>`)
+    .join('');
+  if (others.some((u) => String(u.id) === prev)) sel.value = prev;
+}
+
 async function loadUsersForSelects() {
   try {
     const data = await apiRequest('/api/users');
     cachedUsersById.clear();
     (data.users || []).forEach((u) => cachedUsersById.set(u.id, u));
+    populateBackupSelect(data.users || []);
+    loadVoiceStatus();
 
     const handoverSelect = document.getElementById('handoverTargetSelect');
     const modalHandoverSelect = document.getElementById('modalHandoverTargetSelect');
@@ -2588,7 +2733,7 @@ function escapeHtml(value) {
 async function loadUsersTable({ silent = false } = {}) {
   const tbody = document.getElementById('usersTableBody');
   if (!tbody) return;
-  if (!silent) tbody.innerHTML = '<tr><td colspan="9">Loading users...</td></tr>';
+  if (!silent) tbody.innerHTML = '<tr><td colspan="10">Loading users...</td></tr>';
 
   try {
     const data = await apiRequest('/api/users');
@@ -2619,6 +2764,9 @@ async function loadUsersTable({ silent = false } = {}) {
           </span>
         </td>
         <td>${oncallBadge}</td>
+        <td>${u.voice_endpoint
+          ? `<span class="badge badge-ok" style="font-family:var(--font-mono);">${escapeHtml(u.voice_endpoint)}</span>`
+          : '<span class="badge badge-idle"><span class="status-dot gray"></span>Not Set</span>'}</td>
         <td>
           <span class="badge ${u.active ? 'badge-ok' : 'badge-down'}">
             <span class="status-dot ${u.active ? 'green' : 'red'}"></span>
@@ -2630,6 +2778,14 @@ async function loadUsersTable({ silent = false } = {}) {
             <button type="button" class="btn btn-xs btn-outline" data-user-action="reset-pwd" data-user-id="${u.id}" title="Reset temporary password">
               Reset Pwd
             </button>
+            <button type="button" class="btn btn-xs btn-outline" data-user-action="set-voice" data-user-id="${u.id}" title="Set Asterisk voice extension (e.g. PJSIP/1001)">
+              Set Ext.
+            </button>
+            ${u.voice_endpoint && currentUser.phoneProvider === 'asterisk' ? `
+              <button type="button" class="btn btn-xs btn-warning" data-user-action="test-call" data-user-id="${u.id}" title="Ring this user's softphone once">
+                Test Call
+              </button>
+            ` : ''}
             ${u.totp_enabled ? `
               <button type="button" class="btn btn-xs btn-outline" data-user-action="reset-2fa" data-user-id="${u.id}" title="Reset Microsoft Authenticator 2FA">
                 Reset 2FA
@@ -2650,7 +2806,7 @@ async function loadUsersTable({ silent = false } = {}) {
     });
     if (currentUser?.role === 'ADMIN') syncAdminAutoRefreshUi(new Date());
   } catch (err) {
-    if (!silent) tbody.innerHTML = `<tr><td colspan="9" class="alert-error">${escapeHtml(err.message)}</td></tr>`;
+    if (!silent) tbody.innerHTML = `<tr><td colspan="10" class="alert-error">${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -2670,8 +2826,23 @@ document.getElementById('usersTableBody')?.addEventListener('click', (e) => {
     window.toggleUserStatus(u.id, nextActive);
   } else if (action === 'delete') {
     window.adminDeleteUser(u.id, u.username, u.name);
+  } else if (action === 'set-voice') {
+    window.adminSetVoiceEndpoint(u);
+  } else if (action === 'test-call') {
+    placeTestCall(u.id, null, null);
   }
 });
+
+window.adminSetVoiceEndpoint = async function (u) {
+  const value = prompt(`Asterisk voice extension for ${u.name} (@${u.username}).\nExample: PJSIP/1001 (leave blank to clear):`, u.voice_endpoint || '');
+  if (value === null) return;
+  try {
+    await apiRequest(`/api/users/${u.id}`, 'PUT', { voiceEndpoint: value.trim() });
+    loadUsersTable();
+  } catch (err) {
+    alert(`Failed to set voice extension: ${err.message}`);
+  }
+};
 
 window.adminDeleteUser = async function (userId, username, name) {
   if (!confirm(`Permanently delete ${name} (@${username})?\n\nThis will remove their account, saved Microsoft browser session, and shift assignments. This action cannot be undone.`)) {
@@ -2751,6 +2922,7 @@ document.getElementById('createUserForm')?.addEventListener('submit', async (e) 
   const email = document.getElementById('newEmail').value.trim();
   const role = document.getElementById('newRole').value;
   const password = document.getElementById('newPassword').value;
+  const voiceEndpoint = document.getElementById('newVoiceEndpoint')?.value.trim() || '';
   const submitBtn = e.target.querySelector('button[type="submit"]');
 
   const tempErr = validateTempPasswordClient(password);
@@ -2761,7 +2933,7 @@ document.getElementById('createUserForm')?.addEventListener('submit', async (e) 
 
   try {
     if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Creating & Sending Email...'; }
-    const res = await apiRequest('/api/users', 'POST', { username, name, email, role, password });
+    const res = await apiRequest('/api/users', 'POST', { username, name, email, role, password, voiceEndpoint });
     document.getElementById('createUserModal').classList.add('hidden');
     document.getElementById('createUserForm').reset();
     cachedActiveEngineers = [];
@@ -3409,6 +3581,13 @@ function populateSettingsForm(s) {
   renderAdminClients();
 
   setVal('settingShiftDuration', s.shiftDurationHours);
+  setVal('settingVoiceAttempts', s.voiceAttemptsPerPerson ?? 2);
+  setVal('settingVoiceAckWait', s.voiceAckWaitSeconds ?? 75);
+  setVal('settingVoiceRing', s.voiceRingSeconds ?? 30);
+  setVal('settingVoiceRounds', s.voiceRounds ?? 3);
+  setVal('settingVoiceCooldown', s.voiceAckCooldownMinutes ?? 15);
+  const callAdminsEl = document.getElementById('settingVoiceCallAdmins');
+  if (callAdminsEl) callAdminsEl.checked = s.voiceCallAdmins !== false;
 
   setVal('settingSmtpHost', s.smtpHost || '');
   setVal('settingSmtpPort', s.smtpPort || 587);
@@ -3513,7 +3692,15 @@ document.getElementById('clientConfigForm')?.addEventListener('submit', async (e
 document.getElementById('shiftDefaultsForm')?.addEventListener('submit', async (e) => {
   e.preventDefault();
   await saveAdminSettingsPatch(
-    { shiftDurationHours: parseFloat(document.getElementById('settingShiftDuration').value) },
+    {
+      shiftDurationHours: parseFloat(document.getElementById('settingShiftDuration').value),
+      voiceAttemptsPerPerson: parseInt(document.getElementById('settingVoiceAttempts').value, 10),
+      voiceAckWaitSeconds: parseInt(document.getElementById('settingVoiceAckWait').value, 10),
+      voiceRingSeconds: parseInt(document.getElementById('settingVoiceRing').value, 10),
+      voiceRounds: parseInt(document.getElementById('settingVoiceRounds').value, 10),
+      voiceAckCooldownMinutes: parseInt(document.getElementById('settingVoiceCooldown').value, 10),
+      voiceCallAdmins: Boolean(document.getElementById('settingVoiceCallAdmins')?.checked),
+    },
     document.getElementById('saveShiftDefaultsBtn'),
     'Save Shift Defaults',
   );
