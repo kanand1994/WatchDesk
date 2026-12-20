@@ -421,8 +421,7 @@ async function resolvePhoneAlarms(resolvedBy = 'Operator') {
 }
 
 function getPhoneProvider() {
-  const p = String(process.env.ALERT_PHONE_PROVIDER || 'asterisk').trim().toLowerCase();
-  return ['asterisk', 'grafana', 'none'].includes(p) ? p : 'asterisk';
+  return require('./voice/envConfig').normalizeProvider(process.env.ALERT_PHONE_PROVIDER);
 }
 
 /**

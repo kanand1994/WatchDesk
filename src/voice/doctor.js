@@ -1,13 +1,21 @@
 'use strict';
 
 /**
- * `node scripts/doctor.js --voice`: verifies the self-hosted voice stack on this host.
- * Run as root (the Asterisk control socket is root/asterisk only).
+ * Voice health check, run as root via the root-owned copy:
+ *   sudo node /usr/local/lib/watch-desk/voice/scripts/voice_doctor.js
+ * Node built-ins only (see envConfig.js for why).
  */
 
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
+const { voiceEnvConfig } = require('./envConfig');
+
+// Root-owned tools copy: <root>/src/voice -> <root>/asterisk/conf. Repo: <repo>/deploy/asterisk/conf.
+const MODULES_CONF_CANDIDATES = [
+  path.join(__dirname, '..', '..', 'asterisk', 'conf', 'modules.conf'),
+  path.join(__dirname, '..', '..', 'deploy', 'asterisk', 'conf', 'modules.conf'),
+];
 
 /** The modules deploy/asterisk/conf/modules.conf "require"s: single source of truth. */
 function requiredModules(modulesConfText) {
@@ -38,9 +46,8 @@ function commandWorks(cmd, args) {
   try { execFileSync(cmd, args, { stdio: 'ignore', timeout: 5000 }); return true; } catch (_) { return false; }
 }
 
-async function checkVoice({ appDir, log = console.log } = {}) {
-  const { getVoiceConfig } = require('../config');
-  const cfg = getVoiceConfig();
+async function checkVoice({ env = process.env, log = console.log } = {}) {
+  const cfg = voiceEnvConfig(env);
   const problems = [];
   const ok = (m) => log(`  OK   ${m}`);
   const bad = (m) => { problems.push(m); log(`  FAIL ${m}`); };
@@ -48,10 +55,9 @@ async function checkVoice({ appDir, log = console.log } = {}) {
   log(`Voice provider: ${cfg.provider}`);
   if (cfg.provider !== 'asterisk') log('  (ALERT_PHONE_PROVIDER is not asterisk; checking the voice stack anyway)');
 
-  const modulesConf = [path.join(appDir, 'asterisk', 'conf', 'modules.conf'), path.join(appDir, 'deploy', 'asterisk', 'conf', 'modules.conf')]
-    .find((p) => fs.existsSync(p));
+  const modulesConf = MODULES_CONF_CANDIDATES.find((p) => fs.existsSync(p));
   const required = modulesConf ? requiredModules(fs.readFileSync(modulesConf, 'utf8')) : [];
-  if (!required.length) bad('deploy/asterisk/conf/modules.conf not found next to WatchDesk');
+  if (!required.length) bad('asterisk/conf/modules.conf not found next to the voice tools');
   try {
     const shown = parseModuleShow(execFileSync('/usr/sbin/asterisk', ['-rx', 'module show'], { encoding: 'utf8', timeout: 10000 }));
     const missing = missingOrStopped(required, shown);

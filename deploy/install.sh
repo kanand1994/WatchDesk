@@ -185,10 +185,6 @@ for dir in src public sounds scripts; do
   rm -rf "${INSTALL_DIR:?}/${dir}"
   cp -r "${SOURCE_DIR}/${dir}" "${INSTALL_DIR}/${dir}"
 done
-if [[ -d "${DEPLOY_DIR}/asterisk" ]]; then
-  rm -rf "${INSTALL_DIR:?}/asterisk"
-  cp -r "${DEPLOY_DIR}/asterisk" "${INSTALL_DIR}/asterisk"
-fi
 
 # 7. Create .env on first install only (never overwrite existing customer settings/secrets)
 SCHEME="http"

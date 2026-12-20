@@ -62,17 +62,8 @@ function normalizeClientSelection(selectedClientIds = [], settings = getSettings
  * Escalation timings live in system_settings (seeded from VOICE_* env on first boot).
  */
 function getVoiceConfig(settings = getSettings()) {
-  const env = process.env;
   return {
-    provider: require('./alarmPlayer').getPhoneProvider(),
-    ariUrl: String(env.ALERT_ARI_URL || 'http://127.0.0.1:8088/ari').replace(/\/+$/, ''),
-    ariUser: env.ALERT_ARI_USER || '',
-    ariPassword: env.ALERT_ARI_PASSWORD || '',
-    ackPort: parseInt(env.ALERT_VOICE_ACK_PORT || '3001', 10) || 3001,
-    soundsDir: env.ALERT_VOICE_SOUNDS_DIR || '/var/lib/asterisk/sounds/watchdesk',
-    tts: String(env.ALERT_VOICE_TTS || 'espeak-ng').trim().toLowerCase(),
-    piperModel: env.ALERT_VOICE_PIPER_MODEL || '',
-    callerId: env.ALERT_VOICE_CALLER_ID || 'Watch Desk <9000>',
+    ...require('./voice/envConfig').voiceEnvConfig(process.env),
     attemptsPerPerson: Math.max(1, settings.voiceAttemptsPerPerson || 2),
     ackWaitSeconds: Math.max(10, settings.voiceAckWaitSeconds || 75),
     ringSeconds: Math.max(5, settings.voiceRingSeconds || 30),

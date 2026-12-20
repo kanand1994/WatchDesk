@@ -520,7 +520,7 @@ test('endpoint monitor: offline > 3 min raises buzzer + warning + audit once; cl
   const a = mk('m_a', 'PJSIP/3001');
   const b = mk('m_b', 'PJSIP/3002');
   const states = { 3001: 'offline', 3002: 'offline' };
-  const ari = { async getEndpoint(_t, r) { return { state: states[r] }; } };
+  const ari = { async ping() { return true; }, async getEndpoint(_t, r) { return { state: states[r] }; } };
   let status = { alarmActive: false, alarmSequence: 0 };
   const broadcaster = { getStatus: () => ({ ...status }), updateStatus: (p) => { status = { ...status, ...p }; } };
   let t = 0;
@@ -625,6 +625,77 @@ test('doctor --voice: required modules come from modules.conf; module show parsi
   assert.equal(shown.get('app_echo.so'), 'Running');
   assert.equal(shown.get('func_curl.so'), 'Not Running');
   assert.deepEqual(missingOrStopped(['app_echo.so', 'func_curl.so', 'res_ari.so', 'app_read.so'], shown), ['func_curl.so (Not Running)', 'app_read.so (not loaded)']);
+});
+
+test('Asterisk unreachable > 3 min: "Voice system down" for everyone + VOICE_ASTERISK_UNREACHABLE once; on-shift still treated as offline', async () => {
+  const db = new AutomationDb(':memory:');
+  const id = Number(db.createUser('sd_a', 'SD_A', 'sd_a@example.invalid', 'DUTY_ENGINEER', 'Passw0rd!x'));
+  db.setUserVoiceEndpoint(id, 'PJSIP/4001');
+  let up = false;
+  const ari = {
+    async ping() { return up; },
+    async getEndpoint() { if (!up) throw new Error('ECONNREFUSED'); return { state: 'online' }; },
+  };
+  let status = { alarmActive: false, alarmSequence: 0 };
+  const broadcaster = { getStatus: () => ({ ...status }), updateStatus: (p) => { status = { ...status, ...p }; } };
+  let t = 0;
+  let onShift = null;
+  const mon = new EndpointMonitor({ db, ari, getOnShiftUser: () => onShift, broadcaster, logger: silentLogger, now: () => t });
+  const audits = (action) => db.getRecentAudits(50).filter((x) => x.action === action);
+
+  // No shift running: the system check still runs (missed-start alerts also need phones).
+  await mon.tick();
+  t = 120000; await mon.tick();
+  assert.equal(status.voiceSystemDown, undefined, 'grace period');
+  t = 180000; await mon.tick();
+  assert.match(status.voiceSystemDown.message, /VOICE SYSTEM DOWN: Asterisk has been unreachable for 3 min\. Nobody can be phoned/);
+  assert.equal(status.alarmActive, false, 'no buzzer without an on-shift engineer');
+  t = 240000; await mon.tick();
+  assert.equal(audits('VOICE_ASTERISK_UNREACHABLE').length, 1, 'audited once per outage');
+
+  // Shift starts while Asterisk is down: the engineer's phone counts as offline too.
+  onShift = { id, name: 'SD_A' };
+  t = 250000; await mon.tick();
+  t = 430000; await mon.tick();
+  assert.equal(status.voiceEndpointWarning.state, 'error');
+  assert.equal(status.alarmTargetUserId, id, 'on-shift engineer buzzer');
+  assert.ok(status.voiceSystemDown, 'distinct system-down warning stays');
+
+  up = true;
+  t = 500000; await mon.tick();
+  assert.equal(status.voiceSystemDown, null);
+  assert.equal(status.voiceEndpointWarning, null);
+  assert.equal(audits('VOICE_ASTERISK_REACHABLE').length, 1);
+  assert.equal(audits('VOICE_ENDPOINT_ONLINE').length, 1);
+});
+
+test('root-run voice tools only load Node built-ins and each other (nothing from /opt/watch-desk or node_modules)', () => {
+  const repo = path.join(__dirname, '..');
+  const sh = fs.readFileSync(path.join(repo, 'deploy', 'asterisk', 'install-asterisk.sh'), 'utf8');
+  const list = /ROOT_TOOL_FILES=\(([^)]*)\)/.exec(sh)[1].split(/\s+/).filter(Boolean);
+  assert.ok(list.includes('scripts/voice_provision.js') && list.includes('scripts/voice_doctor.js'));
+  const set = new Set(list);
+  for (const rel of list) {
+    const src = fs.readFileSync(path.join(repo, rel), 'utf8');
+    for (const [, spec] of src.matchAll(/require\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+      if (spec.startsWith('node:')) continue;
+      assert.ok(spec.startsWith('.'), `${rel} requires non-builtin "${spec}"`);
+      const target = path.relative(repo, path.resolve(path.dirname(path.join(repo, rel)), spec)).replace(/\\/g, '/');
+      const file = target.endsWith('.js') ? target : `${target}.js`;
+      assert.ok(set.has(file), `${rel} requires ${file}, which is not in the root-owned tool set`);
+    }
+  }
+});
+
+test('readEnvFile parses .env as data (quotes, comments, export) and tolerates a missing file', () => {
+  const { readEnvFile, voiceEnvConfig } = require('../src/voice/envConfig');
+  const f = path.join(VOICE_TMP, 'env-test');
+  fs.writeFileSync(f, '# c\nALERT_ARI_USER=watchdesk\nexport ALERT_ARI_PASSWORD="abc def"\nALERT_VOICE_ACK_PORT=3005 # inline\nALERT_VOICE_CALLER_ID=Watch Desk <9000>\nBROKEN LINE\n');
+  const env = readEnvFile(f);
+  assert.deepEqual(env, { ALERT_ARI_USER: 'watchdesk', ALERT_ARI_PASSWORD: 'abc def', ALERT_VOICE_ACK_PORT: '3005', ALERT_VOICE_CALLER_ID: 'Watch Desk <9000>' });
+  assert.equal(voiceEnvConfig(env).ackPort, 3005);
+  assert.equal(voiceEnvConfig({ ALERT_PHONE_PROVIDER: 'Bogus' }).provider, 'asterisk');
+  assert.deepEqual(readEnvFile(path.join(VOICE_TMP, 'missing')), {});
 });
 
 const { EventEmitter } = require('node:events');

@@ -65,10 +65,6 @@ if [[ -d "${SOURCE_DIR}/asterisk" ]]; then
 elif [[ -d "${SOURCE_DIR}/deploy/asterisk" ]]; then
   ASTERISK_SRC="${SOURCE_DIR}/deploy/asterisk"
 fi
-if [[ -n "${ASTERISK_SRC}" ]]; then
-  rm -rf "${INSTALL_DIR:?}/asterisk"
-  cp -r "${ASTERISK_SRC}" "${INSTALL_DIR}/asterisk"
-fi
 
 for dir in src public sounds scripts; do
   rm -rf "${INSTALL_DIR:?}/${dir}"
@@ -110,9 +106,9 @@ for _ in $(seq 1 15); do
     PATCH_VAL="$(cat "${INSTALL_DIR}/PATCH" 2>/dev/null || echo "1")"
     echo "Patch applied successfully! Watch Desk v$(cat "${INSTALL_DIR}/VERSION") (Patch #${PATCH_VAL}) is running on port ${PORT}."
     echo "Backup saved at: ${BACKUP_DIR}"
-    if [[ -f "${INSTALL_DIR}/.voice-install-state" && -n "${ASTERISK_SRC}" ]]; then
-      VOICE_CIDR_HINT="$(grep -E '^VOICE_CIDR_INSTALLED=' "${INSTALL_DIR}/.voice-install-state" | cut -d"'" -f2 || true)"
-      echo "Voice alerts: Asterisk configs were NOT changed. To apply this release's Asterisk templates run:"
+    if [[ -f /var/lib/watch-desk-voice/install-state && -n "${ASTERISK_SRC}" ]]; then
+      VOICE_CIDR_HINT="$(grep -E '^VOICE_CIDR_INSTALLED=' /var/lib/watch-desk-voice/install-state | cut -d"'" -f2 || true)"
+      echo "Voice alerts: Asterisk configs and the root-owned voice tools were NOT changed. To apply this release's versions run:"
       echo "  sudo bash ${ASTERISK_SRC}/install-asterisk.sh --configs-only --voice-cidr ${VOICE_CIDR_HINT:-<CIDR>}"
     fi
     exit 0

@@ -3,25 +3,26 @@
 
 /**
  * Generates Asterisk PJSIP extensions from WatchDesk users (Admin -> User Management -> Set Ext.).
- * Run on the server as root after adding/changing extensions:
+ * Run as root from the ROOT-OWNED copy installed by install-asterisk.sh:
  *
- *   sudo node /opt/watch-desk/scripts/voice_provision.js                 # add new, keep existing passwords
- *   sudo node /opt/watch-desk/scripts/voice_provision.js --rotate alice  # new SIP password for one user
- *   sudo node /opt/watch-desk/scripts/voice_provision.js --rotate-all
- *   sudo node /opt/watch-desk/scripts/voice_provision.js --dry-run       # show the plan, write nothing
+ *   sudo node /usr/local/lib/watch-desk/voice/scripts/voice_provision.js                 # add new, keep passwords
+ *   sudo node /usr/local/lib/watch-desk/voice/scripts/voice_provision.js --rotate alice  # new password, one user
+ *   sudo node /usr/local/lib/watch-desk/voice/scripts/voice_provision.js --rotate-all
+ *   sudo node /usr/local/lib/watch-desk/voice/scripts/voice_provision.js --dry-run       # plan only
+ *   (--app-dir <dir> if WatchDesk is not in /opt/watch-desk)
  *
  * New/rotated SIP passwords are printed ONCE; hand them to the engineer for Linphone.
  * Deactivated users and cleared extensions are removed from Asterisk.
+ * Node built-ins only: never loads code from the service-owned app directory.
  */
 
 const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 
-const APP_DIR = path.resolve(__dirname, '..');
-require('dotenv').config({ path: path.join(APP_DIR, '.env') });
 const { DatabaseSync } = require('node:sqlite');
 const { planProvisioning, renderUsersConf } = require('../src/voice/provision');
+const { readEnvFile } = require('../src/voice/envConfig');
 
 const USERS_CONF = '/etc/asterisk/pjsip_watchdesk_users.conf';
 
@@ -31,13 +32,14 @@ function die(msg) {
 }
 
 function parseArgs(argv) {
-  const opts = { rotate: [], rotateAll: false, dryRun: false };
+  const opts = { rotate: [], rotateAll: false, dryRun: false, appDir: '/opt/watch-desk' };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--rotate') opts.rotate.push(argv[++i] || die('--rotate needs a username'));
     else if (a === '--rotate-all') opts.rotateAll = true;
     else if (a === '--dry-run') opts.dryRun = true;
-    else if (a === '-h' || a === '--help') { console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(4, 15).join('\n')); process.exit(0); }
+    else if (a === '--app-dir') opts.appDir = argv[++i] || die('--app-dir needs a directory');
+    else if (a === '-h' || a === '--help') { console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(4, 17).join('\n')); process.exit(0); }
     else die(`Unknown option: ${a}`);
   }
   return opts;
@@ -53,7 +55,9 @@ function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (!opts.dryRun && process.getuid && process.getuid() !== 0) die('Run as root (sudo), or use --dry-run.');
 
-  const dbPath = process.env.AUTOMATION_DB_PATH || path.join(APP_DIR, 'data', 'automation.db');
+  // .env and the DB are read as data only.
+  const appEnv = readEnvFile(path.join(opts.appDir, '.env'));
+  const dbPath = process.env.AUTOMATION_DB_PATH || appEnv.AUTOMATION_DB_PATH || path.join(opts.appDir, 'data', 'automation.db');
   if (!fs.existsSync(dbPath)) die(`WatchDesk database not found at ${dbPath}`);
   // Read-only: never let a root-owned process create journal files next to the service's DB.
   const db = new DatabaseSync(dbPath, { readOnly: true });

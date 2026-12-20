@@ -39,16 +39,16 @@ SET_SEBOOL_HTTPD="false"
 CREATED_FIREWALL_HTTP="false"
 CREATED_FIREWALL_HTTPS="false"
 ENABLED_CERTBOT_TIMER="false"
-VOICE_STATE_FILE="${INSTALL_DIR}/.voice-install-state"
-ASTERISK_BUILT_BY_WATCHDESK="false"
-ASTERISK_SRC_DIR=""
-VOICE_CIDR_INSTALLED=""
-FW_ZONE=""
-RTP_RANGE="10000-10100"
-if [[ -f "${VOICE_STATE_FILE}" ]]; then
-  # shellcheck disable=SC1090
-  source "${VOICE_STATE_FILE}" || true
-fi
+# Voice install state lives in a root-only directory and is parsed as data, never sourced.
+VOICE_STATE_DIR="/var/lib/watch-desk-voice"
+VOICE_STATE_FILE="${VOICE_STATE_DIR}/install-state"
+voice_state() { [[ -f "${VOICE_STATE_FILE}" ]] && grep -E "^$1=" "${VOICE_STATE_FILE}" | tail -n 1 | cut -d"'" -f2 || true; }
+ASTERISK_BUILT_BY_WATCHDESK="$(voice_state ASTERISK_BUILT_BY_WATCHDESK)"
+ASTERISK_SRC_DIR="$(voice_state ASTERISK_SRC_DIR)"
+VOICE_CIDR_INSTALLED="$(voice_state VOICE_CIDR_INSTALLED)"
+FW_ZONE="$(voice_state FW_ZONE)"
+RTP_RANGE="$(voice_state RTP_RANGE)"
+RTP_RANGE="${RTP_RANGE:-10000-10100}"
 
 if [[ -f "${STATE_FILE}" ]]; then
   # shellcheck disable=SC1090
@@ -132,6 +132,7 @@ if [[ -f "${VOICE_STATE_FILE}" ]]; then
   systemctl disable asterisk >/dev/null 2>&1 || true
   rm -f /etc/systemd/system/asterisk.service /etc/logrotate.d/asterisk-watchdesk
   systemctl daemon-reload
+  rm -rf /usr/local/lib/watch-desk
   if [[ -n "${VOICE_CIDR_INSTALLED}" && -n "${FW_ZONE}" ]] && systemctl is-active --quiet firewalld 2>/dev/null; then
     for rule in \
       "rule family=\"ipv4\" source address=\"${VOICE_CIDR_INSTALLED}\" port port=\"5060\" protocol=\"udp\" accept" \
@@ -148,7 +149,8 @@ if [[ -f "${VOICE_STATE_FILE}" ]]; then
     rm -rf /usr/sbin/asterisk /usr/sbin/rasterisk /usr/sbin/safe_asterisk /usr/sbin/astcanary /usr/sbin/astgenkey \
       /usr/sbin/astdb2sqlite3 /usr/sbin/astdb2bdb /usr/sbin/autosupport /usr/sbin/astversion \
       /usr/lib64/asterisk /usr/lib64/libasterisk* /usr/include/asterisk /usr/include/asterisk.h \
-      /etc/asterisk /var/lib/asterisk /var/spool/asterisk /var/log/asterisk /usr/local/src/watchdesk-asterisk
+      /etc/asterisk /var/lib/asterisk /var/spool/asterisk /var/log/asterisk /usr/local/src/watchdesk-asterisk \
+      "${VOICE_STATE_DIR}"
     ldconfig || true
     id -u asterisk >/dev/null 2>&1 && userdel asterisk >/dev/null 2>&1 || true
     getent group asterisk >/dev/null 2>&1 && groupdel asterisk >/dev/null 2>&1 || true
@@ -164,7 +166,7 @@ if [[ "${KEEP_DATA}" == "true" ]]; then
   for item in VERSION index.js package.json package-lock.json .env.example README.md \
               install.sh uninstall.sh watch-desk.service nginx-watch-desk.conf.template \
               integrity.sha256 install.log .install-state \
-              src public sounds scripts asterisk voice-install.log node_modules .playwright-browsers; do
+              src public sounds scripts voice-install.log node_modules .playwright-browsers; do
     rm -rf "${INSTALL_DIR:?}/${item}"
   done
   echo "Uninstalled ${APP_NAME} services and code. Data, sessions, Logs, and .env kept in ${INSTALL_DIR}."
