@@ -63,9 +63,8 @@ function normalizeClientSelection(selectedClientIds = [], settings = getSettings
  */
 function getVoiceConfig(settings = getSettings()) {
   const env = process.env;
-  const provider = String(env.ALERT_PHONE_PROVIDER || 'asterisk').trim().toLowerCase();
   return {
-    provider: ['asterisk', 'grafana', 'none'].includes(provider) ? provider : 'asterisk',
+    provider: require('./alarmPlayer').getPhoneProvider(),
     ariUrl: String(env.ALERT_ARI_URL || 'http://127.0.0.1:8088/ari').replace(/\/+$/, ''),
     ariUser: env.ALERT_ARI_USER || '',
     ariPassword: env.ALERT_ARI_PASSWORD || '',

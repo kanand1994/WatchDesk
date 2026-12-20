@@ -8,6 +8,13 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+// Isolate the shared DB/log/session paths used by the API + wiring tests at the bottom.
+const VOICE_TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'wd-voice-'));
+process.env.AUTOMATION_DB_PATH = path.join(VOICE_TMP, 'voice_test.db');
+process.env.SHIFT_LOGS_DIR = path.join(VOICE_TMP, 'logs');
+process.env.BROWSER_SESSIONS_DIR = path.join(VOICE_TMP, 'sessions');
+process.on('exit', () => { try { fs.rmSync(VOICE_TMP, { recursive: true, force: true }); } catch (_) {} });
+
 const { AutomationDb } = require('../src/db/database');
 const { createAriClient } = require('../src/voice/ari');
 const { VoiceEscalationManager, deriveAlertKey } = require('../src/voice/escalation');
@@ -332,4 +339,183 @@ test('TTS never blocks a call: failures fall back to the generic prompt', async 
     assert.doesNotMatch(speechTextFor(['INCIDENT FOUND ON PORTAL! [poc@example.invalid] secret']), /example|secret/);
     assert.equal(deriveAlertKey('INTERNET CONNECTION LOST during portal check'), 'internet');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── Wiring: provider switch, chain resolution, handover backup and HTTP API ──
+
+const { EventEmitter } = require('node:events');
+
+function simulateRequest(server, pathname, { method = 'GET', token = null, body = null } = {}) {
+  return new Promise((resolve) => {
+    const req = new EventEmitter();
+    req.method = method;
+    req.url = pathname;
+    req.headers = { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) };
+    const res = new EventEmitter();
+    let status = 200;
+    let out = '';
+    res.writeHead = (s) => { status = s; };
+    res.end = (chunk) => {
+      if (chunk) out += chunk;
+      let parsed = out;
+      try { parsed = JSON.parse(out); } catch (_) {}
+      resolve({ status, body: parsed });
+    };
+    server.emit('request', req, res);
+    if (body) req.emit('data', JSON.stringify(body));
+    req.emit('end');
+  });
+}
+
+test('provider switch: none skips, asterisk starts/joins one escalation per key, grafana path untouched', async () => {
+  const escalationModule = require('../src/voice/escalation');
+  const alarmPlayer = require('../src/alarmPlayer');
+  const original = escalationModule.getVoiceManager;
+  const started = [];
+  const acked = [];
+  let open = null;
+  escalationModule.getVoiceManager = () => ({
+    start: (msg, { alertKey }) => { started.push(alertKey); open = open || { id: 7, alertKeys: [] }; open.alertKeys.push(alertKey); return { action: 'started' }; },
+    getSummary: () => ({ open }),
+    acknowledge: (args) => { acked.push(args); open = null; return { ok: true }; },
+  });
+  const prev = process.env.ALERT_PHONE_PROVIDER;
+  try {
+    process.env.ALERT_PHONE_PROVIDER = 'none';
+    assert.equal((await alarmPlayer.sendPhoneAlert('x', null, { userId: 2 })).skipped, true);
+    assert.equal(started.length, 0);
+
+    process.env.ALERT_PHONE_PROVIDER = 'asterisk';
+    await alarmPlayer.sendPhoneAlert('INCIDENT FOUND ON PORTAL!', null, { userId: 2, alertKey: ['portal:a:1', 'portal:a:2'] });
+    assert.deepEqual(started, ['portal:a:1', 'portal:a:2']);
+    assert.equal((await alarmPlayer.sendPhoneAlert('cli', null, {})).skipped, true, 'CLI mode has no roster to escalate');
+
+    // Shift start only acks an escalation made purely of missed-start alerts.
+    await alarmPlayer.acknowledgePhoneAlerts({ id: 2, name: 'E' }, { onlyKeyPrefix: 'missed-start:' });
+    assert.equal(acked.length, 0);
+    await alarmPlayer.acknowledgePhoneAlerts({ id: 2, name: 'E' });
+    assert.equal(acked.length, 1);
+    assert.equal(acked[0].via, 'console');
+
+    process.env.ALERT_PHONE_PROVIDER = 'bogus';
+    assert.equal(alarmPlayer.getPhoneProvider(), 'asterisk', 'unknown values fall back to the default');
+  } finally {
+    escalationModule.getVoiceManager = original;
+    if (prev === undefined) delete process.env.ALERT_PHONE_PROVIDER; else process.env.ALERT_PHONE_PROVIDER = prev;
+  }
+});
+
+test('chain = on-shift -> chosen backup (else next roster engineer) -> admins; VOICE_CALL_ADMINS respected', () => {
+  const { getDb } = require('../src/db/database');
+  const { getHandoverManager } = require('../src/server/handoverManager');
+  const { defaultResolveChain } = require('../src/voice/escalation');
+  const db = getDb();
+  const e1 = db.getUserByUsername('engineer1');
+  const e2 = db.getUserByUsername('engineer2');
+  const e3 = db.getUserById(Number(db.createUser('chain_e3', 'Chain E3', 'e3@example.invalid', 'DUTY_ENGINEER', 'Passw0rd!x')));
+  const admin = db.getUserByUsername('admin');
+  const now = Date.now();
+  for (const [slot, uid] of [[db.getRosterSlotAt(now), e1.id], [db.getNextRosterSlotAt(now), e2.id]]) {
+    db.assignRosterOverride({ shiftDate: slot.shiftDate, dayOfWeek: slot.dayOfWeek, startTime: slot.startTime, endTime: slot.endTime, userId: uid, updatedBy: 1, isReassignment: false });
+  }
+  const hm = getHandoverManager();
+  const ids = (cfg) => defaultResolveChain(cfg).map((m) => `${m.tier}:${m.user.id}`);
+
+  assert.deepEqual(ids({ callAdmins: true }), [`primary:${e1.id}`, `backup:${e2.id}`, `admin:${admin.id}`]);
+  assert.deepEqual(ids({ callAdmins: false }), [`primary:${e1.id}`, `backup:${e2.id}`]);
+
+  hm.activeSession = { dutyEngineer: { id: e1.id }, backupUser: { id: e3.id } };
+  try {
+    assert.deepEqual(ids({ callAdmins: false }), [`primary:${e1.id}`, `backup:${e3.id}`], 'chosen backup wins over next roster');
+    assert.throws(() => hm._resolveBackupUser(e1.id, e1), /yourself/);
+    assert.throws(() => hm._resolveBackupUser(admin.id, e1), /active Duty Engineer/);
+    assert.equal(hm._resolveBackupUser('', e1), null);
+    assert.equal(hm._resolveBackupUser(e3.id, e1).id, e3.id);
+  } finally {
+    hm.activeSession = null;
+  }
+});
+
+test('HTTP API: voice extension admin-only + private, console ack RBAC, /api/alarm/stop acks, test call rules', async () => {
+  const mock = createMockAri();
+  const ariPort = await listen(mock.server);
+  const prev = { ...process.env };
+  process.env.ALERT_ARI_URL = `http://127.0.0.1:${ariPort}/ari`;
+  process.env.ALERT_ARI_USER = 'watchdesk';
+  process.env.ALERT_ARI_PASSWORD = 'test-pass';
+  process.env.ALERT_VOICE_TTS = 'none';
+  process.env.ALERT_PHONE_PROVIDER = 'asterisk';
+  const { server } = require('../src/server/apiServer');
+  const { createToken } = require('../src/server/auth');
+  const { getDb } = require('../src/db/database');
+  const { getVoiceManager } = require('../src/voice/escalation');
+  const db = getDb();
+  const admin = db.getUserByUsername('admin');
+  const e1 = db.getUserByUsername('engineer1');
+  const outsider = db.getUserById(Number(db.createUser('outsider', 'Outsider', 'o@example.invalid', 'DUTY_ENGINEER', 'Passw0rd!x')));
+  const tok = (u) => createToken({ id: u.id, username: u.username, role: u.role });
+  const slot = db.getRosterSlotAt(Date.now());
+  db.assignRosterOverride({ shiftDate: slot.shiftDate, dayOfWeek: slot.dayOfWeek, startTime: slot.startTime, endTime: slot.endTime, userId: e1.id, updatedBy: 1, isReassignment: false });
+  const ackServer = getVoiceManager().startAckListener(0);
+  await new Promise((x) => ackServer.once('listening', x));
+  mock.state.ackPort = ackServer.address().port;
+  try {
+    // Admin sets extensions; bad dial strings and non-admins are rejected.
+    assert.equal((await simulateRequest(server, `/api/users/${e1.id}`, { method: 'PUT', token: tok(admin), body: { voiceEndpoint: 'PJSIP/1001' } })).status, 200);
+    assert.equal((await simulateRequest(server, `/api/users/${e1.id}`, { method: 'PUT', token: tok(admin), body: { voiceEndpoint: 'PJSIP/1001;rm -rf' } })).status, 400);
+    assert.equal((await simulateRequest(server, `/api/users/${e1.id}`, { method: 'PUT', token: tok(e1), body: { voiceEndpoint: 'PJSIP/9' } })).status, 403);
+    assert.equal(db.getUserById(e1.id).voice_endpoint, 'PJSIP/1001');
+
+    const asOutsider = await simulateRequest(server, '/api/users', { token: tok(outsider) });
+    const e1View = asOutsider.body.users.find((u) => u.id === e1.id);
+    assert.equal(e1View.voice_configured, true);
+    assert.equal(e1View.voice_endpoint, undefined, 'extensions are only visible to admins and the user');
+
+    // Nothing open yet.
+    assert.equal((await simulateRequest(server, '/api/voice/ack', { method: 'POST', token: tok(admin), body: {} })).status, 409);
+
+    // Open an escalation (e1 is on shift via the roster override above).
+    const vm = getVoiceManager();
+    const r = vm.start('PORTAL FAILURE: api test', { alertKey: 'portal-failure' });
+    assert.equal(r.action, 'started');
+    while (mock.state.originates.length === 0) await new Promise((x) => setTimeout(x, 10));
+    assert.equal(mock.state.originates[0].endpoint, 'PJSIP/1001');
+
+    const status = await simulateRequest(server, '/api/voice/status', { token: tok(e1) });
+    assert.equal(status.status, 200);
+    assert.equal(status.body.provider, 'asterisk');
+    assert.equal(status.body.summary.open.id, r.escalationId);
+    assert.equal(status.body.calls[0].endpoint, undefined, 'engineers do not see dial strings');
+
+    assert.equal((await simulateRequest(server, '/api/voice/ack', { method: 'POST', token: tok(outsider), body: {} })).status, 403);
+    // The existing banner "Acknowledge" (/api/alarm/stop) also stops the voice escalation.
+    const { getHandoverManager } = require('../src/server/handoverManager');
+    getHandoverManager().activeSession = { dutyEngineer: { id: e1.id, name: e1.name, username: e1.username } };
+    require('../src/server/broadcaster').updateStatus({ activeEngineer: { id: e1.id }, alarmActive: true });
+    const stop = await simulateRequest(server, '/api/alarm/stop', { method: 'POST', token: tok(e1) });
+    assert.equal(stop.status, 200);
+    assert.match(stop.body.message, /voice escalation acknowledged/);
+    await new Promise((x) => setTimeout(x, 20));
+    await vm.runPromise;
+    const esc = db.getVoiceEscalation(r.escalationId);
+    assert.equal(esc.status, 'ACKED');
+    assert.equal(esc.acked_via, 'console');
+    assert.equal(esc.acked_by_user_id, e1.id);
+    getHandoverManager().activeSession = null;
+
+    // Test calls: engineers only to themselves, admins to anyone, only with the asterisk provider.
+    assert.equal((await simulateRequest(server, '/api/voice/test-call', { method: 'POST', token: tok(outsider), body: { userId: e1.id } })).status, 403);
+    assert.equal((await simulateRequest(server, '/api/voice/test-call', { method: 'POST', token: tok(outsider), body: {} })).status, 400, 'no extension');
+    mock.state.behaviour['PJSIP/1001'] = 'ack';
+    const tc = await simulateRequest(server, '/api/voice/test-call', { method: 'POST', token: tok(admin), body: { userId: e1.id } });
+    assert.equal(tc.status, 202);
+    process.env.ALERT_PHONE_PROVIDER = 'grafana';
+    assert.equal((await simulateRequest(server, '/api/voice/test-call', { method: 'POST', token: tok(e1), body: {} })).status, 400);
+    assert.equal((await simulateRequest(server, '/api/voice/ack', { method: 'GET' })).status, 404, 'phone ack path is not served by the public server');
+  } finally {
+    process.env = prev;
+    await new Promise((x) => setTimeout(x, 300));
+    await new Promise((resolve) => mock.server.close(resolve));
+    await new Promise((resolve) => ackServer.close(resolve));
+  }
 });

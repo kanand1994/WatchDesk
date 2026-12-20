@@ -3,7 +3,7 @@
 const { getDb } = require('../db/database');
 const broadcaster = require('./broadcaster');
 const logger = require('../logger');
-const { sendPhoneAlarm, stopAlarm, resolvePhoneAlarms, isValidHttpUrl } = require('../alarmPlayer');
+const { sendPhoneAlert, stopAlarm, acknowledgePhoneAlerts, isValidHttpUrl, getPhoneProvider } = require('../alarmPlayer');
 const { getSettings, normalizeClientSelection } = require('../config');
 const { getShiftLogStore } = require('../shiftLogStore');
 const { hasSavedSessionFiles } = require('../browserSession');
@@ -161,6 +161,19 @@ class HandoverManager {
     return freshUser;
   }
 
+  /** Optional voice-escalation backup picked at Start Shift / Accept Handover. */
+  _resolveBackupUser(backupUserId, primaryUser) {
+    if (backupUserId === undefined || backupUserId === null || backupUserId === '') return null;
+    const backup = this.db.getUserById(parseInt(backupUserId, 10));
+    if (!backup || !backup.active || backup.role !== 'DUTY_ENGINEER') {
+      throw new Error('Backup must be an active Duty Engineer.');
+    }
+    if (backup.id === primaryUser.id) {
+      throw new Error('You cannot select yourself as your own backup.');
+    }
+    return { id: backup.id, username: backup.username, name: backup.name };
+  }
+
   _assertCurrentRosterEngineer(user, nowMs = Date.now()) {
     const elig = this.getShiftStartEligibility(user, nowMs);
     if (!elig.allowed) {
@@ -183,6 +196,7 @@ class HandoverManager {
     const now = options.nowMs || this.now();
     const currentSlot = this._assertCurrentRosterEngineer(user, now);
     const nextSlot = this.db.getNextRosterSlotAt(now);
+    this._resolveBackupUser(options.backupUserId, user); // validate before any side effects
 
     const endTime = options.endTime || currentSlot.slotEndMs;
     const overlapStartTime = endTime - HANDOVER_WINDOW_MS;
@@ -193,7 +207,7 @@ class HandoverManager {
     const currentBroadcast = broadcaster.getStatus();
     if (currentBroadcast.alarmActive && !this.activeSession) {
       stopAlarm();
-      resolvePhoneAlarms(user.name).catch(() => {});
+      acknowledgePhoneAlerts(user, { via: 'shift start', onlyKeyPrefix: 'missed-start:' }).catch(() => {});
     }
     this.handoverNotifications.delete(user.id);
 
@@ -221,9 +235,10 @@ class HandoverManager {
     const handoverWindowActive = now >= overlapStartTime && now < endTime;
 
     const selection = this._resolveSelectionForStart(options);
+    const backupUser = this._resolveBackupUser(options.backupUserId, user);
     const monitoredEmails = selection.clients.map((c) => c.config?.monitoredEmail).filter(Boolean);
     const portalEmails = selection.clients.map((c) => c.config?.portalLoginEmail).filter(Boolean);
-    const executionId = this.db.recordShiftStart(user.id, options.shiftId || null);
+    const executionId = this.db.recordShiftStart(user.id, options.shiftId || null, undefined, backupUser?.id);
     this.db.logAudit(user.id, 'SHIFT_START', `Shift started by ${user.name} (slot=${currentSlot.label}, clients=${selection.clientNames.join(',')})`);
 
     this.activeSession = {
@@ -236,6 +251,7 @@ class HandoverManager {
       overlapStartTime,
       handoverWindowActive,
       selectedClients: selection.clientIds,
+      backupUser,
     };
     this.pendingHandover = null;
 
@@ -296,6 +312,24 @@ class HandoverManager {
   }
 
   logOncallReadiness(user) {
+    const provider = getPhoneProvider();
+    if (provider === 'none') {
+      logger.warn('⚠️ Phone alerts are disabled (ALERT_PHONE_PROVIDER=none). Buzzer only.');
+      return;
+    }
+    if (provider === 'asterisk') {
+      try {
+        const dbUser = this.db.getUserById(user.id);
+        const backup = this.activeSession?.backupUser;
+        if (dbUser && String(dbUser.voice_endpoint || '').trim()) {
+          logger.success(`📞 Self-hosted voice alerts armed for ${user.name} (@${user.username}) on ${dbUser.voice_endpoint}.`);
+        } else {
+          logger.warn(`⚠️ No voice extension configured for ${user.name} (@${user.username}). Escalation will go straight to backup/admins!`);
+        }
+        logger.info(`📞 Voice backup: ${backup ? `${backup.name} (@${backup.username})` : 'next roster engineer (automatic)'}`);
+      } catch (_) {}
+      return;
+    }
     try {
       const dbUser = this.db.getUserById(user.id);
       const hasPersonal = Boolean(dbUser && isValidHttpUrl(dbUser.oncall_webhook_url));
@@ -467,10 +501,10 @@ class HandoverManager {
       alarmCount: nextAlarmCount,
     });
 
-    await sendPhoneAlarm(
+    await sendPhoneAlert(
       `🚨 ${reason}`,
       '🚨 MISSED SHIFT START — WAKE UP!',
-      { userId: currentSlot.userId }
+      { userId: currentSlot.userId, alertKey: `missed-start:${currentSlot.shiftDate}:${currentSlot.startTime}` }
     ).catch(() => {});
     return true;
   }
@@ -640,6 +674,7 @@ class HandoverManager {
     const monitoredEmails = selection.clients.map((c) => c.config?.monitoredEmail).filter(Boolean);
     const portalEmails = selection.clients.map((c) => c.config?.portalLoginEmail).filter(Boolean);
 
+    const backupUser = this._resolveBackupUser(options.backupUserId, acceptingUser);
     const previousExecutionId = this.activeSession.executionId;
     const previousEngineer = { ...this.activeSession.dutyEngineer };
     const targetUser = { id: acceptingUser.id, username: acceptingUser.username, name: acceptingUser.name };
@@ -691,7 +726,7 @@ class HandoverManager {
     const newOverlapStart = newEndTime - HANDOVER_WINDOW_MS;
     const afterNextSlot = this.db.getNextRosterSlotAt(nextSlot.slotStartMs + 1000);
 
-    const newExecutionId = this.db.recordShiftStart(targetUser.id, shiftId);
+    const newExecutionId = this.db.recordShiftStart(targetUser.id, shiftId, undefined, backupUser?.id);
 
     this.activeSession = {
       executionId: newExecutionId,
@@ -703,6 +738,7 @@ class HandoverManager {
       overlapStartTime: newOverlapStart,
       handoverWindowActive: false,
       selectedClients: selection.clientIds,
+      backupUser,
     };
 
     this.logStore.openShiftLog({

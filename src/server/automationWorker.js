@@ -362,6 +362,7 @@ class AutomationWorker {
 
       const failedBoxes = [];
       const newIncidentSummaries = [];
+      const newIncidentKeys = [];
 
       for (const item of scanResults) {
         if (!item.ok) {
@@ -377,6 +378,7 @@ class AutomationWorker {
             if (!alreadyAlerted) {
               for (const k of keys) this.alertedEmails.add(k);
               newIncidentSummaries.push(`[${item.mailbox}] ${e.subject}`);
+              newIncidentKeys.push(`email:${keys[0]}`);
             } else {
               logger.info(`Suppressing duplicate buzzer for already-alerted email in [${item.mailbox}]: "${e.subject}"`);
             }
@@ -386,7 +388,7 @@ class AutomationWorker {
 
       if (newIncidentSummaries.length > 0) {
         const detail = newIncidentSummaries.join(' | ');
-        await this.triggerAlarm(`Incident email detected! ${detail}`);
+        await this.triggerAlarm(`Incident email detected! ${detail}`, { alertKey: newIncidentKeys });
       }
 
       if (failedBoxes.length > 0) {
@@ -622,6 +624,7 @@ class AutomationWorker {
       await this.triggerAlarm(`INCIDENT FOUND ON PORTAL! Details: ${incidentList}${resolvedSuffix}`, {
         alarmType: 'incident',
         skipPhoneAlert: !needsPhoneAlert,
+        alertKey: phoneTriggers.map((pt) => `portal:${pt.portalEmail}:${pt.eventId}`),
       });
     } else if (resolvedAlerts.length > 0) {
       // Mark resolved_alerted = 1 right when triggering so subsequent checks never re-ring for these Event IDs

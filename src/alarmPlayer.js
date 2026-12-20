@@ -420,8 +420,59 @@ async function resolvePhoneAlarms(resolvedBy = 'Operator') {
   return { resolved };
 }
 
+function getPhoneProvider() {
+  const p = String(process.env.ALERT_PHONE_PROVIDER || 'asterisk').trim().toLowerCase();
+  return ['asterisk', 'grafana', 'none'].includes(p) ? p : 'asterisk';
+}
+
 /**
- * Triggers BOTH laptop siren and Grafana Cloud OnCall phone alarm simultaneously.
+ * Routes a phone alert to the configured provider (ALERT_PHONE_PROVIDER):
+ * - grafana : existing per-engineer Grafana Cloud OnCall webhook path (unchanged)
+ * - asterisk: self-hosted voice escalation (on-shift -> backup -> admins)
+ * - none    : no phone alert (buzzer only)
+ *
+ * @param {object} [options]
+ * @param {string|string[]} [options.alertKey] - Dedupe key(s); several keys join one escalation
+ */
+async function sendPhoneAlert(message, customTitle = null, options = {}) {
+  const provider = getPhoneProvider();
+  if (provider === 'grafana') return sendPhoneAlarm(message, customTitle, options);
+  if (provider === 'none') {
+    logger.warn('Phone alerts disabled (ALERT_PHONE_PROVIDER=none). Buzzer only.');
+    return { skipped: true, provider };
+  }
+  if (!options.userId && !options.userIds) {
+    // Legacy CLI mode has no roster to escalate through.
+    logger.warn('Voice escalation needs the Watch Desk server roster; skipping phone alert in CLI mode.');
+    return { skipped: true, provider };
+  }
+  const voice = require('./voice/escalation').getVoiceManager();
+  const keys = [].concat(options.alertKey || []).filter(Boolean);
+  const results = (keys.length ? keys : [undefined]).map((alertKey) => voice.start(message, { alertKey }));
+  return { provider, results };
+}
+
+/**
+ * Operator acknowledgement: resolves Grafana alerts (no-op when none are active) and
+ * acknowledges the open voice escalation. `onlyKeyPrefix` limits the voice ack to
+ * escalations whose every alert key starts with it (e.g. shift start acks a missed start).
+ */
+async function acknowledgePhoneAlerts(user = null, { via = 'console', onlyKeyPrefix = null } = {}) {
+  const name = user?.name || 'Operator';
+  const grafana = await resolvePhoneAlarms(name).catch(() => ({ resolved: 0 }));
+  let voice = null;
+  if (getPhoneProvider() === 'asterisk') {
+    const vm = require('./voice/escalation').getVoiceManager();
+    const open = vm.getSummary().open;
+    if (open && (!onlyKeyPrefix || open.alertKeys.every((k) => k.startsWith(onlyKeyPrefix)))) {
+      voice = vm.acknowledge({ userId: user?.id || null, userName: name, via, escalationId: open.id });
+    }
+  }
+  return { grafana, voice };
+}
+
+/**
+ * Triggers BOTH laptop siren and the configured phone alert simultaneously.
  *
  * @param {string} reason
  * @param {object} [options]
@@ -436,7 +487,9 @@ async function triggerFullAlarm(reason, options = {}) {
 
   const tasks = [playLaptopAlarm(reason, options)];
   if (!options.skipPhoneAlert) {
-    tasks.push(sendPhoneAlarm(reason, options.title, options));
+    tasks.push(sendPhoneAlert(reason, options.title, options).catch((err) => {
+      logger.error(`Phone alert dispatch failed: ${err.message}`);
+    }));
   }
   await Promise.all(tasks);
 }
@@ -444,7 +497,10 @@ async function triggerFullAlarm(reason, options = {}) {
 module.exports = {
   playLaptopAlarm,
   sendPhoneAlarm,
+  sendPhoneAlert,
   resolvePhoneAlarms,
+  acknowledgePhoneAlerts,
+  getPhoneProvider,
   triggerFullAlarm,
   stopAlarm,
   buildOncallPayload,

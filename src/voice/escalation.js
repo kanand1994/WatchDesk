@@ -259,12 +259,7 @@ class VoiceEscalationManager {
       const chain = this.resolveChain(cfg); // re-read every round: a handover may have happened
       this._publish();
 
-      if (chain.length === 0) {
-        this.logger.alarm(`📞 Voice escalation #${esc.id} round ${round}: NOBODY to call (no on-shift, backup or admin with an extension).`);
-        await Promise.race([esc.ackPromise, this.sleep(cfg.ackWaitSeconds * 1000)]);
-        continue;
-      }
-
+      let dialed = 0;
       for (const member of chain) {
         if (!this._isOpen(esc)) return;
         if (!String(member.user.voice_endpoint || '').trim()) {
@@ -285,9 +280,15 @@ class VoiceEscalationManager {
             ackPromise: esc.ackPromise,
           };
           esc.current = { userId: member.user.id, name: member.user.name, tier: member.tier, round, attempt };
+          dialed += 1;
           await this._placeCall(ctx, member, { round, attempt, cfg });
           if (this._isOpen(esc)) esc.current = null;
         }
+      }
+      if (dialed === 0 && this._isOpen(esc)) {
+        // Don't burn rounds in milliseconds: keep the console-ack window open for this round.
+        this.logger.alarm(`📞 Voice escalation #${esc.id} round ${round}: NOBODY to call (no on-shift, backup or admin with an extension).`);
+        await Promise.race([esc.ackPromise, this.sleep(cfg.ackWaitSeconds * 1000)]);
       }
     }
     if (this._isOpen(esc)) this._closeUnacked(esc, `no acknowledgement after ${cfg.rounds} round(s)`);

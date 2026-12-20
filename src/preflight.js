@@ -18,6 +18,15 @@ function checkDesktop() {
   fs.accessSync(chromium.executablePath());
   fs.accessSync(path.join(__dirname, '../sounds/alarm.wav'), fs.constants.R_OK);
   for (const dir of [process.cwd(), path.join(__dirname, '..')]) fs.accessSync(dir, fs.constants.W_OK);
+  const provider = require('./alarmPlayer').getPhoneProvider();
+  if (provider === 'none') console.warn('Phone alerts are disabled (ALERT_PHONE_PROVIDER=none).');
+  if (provider === 'asterisk') {
+    if (!process.env.ALERT_ARI_USER || !process.env.ALERT_ARI_PASSWORD) {
+      console.warn('Self-hosted voice alerts: ALERT_ARI_USER / ALERT_ARI_PASSWORD are not set in .env.');
+    }
+    return;
+  }
+  if (provider !== 'grafana') return;
   let oncallConfigured = Boolean(process.env.GRAFANA_ONCALL_WEBHOOK_URL);
   if (!oncallConfigured) {
     try {

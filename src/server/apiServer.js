@@ -13,11 +13,12 @@ const { generateSecret, verifyTotp, getOtpAuthUrl, generateQrSvg } = require('./
 const broadcaster = require('./broadcaster');
 const { getHandoverManager } = require('./handoverManager');
 const { getWorker } = require('./automationWorker');
-const { stopAlarm, resolvePhoneAlarms, sendPhoneAlarm, isValidHttpUrl } = require('../alarmPlayer');
+const { stopAlarm, acknowledgePhoneAlerts, sendPhoneAlarm, isValidHttpUrl, getPhoneProvider } = require('../alarmPlayer');
+const { getVoiceManager, defaultResolveChain } = require('../voice/escalation');
 const { sendSystemEmail } = require('../mailService');
 const { pruneBrowserCache, hasSavedSessionFiles, getEngineerSessionDir } = require('../browserSession');
 const { MicrosoftConnectManager } = require('./microsoftConnect');
-const { getSettings, updateSettings } = require('../config');
+const { getSettings, updateSettings, getVoiceConfig } = require('../config');
 const { getShiftLogStore } = require('../shiftLogStore');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -145,6 +146,17 @@ function parseJsonBody(req) {
   });
 }
 
+// Asterisk dial string, e.g. PJSIP/1001 now or PJSIP/<number>@trunk later. Admin-only field.
+const VOICE_ENDPOINT_RE = /^[A-Za-z]+\/[A-Za-z0-9_+.@:-]{1,80}$/;
+
+function cleanVoiceEndpoint(raw) {
+  const val = String(raw || '').trim();
+  if (val && !VOICE_ENDPOINT_RE.test(val)) {
+    throw new Error('Invalid voice extension. Use an Asterisk dial string such as PJSIP/1001.');
+  }
+  return val;
+}
+
 function getAuthenticatedUser(req) {
   const token = parseAuthHeader(req);
   if (!token) return null;
@@ -168,6 +180,8 @@ function sanitizeUserForRequester(u, requester) {
     microsoft_connected: isEngineer ? isUserMicrosoftReady(u) : false,
     microsoft_email: isEngineer ? (u.microsoft_email || '') : '',
     microsoft_verified_at: isEngineer ? (u.microsoft_verified_at || null) : null,
+    voice_configured: Boolean(String(u.voice_endpoint || '').trim()),
+    voice_endpoint: requester && (requester.role === 'ADMIN' || requester.id === u.id) ? (u.voice_endpoint || '') : undefined,
   };
 }
 
@@ -186,6 +200,9 @@ function formatSessionUser(user) {
     alarmVolumePercent: isEngineer ? normalizeAlarmVolume(user.alarm_volume_percent, 45) : 45,
     oncallWebhookUrl: isEngineer ? (user.oncall_webhook_url || '') : '',
     oncallConfigured: isEngineer && isValidHttpUrl(user.oncall_webhook_url),
+    voiceEndpoint: user.voice_endpoint || '',
+    voiceConfigured: Boolean(String(user.voice_endpoint || '').trim()),
+    phoneProvider: getPhoneProvider(),
   };
 }
 
@@ -630,6 +647,7 @@ broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
           durationHours: body.durationHours,
           shiftId: body.shiftId,
           selectedClients: body.selectedClients,
+          backupUserId: body.backupUserId,
         });
         return sendJson(res, 200, { success: true, session });
       } catch (err) {
@@ -664,6 +682,7 @@ broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
       try {
         const session = await handoverManager.acceptHandover(user, {
           selectedClients: body.selectedClients,
+          backupUserId: body.backupUserId,
         });
         return sendJson(res, 200, {
           success: true,
@@ -732,10 +751,70 @@ broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
       }
 
       stopAlarm();
-      resolvePhoneAlarms(user.name).catch(() => { });
+      acknowledgePhoneAlerts(user, { via: 'console' }).catch(() => { });
       broadcaster.updateStatus({ alarmActive: false, alarmType: null, alarmReason: null, alarmTargetUserId: null });
       db.logAudit(user.id, 'ALARM_STOPPED', `Alarm manually acknowledged by ${user.name}`);
-      return sendJson(res, 200, { success: true, message: 'Alarm silenced and Grafana Cloud OnCall alert resolved' });
+      const provider = getPhoneProvider();
+      return sendJson(res, 200, {
+        success: true,
+        message: provider === 'grafana'
+          ? 'Alarm silenced and Grafana Cloud OnCall alert resolved'
+          : provider === 'asterisk' ? 'Alarm silenced and voice escalation acknowledged' : 'Alarm silenced',
+      });
+    }
+
+    // ── Self-hosted voice escalation (Asterisk) ──────────────────────────────
+    if (method === 'GET' && pathname === '/api/voice/status') {
+      const user = getAuthenticatedUser(req);
+      if (!user) return sendJson(res, 401, { error: 'Unauthorized' });
+      const isAdmin = user.role === 'ADMIN';
+      const calls = db.listVoiceCalls({ limit: 50 }).map((c) => ({ ...c, endpoint: isAdmin ? c.endpoint : undefined }));
+      return sendJson(res, 200, {
+        provider: getPhoneProvider(),
+        summary: getVoiceManager().getSummary(),
+        recentEscalations: db.listRecentVoiceEscalations(10),
+        calls,
+      });
+    }
+
+    if (method === 'POST' && pathname === '/api/voice/ack') {
+      const user = getAuthenticatedUser(req);
+      if (!user) return sendJson(res, 401, { error: 'Unauthorized' });
+      const body = await parseJsonBody(req);
+      const vm = getVoiceManager();
+      const open = vm.getSummary().open;
+      if (!open) return sendJson(res, 409, { error: 'No open voice escalation to acknowledge.' });
+      const inChain = defaultResolveChain(getVoiceConfig()).some((m) => m.user.id === user.id);
+      const isCallee = open.current?.userId === user.id;
+      if (user.role !== 'ADMIN' && !inChain && !isCallee) {
+        return sendJson(res, 403, { error: 'Only the engineers in the current escalation chain or an Admin can acknowledge it.' });
+      }
+      const result = vm.acknowledge({ userId: user.id, userName: user.name, via: 'console', escalationId: body.escalationId || open.id });
+      if (!result.ok) return sendJson(res, 409, { error: result.error });
+      db.logAudit(user.id, 'VOICE_ESCALATION_ACKED', `Voice escalation #${result.escalationId} acknowledged in console by ${user.name}`);
+      return sendJson(res, 200, { success: true, escalationId: result.escalationId });
+    }
+
+    if (method === 'POST' && pathname === '/api/voice/test-call') {
+      const user = getAuthenticatedUser(req);
+      if (!user) return sendJson(res, 401, { error: 'Unauthorized' });
+      if (getPhoneProvider() !== 'asterisk') {
+        return sendJson(res, 400, { error: 'Test calls need ALERT_PHONE_PROVIDER=asterisk.' });
+      }
+      const body = await parseJsonBody(req);
+      const targetId = body.userId !== undefined ? parseInt(body.userId, 10) : user.id;
+      if (targetId !== user.id && user.role !== 'ADMIN') {
+        return sendJson(res, 403, { error: 'You can only place a test call to yourself.' });
+      }
+      const target = db.getUserById(targetId);
+      if (!target || !target.active) return sendJson(res, 404, { error: 'User not found' });
+      try {
+        const { callId } = getVoiceManager().testCall(target);
+        db.logAudit(user.id, 'VOICE_TEST_CALL', `Test call to ${target.name} (@${target.username}) requested by ${user.name}`);
+        return sendJson(res, 202, { success: true, callId, message: `Calling ${target.name}... answer and press 1.` });
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
     }
 
     // ── User Management (Admin Only) ─────────────────────────────────────────
@@ -765,7 +844,9 @@ broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
       }
 
       try {
+        const voiceEndpoint = cleanVoiceEndpoint(body.voiceEndpoint);
         const id = db.createUser(username, name, email, role, password, 1, cleanOncall);
+        if (voiceEndpoint) db.setUserVoiceEndpoint(id, voiceEndpoint);
         const createdUser = db.getUserById(id);
         if (role === 'DUTY_ENGINEER') {
           shiftLogStore.ensureEngineerFolder(createdUser);
@@ -816,7 +897,14 @@ broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
           }
           body.oncallWebhookUrl = cleanOncall;
         }
+        let voiceEndpoint;
+        try {
+          voiceEndpoint = body.voiceEndpoint !== undefined ? cleanVoiceEndpoint(body.voiceEndpoint) : undefined;
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message });
+        }
         db.updateUser(targetUserId, body);
+        if (voiceEndpoint !== undefined) db.setUserVoiceEndpoint(targetUserId, voiceEndpoint);
         const updatedTarget = db.getUserById(targetUserId);
         if (updatedTarget && updatedTarget.active && updatedTarget.role === 'DUTY_ENGINEER') {
           shiftLogStore.ensureEngineerFolder(updatedTarget);
@@ -1281,6 +1369,21 @@ broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
       }
       if (body.graphSenderEmail !== undefined) patch.graphSenderEmail = normalizeEmail(body.graphSenderEmail);
 
+      const voiceLimits = {
+        voiceAttemptsPerPerson: [1, 5, 'Attempts per person'],
+        voiceAckWaitSeconds: [10, 600, 'Ack wait (seconds)'],
+        voiceRingSeconds: [5, 120, 'Ring time (seconds)'],
+        voiceRounds: [1, 10, 'Rounds'],
+        voiceAckCooldownMinutes: [0, 240, 'Ack cooldown (minutes)'],
+      };
+      for (const [key, [min, max, label]] of Object.entries(voiceLimits)) {
+        if (body[key] === undefined) continue;
+        const val = parseInt(body[key], 10);
+        if (isNaN(val) || val < min || val > max) return sendJson(res, 400, { error: `${label} must be between ${min} and ${max}` });
+        patch[key] = val;
+      }
+      if (body.voiceCallAdmins !== undefined) patch.voiceCallAdmins = Boolean(body.voiceCallAdmins);
+
       const updated = updateSettings(patch, user.id);
       broadcaster.broadcast('settings_updated', sanitizeSettingsForRequester(updated, { role: 'DUTY_ENGINEER' }));
       db.logAudit(user.id, 'SETTINGS_UPDATED', `Admin updated system settings: ${Object.keys(patch).join(', ')}`);
@@ -1448,6 +1551,15 @@ function startServer(port = PORT) {
     server.once('listening', () => {
       logger.section(`ENTERPRISE INCIDENT AUTOMATION SERVER STARTED`);
       logger.info(`Web UI & REST API running at: http://localhost:${port}`);
+      const provider = getPhoneProvider();
+      logger.info(`Phone alert provider: ${provider}`);
+      if (provider === 'asterisk') {
+        const voiceCfg = getVoiceConfig();
+        const vm = getVoiceManager();
+        vm.startAckListener(voiceCfg.ackPort);
+        logger.info(`Voice ack listener bound to 127.0.0.1:${voiceCfg.ackPort} (Asterisk dialplan only, not proxied by nginx).`);
+        vm.resumeOpen();
+      }
       resolve(server);
     });
     // shortcut: uses lsof on POSIX, upgrade if Windows port reclaim is needed

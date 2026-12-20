@@ -10,6 +10,8 @@ const TEST_LOGS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'watch-desk-logs-'))
 const TEST_SESSIONS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'watch-desk-sessions-'));
 try { fs.unlinkSync(TEST_DB_PATH); } catch (_) { }
 process.env.AUTOMATION_DB_PATH = TEST_DB_PATH;
+// These suites assert the legacy Grafana Cloud OnCall path; self-hosted voice is covered by test_voice.js.
+process.env.ALERT_PHONE_PROVIDER = 'grafana';
 process.env.SHIFT_LOGS_DIR = TEST_LOGS_DIR;
 process.env.BROWSER_SESSIONS_DIR = TEST_SESSIONS_DIR;
 
@@ -2461,6 +2463,7 @@ test('portal unresolved Event ID repeats alarm every 5m without duplicate OnCall
     assert.equal(workerA.recordedCalls.length, 1);
     assert.equal(workerA.recordedCalls[0].options.alarmType, 'incident');
     assert.equal(workerA.recordedCalls[0].options.skipPhoneAlert, false);
+    assert.deepEqual(workerA.recordedCalls[0].options.alertKey, [`portal:poc_mt@assertion.cloud:${ev1}`]);
     assert.equal(testDb.getPortalIncident('poc_mt@assertion.cloud', ev1).oncall_alerted, 1);
     assert.equal(workerA.getHourIncidentCount(hourKey, 'mt'), 1);
 
