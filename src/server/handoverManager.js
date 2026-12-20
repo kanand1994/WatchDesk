@@ -3,7 +3,7 @@
 const { getDb } = require('../db/database');
 const broadcaster = require('./broadcaster');
 const logger = require('../logger');
-const { sendPhoneAlert, stopAlarm, acknowledgePhoneAlerts, isValidHttpUrl, getPhoneProvider } = require('../alarmPlayer');
+const { sendPhoneAlert, stopAlarm, acknowledgePhoneAlerts, cancelPhoneEscalation, isValidHttpUrl, getPhoneProvider } = require('../alarmPlayer');
 const { getSettings, normalizeClientSelection } = require('../config');
 const { getShiftLogStore } = require('../shiftLogStore');
 const { hasSavedSessionFiles } = require('../browserSession');
@@ -848,6 +848,12 @@ class HandoverManager {
 
     logger.warn(`Shift stopped by ${user.name}: ${reason}`);
     this.logStore.closeShiftLog(Date.now(), `Stopped by ${user.name}: ${reason}`);
+
+    // Emergency Stop is the kill switch against call storms (shift boundaries keep calling).
+    const cancelled = cancelPhoneEscalation(user, 'Emergency Stop');
+    if (cancelled?.ok) {
+      this.db.logAudit(user.id, 'VOICE_ESCALATION_CANCELLED', `Voice escalation #${cancelled.escalationId} cancelled by ${user.name} (@${user.username}) via Emergency Stop`);
+    }
 
     this.activeSession = null;
     this.pendingHandover = null;

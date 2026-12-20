@@ -83,7 +83,7 @@ function createMockAri() {
   return { server, state };
 }
 
-async function setup({ cfg = {}, chainFn = null } = {}) {
+async function setup({ cfg = {}, chainFn = null, now = undefined, logger = silentLogger } = {}) {
   const db = new AutomationDb(':memory:');
   const mkUser = (username, role, endpoint) => {
     const id = Number(db.createUser(username, username.toUpperCase(), `${username}@example.invalid`, role, 'Passw0rd!x'));
@@ -116,7 +116,8 @@ async function setup({ cfg = {}, chainFn = null } = {}) {
     getConfig: () => config,
     resolveChain: (c) => chain(c),
     prepareSound: async (text) => { spoken.push(text); return 'watchdesk/test'; },
-    logger: silentLogger,
+    logger,
+    now,
     onUnacked: (esc) => unacked.push(esc),
   });
   const ackServer = mgr.startAckListener(0);
@@ -128,7 +129,11 @@ async function setup({ cfg = {}, chainFn = null } = {}) {
     await new Promise((r) => ackServer.close(r));
     db.close();
   };
-  return { db, mgr, mock, users, config, spoken, unacked, done, setChain: (fn) => { chain = fn; } };
+  const restart = (opts = {}) => new VoiceEscalationManager({
+    db, ari: mgr.ari, getConfig: () => config, resolveChain: (c) => chain(c),
+    prepareSound: async () => 'watchdesk/test', logger: silentLogger, ...opts,
+  });
+  return { db, mgr, mock, users, config, spoken, unacked, done, restart, setChain: (fn) => { chain = fn; } };
 }
 
 const results = (db, escId) => db.listVoiceCalls({ escalationId: escId, limit: 100 }).reverse().map((c) => `${c.tier}:${c.result}`);
@@ -341,6 +346,91 @@ test('TTS never blocks a call: failures fall back to the generic prompt', async 
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('ack cooldown is derived from the DB, survives a restart and expires after the window', async () => {
+  const t = await setup({ cfg: { ackCooldownMinutes: 15 } });
+  try {
+    t.mock.state.behaviour['PJSIP/1001'] = 'ack';
+    const r = t.mgr.start('INTERNET CONNECTION LOST', { alertKey: 'internet' });
+    t.mgr.start('PORTAL FAILURE', { alertKey: 'portal-failure' }); // joined keys are cooled down too
+    await t.mgr.runPromise;
+    assert.equal(t.db.getVoiceEscalation(r.escalationId).status, 'ACKED');
+
+    // Simulated restart: a brand-new manager instance on the same DB (no in-memory state).
+    const ackedAt = Date.parse(t.db.getVoiceEscalation(r.escalationId).closed_at);
+    const fresh = t.restart({ now: () => ackedAt + 14 * 60000 });
+    assert.equal(fresh.start('INTERNET CONNECTION LOST again', { alertKey: 'internet' }).action, 'suppressed');
+    assert.equal(fresh.start('PORTAL FAILURE again', { alertKey: 'portal-failure' }).action, 'suppressed');
+
+    // Window elapsed -> a new chain starts.
+    const later = t.restart({ now: () => ackedAt + 16 * 60000 });
+    const again = later.start('INTERNET CONNECTION LOST later', { alertKey: 'internet' });
+    assert.equal(again.action, 'started');
+    later.acknowledge({ userId: t.users.primary.id, escalationId: again.escalationId });
+    await later.runPromise;
+
+    // Cooldown 0 disables suppression; UNACKED/CANCELLED escalations never cool down.
+    t.config.ackCooldownMinutes = 0;
+    const noCool = t.restart({ now: () => ackedAt + 60000 });
+    const nc = noCool.start('INTERNET CONNECTION LOST', { alertKey: 'internet' });
+    assert.equal(nc.action, 'started');
+    noCool.cancel({ userId: t.users.primary.id });
+    await noCool.runPromise;
+    t.config.ackCooldownMinutes = 15;
+    assert.equal(t.db.getLastVoiceAckForKey('never-acked', new Date(0).toISOString()), null);
+  } finally { await t.done(); }
+});
+
+test('round with nobody dialable: ERROR log + VOICE_NO_DIALABLE_TARGET audit + shown on card, then waits and continues', async () => {
+  const errors = [];
+  const logger = { ...silentLogger, error: (m) => errors.push(m) };
+  const t = await setup({ cfg: { attemptsPerPerson: 1, rounds: 2, ackWaitSeconds: 0.4 }, logger });
+  try {
+    let round = 0;
+    const noExt = { ...t.users.primary, voice_endpoint: '' };
+    t.setChain(() => {
+      round += 1;
+      return round === 1 ? [{ tier: 'primary', user: noExt }] : [{ tier: 'primary', user: t.users.other }];
+    });
+    t.mock.state.behaviour['PJSIP/1003'] = 'ack';
+    const started = Date.now();
+    const r = t.mgr.start('PORTAL FAILURE', { alertKey: 'portal-failure' });
+    await new Promise((x) => setTimeout(x, 50));
+    const open = t.mgr.getSummary().open;
+    assert.ok(open.noDialable, 'card shows the problem immediately');
+    assert.match(open.noDialable.message, /NOBODY dialable/);
+    assert.equal(open.noDialable.round, 1);
+    assert.equal(errors.length, 1);
+    const audits = t.db.getRecentAudits(20).filter((a) => a.action === 'VOICE_NO_DIALABLE_TARGET');
+    assert.equal(audits.length, 1);
+
+    await t.mgr.runPromise;
+    assert.ok(Date.now() - started >= 380, 'still waits the ack window for that round');
+    assert.equal(t.db.getVoiceEscalation(r.escalationId).status, 'ACKED', 'continues to the next round as before');
+    assert.deepEqual(results(t.db, r.escalationId), ['primary:no_endpoint', 'primary:acked']);
+  } finally { await t.done(); }
+});
+
+test('Emergency Stop cancel: CANCELLED (not acked), ringing call hung up, no more calls, no cooldown', async () => {
+  const t = await setup({ cfg: { ackWaitSeconds: 5 } });
+  try {
+    const r = t.mgr.start('INCIDENT FOUND ON PORTAL! z', { alertKey: 'portal:z' });
+    while (t.mock.state.originates.length === 0) await new Promise((x) => setTimeout(x, 10));
+    const res = t.mgr.cancel({ userId: t.users.primary.id, reason: 'Emergency Stop' });
+    assert.equal(res.ok, true);
+    await t.mgr.runPromise;
+    const esc = t.db.getVoiceEscalation(r.escalationId);
+    assert.equal(esc.status, 'CANCELLED');
+    assert.equal(esc.acked_via, 'Emergency Stop');
+    assert.equal(esc.acked_by_user_id, t.users.primary.id);
+    assert.equal(t.mock.state.originates.length, 1);
+    assert.equal(t.mock.state.hangups.length, 1);
+    assert.deepEqual(results(t.db, r.escalationId), ['primary:stopped', 'console:cancelled']);
+    assert.equal(t.mgr.cancel({}).ok, false, 'nothing left to cancel');
+    t.mock.state.behaviour['PJSIP/1001'] = 'ack';
+    assert.equal(t.mgr.start('INCIDENT FOUND ON PORTAL! z', { alertKey: 'portal:z' }).action, 'started', 'cancel sets no cooldown');
+  } finally { await t.done(); }
+});
+
 // ── Wiring: provider switch, chain resolution, handover backup and HTTP API ──
 
 const { EventEmitter } = require('node:events');
@@ -502,6 +592,28 @@ test('HTTP API: voice extension admin-only + private, console ack RBAC, /api/ala
     assert.equal(esc.acked_via, 'console');
     assert.equal(esc.acked_by_user_id, e1.id);
     getHandoverManager().activeSession = null;
+
+    // Emergency Stop (POST /api/shift/stop) cancels the escalation and audits who did it.
+    const r2 = vm.start('EMAIL MONITOR FAILURE: storm', { alertKey: 'email-failure' });
+    while (!db.listVoiceCalls({ escalationId: r2.escalationId }).length) await new Promise((x) => setTimeout(x, 10));
+    getHandoverManager().activeSession = { executionId: null, dutyEngineer: { id: e1.id, name: e1.name, username: e1.username } };
+    const stopRes = await simulateRequest(server, '/api/shift/stop', { method: 'POST', token: tok(e1), body: { reason: 'Emergency Stop' } });
+    assert.equal(stopRes.status, 200);
+    await vm.runPromise;
+    assert.equal(db.getVoiceEscalation(r2.escalationId).status, 'CANCELLED');
+    const cancelAudit = db.getRecentAudits(50).find((a) => a.action === 'VOICE_ESCALATION_CANCELLED');
+    assert.ok(cancelAudit, 'audit entry written');
+    assert.match(cancelAudit.details, new RegExp(`#${r2.escalationId} cancelled by ${e1.name}`));
+
+    // Shift-boundary auto-stop does NOT cancel (escalation keeps calling).
+    const r3 = vm.start('TEAMS failure: boundary', { alertKey: 'teams-failure' });
+    const hm = getHandoverManager();
+    hm.activeSession = { executionId: null, endTime: Date.now(), dutyEngineer: { id: e1.id, name: e1.name, username: e1.username } };
+    await hm.autoStopAtSlotBoundary();
+    hm.clearTimers();
+    assert.equal(db.getVoiceEscalation(r3.escalationId).status, 'OPEN');
+    vm.acknowledge({ userId: admin.id, escalationId: r3.escalationId });
+    await vm.runPromise;
 
     // Test calls: engineers only to themselves, admins to anyone, only with the asterisk provider.
     assert.equal((await simulateRequest(server, '/api/voice/test-call', { method: 'POST', token: tok(outsider), body: { userId: e1.id } })).status, 403);

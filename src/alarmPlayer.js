@@ -471,6 +471,12 @@ async function acknowledgePhoneAlerts(user = null, { via = 'console', onlyKeyPre
   return { grafana, voice };
 }
 
+/** Emergency Stop kill switch: cancels the open voice escalation (asterisk provider only). */
+function cancelPhoneEscalation(user = null, reason = 'Emergency Stop') {
+  if (getPhoneProvider() !== 'asterisk') return null;
+  return require('./voice/escalation').getVoiceManager().cancel({ userId: user?.id || null, userName: user?.name || '', reason });
+}
+
 /**
  * Triggers BOTH laptop siren and the configured phone alert simultaneously.
  *
@@ -500,6 +506,7 @@ module.exports = {
   sendPhoneAlert,
   resolvePhoneAlarms,
   acknowledgePhoneAlerts,
+  cancelPhoneEscalation,
   getPhoneProvider,
   triggerFullAlarm,
   stopAlarm,

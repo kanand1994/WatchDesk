@@ -351,7 +351,7 @@ class AutomationDb {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         alert_keys TEXT NOT NULL,
         reasons TEXT NOT NULL,
-        status TEXT NOT NULL CHECK(status IN ('OPEN', 'ACKED', 'UNACKED')),
+        status TEXT NOT NULL CHECK(status IN ('OPEN', 'ACKED', 'UNACKED', 'CANCELLED')),
         round INTEGER NOT NULL DEFAULT 0,
         acked_by_user_id INTEGER,
         acked_by_name TEXT,
@@ -1127,6 +1127,17 @@ class AutomationDb {
   listOpenVoiceEscalations() {
     return this.db.prepare("SELECT * FROM voice_escalations WHERE status = 'OPEN' ORDER BY id ASC").all()
       .map((r) => this._parseVoiceEscalation(r));
+  }
+
+  /** Most recent ack time (ISO) of an escalation that contained `alertKey`, if acked at/after `sinceIso`. */
+  getLastVoiceAckForKey(alertKey, sinceIso) {
+    const row = this.db.prepare(`
+      SELECT closed_at FROM voice_escalations
+      WHERE status = 'ACKED' AND closed_at >= ?
+        AND EXISTS (SELECT 1 FROM json_each(voice_escalations.alert_keys) WHERE value = ?)
+      ORDER BY closed_at DESC LIMIT 1
+    `).all(sinceIso, alertKey)[0];
+    return row ? row.closed_at : null;
   }
 
   listRecentVoiceEscalations(limit = 10) {

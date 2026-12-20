@@ -61,8 +61,6 @@ class VoiceEscalationManager {
     // Per-process key: tokens are only ever verified by the process that issued them.
     this.secret = crypto.randomBytes(32);
     this.open = null;
-    // shortcut: cooldowns are in-memory and reset on restart; persist them if restarts become frequent.
-    this.cooldownUntil = new Map();
     this.testWaiters = new Map();
     this.runPromise = null;
     this.callsVersion = 0;
@@ -73,7 +71,7 @@ class VoiceEscalationManager {
   start(reason, { alertKey } = {}) {
     const key = alertKey || deriveAlertKey(reason);
     const nowMs = this.now();
-    const coolUntil = this.cooldownUntil.get(key);
+    const coolUntil = this._cooldownUntil(key, nowMs);
     if (coolUntil && nowMs < coolUntil) {
       const mins = Math.ceil((coolUntil - nowMs) / 60000);
       this.logger.warn(`📞 Voice escalation SUPPRESSED for "${key}" (acknowledged recently; cooldown ${mins} min left): ${reason}`);
@@ -123,12 +121,31 @@ class VoiceEscalationManager {
         detail: `Acknowledged by ${name} via ${via}`,
       });
     }
-    const cooldownMs = (this.getConfig().ackCooldownMinutes || 0) * 60000;
-    if (cooldownMs > 0) {
-      for (const key of esc.alertKeys) this.cooldownUntil.set(key, this.now() + cooldownMs);
-    }
     esc.resolveAck();
     this.logger.success(`📞 Voice escalation #${esc.id} ACKNOWLEDGED by ${name} via ${via}. Calls stopped.`);
+    this._publish();
+    return { ok: true, escalationId: esc.id };
+  }
+
+  /** Emergency Stop kill switch: closes the open escalation as CANCELLED (no cooldown). */
+  cancel({ userId = null, userName = '', reason = 'Emergency Stop' } = {}) {
+    const esc = this.open;
+    if (!esc) return { ok: false, error: 'No open voice escalation to cancel.' };
+    const name = userName || this._userName(userId);
+    this.open = null;
+    this.db.updateVoiceEscalation(esc.id, {
+      status: 'CANCELLED',
+      ackedByUserId: userId,
+      ackedByName: name,
+      ackedVia: reason,
+      closedAt: new Date(this.now()).toISOString(),
+    });
+    this.db.createVoiceCall({
+      escalationId: esc.id, userId, userName: name, tier: 'console', result: 'cancelled',
+      detail: `Cancelled by ${name} (${reason})`,
+    });
+    esc.resolveAck();
+    this.logger.warn(`📞 Voice escalation #${esc.id} CANCELLED by ${name} (${reason}). Calls stopped.`);
     this._publish();
     return { ok: true, escalationId: esc.id };
   }
@@ -207,6 +224,7 @@ class VoiceEscalationManager {
         round: esc.round,
         rounds: this.getConfig().rounds,
         current: esc.current ? { ...esc.current } : null,
+        noDialable: esc.noDialable || null,
       } : null,
     };
   }
@@ -286,9 +304,15 @@ class VoiceEscalationManager {
         }
       }
       if (dialed === 0 && this._isOpen(esc)) {
+        const msg = `Voice escalation #${esc.id} round ${round}/${cfg.rounds}: NOBODY dialable — no on-shift engineer, backup or admin has a voice extension.`;
+        esc.noDialable = { round, at: new Date(this.now()).toISOString(), message: msg };
+        this.logger.error(`📞 ${msg}`);
+        try { this.db.logAudit(null, 'VOICE_NO_DIALABLE_TARGET', msg); } catch (_) {}
+        this._publish();
         // Don't burn rounds in milliseconds: keep the console-ack window open for this round.
-        this.logger.alarm(`📞 Voice escalation #${esc.id} round ${round}: NOBODY to call (no on-shift, backup or admin with an extension).`);
         await Promise.race([esc.ackPromise, this.sleep(cfg.ackWaitSeconds * 1000)]);
+      } else {
+        esc.noDialable = null;
       }
     }
     if (this._isOpen(esc)) this._closeUnacked(esc, `no acknowledgement after ${cfg.rounds} round(s)`);
@@ -366,7 +390,7 @@ class VoiceEscalationManager {
 
     if (!ctx.isActive()) {
       if (!ackedByThisCall) {
-        this.db.updateVoiceCall(id, { result: 'stopped', detail: 'Escalation acknowledged elsewhere', ended: true });
+        this.db.updateVoiceCall(id, { result: 'stopped', detail: 'Escalation closed (acknowledged elsewhere or cancelled)', ended: true });
       }
     } else {
       const result = answered ? 'no_ack' : 'no_answer';
@@ -385,6 +409,15 @@ class VoiceEscalationManager {
     if (this.onUnacked) {
       try { this.onUnacked({ id: esc.id, alertKeys: [...esc.alertKeys], reasons: [...esc.reasons] }); } catch (_) {}
     }
+  }
+
+  /** Cooldown end (ms) for `key`, derived from the DB so it survives restarts. */
+  _cooldownUntil(key, nowMs) {
+    const minutes = Number(this.getConfig().ackCooldownMinutes) || 0;
+    if (minutes <= 0) return null;
+    const windowMs = minutes * 60000;
+    const lastAck = this.db.getLastVoiceAckForKey(key, new Date(nowMs - windowMs).toISOString());
+    return lastAck ? Date.parse(lastAck) + windowMs : null;
   }
 
   _token(escId, callId, userId) {

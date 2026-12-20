@@ -608,6 +608,7 @@ function renderVoicePanel(el, data) {
       <span>${open.current ? `Calling <strong>${escapeHtml(open.current.name)}</strong> (${escapeHtml(open.current.tier)}, attempt ${open.current.attempt})` : 'Waiting for next call'}</span>
       <button type="button" class="btn btn-success btn-sm" data-voice-ack="${open.id}">Acknowledge &amp; Stop Calls</button>
     </div>
+    ${open.noDialable ? `<div class="alert-error" style="margin-bottom:0.75rem;">${escapeHtml(open.noDialable.message)}</div>` : ''}
     <div class="voice-keys" style="margin-bottom:0.75rem;">
       ${open.alertKeys.map((k, i) => `<span class="tag" title="${escapeHtml(open.reasons[i] || '')}">${escapeHtml(k)}</span>`).join('')}
     </div>` : (last ? `<p class="subtitle" style="margin:0 0 0.75rem;">Last: #${last.id} ${escapeHtml(last.status)}${last.acked_by_name ? ` by ${escapeHtml(last.acked_by_name)} via ${escapeHtml(last.acked_via || '')}` : ''} · ${escapeHtml(formatIstTime(last.closed_at || last.created_at))} IST · ${escapeHtml((last.alert_keys || []).join(', '))}</p>` : '');
@@ -617,7 +618,7 @@ function renderVoicePanel(el, data) {
       <td style="font-family:var(--font-mono);font-size:0.75rem;">${escapeHtml(formatIstTime(c.started_at))}</td>
       <td>${c.escalation_id ? `#${c.escalation_id}` : 'Test'}</td>
       <td>${escapeHtml(c.user_name || '—')}</td>
-      <td>${escapeHtml(c.tier)}${c.round ? ` · R${c.round}/A${c.attempt}` : ''}</td>
+      <td>${escapeHtml(c.tier)}${c.round ? ` · R${c.round}${c.attempt ? `/A${c.attempt}` : ''}` : ''}</td>
       <td><span class="badge ${VOICE_RESULT_BADGE[c.result] || 'badge-idle'}">${escapeHtml(VOICE_RESULT_LABEL[c.result] || c.result)}</span></td>
       <td style="color:var(--text-secondary);font-size:0.78rem;">${escapeHtml(c.detail || '')}</td>
     </tr>`).join('');
