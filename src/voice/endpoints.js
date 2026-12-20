@@ -88,14 +88,20 @@ async function checkVoiceReadiness({ db, ari, primaryUserId, backupUserId = null
 }
 
 /**
- * Every intervalMs, checks the on-shift engineer's softphone. Offline for longer than
- * offlineAfterMs -> dashboard warning + browser buzzer + VOICE_ENDPOINT_OFFLINE audit.
- * Cleared (and VOICE_ENDPOINT_ONLINE audited) when it comes back or the shift changes.
+ * Every intervalMs:
+ * - Asterisk itself: ARI unreachable for longer than offlineAfterMs means NOBODY can be
+ *   called -> "Voice system down" warning for everyone (Admins included) + one
+ *   VOICE_ASTERISK_UNREACHABLE audit; VOICE_ASTERISK_REACHABLE when it is back. Checked
+ *   whether or not a shift is running.
+ * - The on-shift engineer's softphone (ARI down counts as offline too). Offline for longer
+ *   than offlineAfterMs -> dashboard warning + their browser buzzer + VOICE_ENDPOINT_OFFLINE.
+ *   Cleared (VOICE_ENDPOINT_ONLINE) when it comes back or the shift changes.
  */
 class EndpointMonitor {
   constructor({ db, ari, getOnShiftUser, broadcaster, logger, now = () => Date.now(), intervalMs = 60000, offlineAfterMs = 180000 }) {
     Object.assign(this, { db, ari, getOnShiftUser, broadcaster, logger, now, intervalMs, offlineAfterMs });
     this.tracked = null; // { userId, name, offlineSince, alerted, alarmReason }
+    this.system = null; // { downSince, alerted } while ARI is unreachable
     this.timer = null;
   }
 
@@ -111,6 +117,7 @@ class EndpointMonitor {
   }
 
   async tick() {
+    this._trackSystem(await this.ari.ping());
     const onShift = this.getOnShiftUser();
     if (!onShift) return this._clear(null);
     if (this.tracked && this.tracked.userId !== onShift.id) this._clear(null);
@@ -125,6 +132,28 @@ class EndpointMonitor {
     if (!this.tracked) this.tracked = { userId: onShift.id, name: onShift.name, offlineSince: nowMs, alerted: false, alarmReason: null };
     if (!this.tracked.alerted && nowMs - this.tracked.offlineSince >= this.offlineAfterMs) this._alert(state, nowMs);
     return undefined;
+  }
+
+  _trackSystem(up) {
+    const nowMs = this.now();
+    if (up) {
+      const s = this.system;
+      this.system = null;
+      if (!s || !s.alerted) return;
+      const mins = Math.round((nowMs - s.downSince) / 60000);
+      this.logger.success(`📞 Asterisk is reachable again (voice system was down ~${mins} min).`);
+      try { this.db.logAudit(null, 'VOICE_ASTERISK_REACHABLE', `Asterisk reachable again after ~${mins} min; voice calls possible`); } catch (_) {}
+      this.broadcaster.updateStatus({ voiceSystemDown: null });
+      return;
+    }
+    if (!this.system) this.system = { downSince: nowMs, alerted: false };
+    if (this.system.alerted || nowMs - this.system.downSince < this.offlineAfterMs) return;
+    this.system.alerted = true;
+    const mins = Math.round((nowMs - this.system.downSince) / 60000);
+    const message = `VOICE SYSTEM DOWN: Asterisk has been unreachable for ${mins} min. Nobody can be phoned; watch the console and buzzer, and restart Asterisk (systemctl status asterisk).`;
+    this.logger.alarm(`📵 ${message}`);
+    try { this.db.logAudit(null, 'VOICE_ASTERISK_UNREACHABLE', message); } catch (_) {}
+    this.broadcaster.updateStatus({ voiceSystemDown: { since: new Date(this.system.downSince).toISOString(), message } });
   }
 
   _alert(state, nowMs) {

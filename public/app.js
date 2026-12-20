@@ -749,12 +749,21 @@ function voiceStateBadge(state) {
   return `<br><span class="badge ${b[0]}" style="font-size:0.62rem;margin-top:2px;"><span class="status-dot ${b[1]}"></span>${b[2]}</span>`;
 }
 
-function renderVoiceEndpointWarning(warning) {
+function renderVoiceEndpointWarning(warning, systemDown) {
   ['voiceEndpointWarning', 'adminVoiceEndpointWarning'].forEach((id) => {
     const el = document.getElementById(id);
     if (!el) return;
     el.textContent = warning ? `📵 ${warning.message}` : '';
     el.classList.toggle('hidden', !warning);
+  });
+  // Shown to every role, Admins included: while Asterisk is down nobody can be phoned.
+  ['voiceSystemDownWarning', 'adminVoiceSystemDownWarning'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.innerHTML = systemDown
+      ? `<strong>Voice system down</strong> since ${escapeHtml(formatIstTime(systemDown.since))} IST. ${escapeHtml(systemDown.message)}`
+      : '';
+    el.classList.toggle('hidden', !systemDown);
   });
 }
 
@@ -1880,7 +1889,8 @@ function applyStatus(status) {
     loadVoiceStatus();
   }
   if (status?.versionInfo) updateSettingsVersionBadge(status.versionInfo);
-  renderVoiceEndpointWarning(currentUser?.phoneProvider === 'asterisk' ? status?.voiceEndpointWarning : null);
+  const isAsteriskProvider = currentUser?.phoneProvider === 'asterisk';
+  renderVoiceEndpointWarning(isAsteriskProvider ? status?.voiceEndpointWarning : null, isAsteriskProvider ? status?.voiceSystemDown : null);
   const stateBadge = document.getElementById('globalStateBadge');
   const activeEng = document.getElementById('activeEngineerName');
   const netBadge = document.getElementById('internetStatusBadge');

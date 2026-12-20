@@ -33,6 +33,7 @@ let currentStatus = {
   alarmCount: 0,
   internetStatus: 'OK',
   voiceEndpointWarning: null, // { userId, name, state, since, message } while on-shift phone is offline
+  voiceSystemDown: null, // { since, message } while Asterisk/ARI is unreachable (nobody can be called)
 };
 
 const framesByTarget = new Map();

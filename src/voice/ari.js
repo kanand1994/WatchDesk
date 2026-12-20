@@ -2,7 +2,7 @@
 
 /**
  * Minimal Asterisk REST Interface (ARI) client over localhost using built-in fetch.
- * Only what WatchDesk needs: originate, get channel, hang up, endpoint state.
+ * Only what WatchDesk needs: originate, get channel, hang up, endpoint state, reachability.
  */
 function createAriClient({ url, user, password, timeoutMs = 5000, fetchImpl = globalThis.fetch }) {
   const auth = 'Basic ' + Buffer.from(`${user}:${password}`).toString('base64');
@@ -50,6 +50,11 @@ function createAriClient({ url, user, password, timeoutMs = 5000, fetchImpl = gl
     async hangup(channelId) {
       const res = await request('DELETE', `/channels/${encodeURIComponent(channelId)}`);
       return res.ok || res.status === 404;
+    },
+
+    /** true when ARI answers an authenticated request; never throws. */
+    async ping() {
+      try { return (await request('GET', '/asterisk/info')).ok; } catch (_) { return false; }
     },
 
     /** Returns endpoint JSON ({ state: 'online'|'offline'|'unknown', ... }), or null on 404. */
