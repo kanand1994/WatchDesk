@@ -2754,21 +2754,21 @@ test('self-claimed handover without request records HANDOVER_NOT_GIVEN and HANDO
   }
 });
 
-test('release version v1.1 (Patch #1) exposed by API and Settings top-right badge + Admin 5s auto-refresh toggle works', async () => {
+test('release version v1.2 (Patch #1) exposed by API and Settings top-right badge + Admin 5s auto-refresh toggle works', async () => {
   const { chromium } = require('playwright');
   const pkg = require('../package.json');
-  assert.equal(pkg.releaseVersion, '1.1');
+  assert.equal(pkg.releaseVersion, '1.2');
   assert.equal(pkg.patchNumber, 1);
 
   const healthRes = await simulateRequest('/api/health');
   assert.equal(healthRes.status, 200);
-  assert.equal(healthRes.body.version, '1.1');
+  assert.equal(healthRes.body.version, '1.2');
   assert.equal(healthRes.body.patchNumber, 1);
-  assert.equal(healthRes.body.versionLabel, 'v1.1 (Patch #1)');
+  assert.equal(healthRes.body.versionLabel, 'v1.2 (Patch #1)');
 
   const statusRes = await simulateRequest('/api/status');
   assert.equal(statusRes.status, 200);
-  assert.equal(statusRes.body.versionInfo?.label, 'v1.1 (Patch #1)');
+  assert.equal(statusRes.body.versionInfo?.label, 'v1.2 (Patch #1)');
 
   const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'));
   const styleCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'));
@@ -2783,11 +2783,11 @@ test('release version v1.1 (Patch #1) exposed by API and Settings top-right badg
       if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
       if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
       if (u.includes('/api/auth/me')) {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 1, username: 'admin', name: 'Admin', role: 'ADMIN', totpEnabled: true }, versionInfo: { version: '1.1', patchNumber: 1, label: 'v1.1 (Patch #1)' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 1, username: 'admin', name: 'Admin', role: 'ADMIN', totpEnabled: true }, versionInfo: { version: '1.2', patchNumber: 1, label: 'v1.2 (Patch #1)' } }) });
       }
       if (u.includes('/api/status')) {
         dashStatusHits += 1;
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.1', patchNumber: 1, label: 'v1.1 (Patch #1)' } }, versionInfo: { version: '1.1', patchNumber: 1, label: 'v1.1 (Patch #1)' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.2', patchNumber: 1, label: 'v1.2 (Patch #1)' } }, versionInfo: { version: '1.2', patchNumber: 1, label: 'v1.2 (Patch #1)' } }) });
       }
       if (u.includes('/api/users')) {
         return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ users: [] }) });
@@ -2807,12 +2807,12 @@ test('release version v1.1 (Patch #1) exposed by API and Settings top-right badg
     await page.addInitScript(() => localStorage.setItem('incident_auth_token', 'fake-admin'));
     await page.goto('http://watchdesk.test/', { waitUntil: 'networkidle' });
 
-    // Confirm Settings top-right version badge shows v1.1 (Patch #1)
+    // Confirm Settings top-right version badge shows v1.2 (Patch #1)
     await page.click('[data-tab="settingsTab"]');
     const badgeVisible = await page.isVisible('#settingsVersionBadge');
     const badgeText = await page.textContent('#settingsVersionBadge');
     assert.equal(badgeVisible, true);
-    assert.equal(badgeText.trim(), 'v1.1 (Patch #1)');
+    assert.equal(badgeText.trim(), 'v1.2 (Patch #1)');
 
     // Return to Admin Dashboard and test Pause/Resume auto-refresh toggle
     await page.click('[data-tab="adminDashboardTab"]');

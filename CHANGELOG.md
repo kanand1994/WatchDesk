@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.2 (Patch #1)
+
+> ⚠️ **Rule change: Admins can now be phoned.** Until v1.1, phone alerts went only to the active Duty Engineer (no Admin fallback). From v1.2, self-hosted voice escalation calls **on-shift engineer → backup engineer → Admins** by default (`VOICE_CALL_ADMINS=true`). To keep the old rule, set `VOICE_CALL_ADMINS=false` in `.env` before first boot, or untick **Call Admins as the last tier** in **Settings → Shift Defaults**.
+
+### Added
+- **Self-hosted voice alerts (no third-party call service)**: WatchDesk phones engineers through Asterisk 22 LTS on the same server (ARI on `127.0.0.1` only) to Linphone softphones on the office network/VPN. The call reads out the alert; press **1** to acknowledge (Asterisk confirms with "thank you").
+- **Escalation chain**: on-shift engineer → backup (picked at **Start Shift / Accept Handover**, else the next roster engineer) → Admins, with configurable attempts per person, ack wait, ring time and rounds (**Settings → Shift Defaults**). One escalation at a time; new alerts join it and the call says "multiple alerts". Acknowledged alert keys are quiet for 15 minutes (`VOICE_ACK_COOLDOWN_MIN`), even across restarts. An unanswered chain is logged loudly, audited (`VOICE_ESCALATION_UNACKED`) and re-raises the browser buzzer.
+- **Voice Escalation card** on the engineer and Admin dashboards: live calls, joined alerts, an **Acknowledge & Stop Calls** button, the call log and a "nobody dialable" error (`VOICE_NO_DIALABLE_TARGET`).
+- **Phone readiness**: User Management shows each extension online/offline. Start Shift / Accept Handover warns when the engineer's or backup's phone is offline (or the engineer uses iOS) and continues only after **I understand, continue** (audited as `VOICE_OFFLINE_ACKNOWLEDGED`). During a shift the on-shift phone is checked every 60 s; offline for more than 3 minutes raises the engineer's buzzer, a dashboard warning and `VOICE_ENDPOINT_OFFLINE` (cleared with `VOICE_ENDPOINT_ONLINE`).
+- **Test calls** for engineers (themselves) and Admins (anyone), plus echo test extension `600` on every phone.
+- **Installer**: `sudo ./install.sh --with-voice --voice-cidr <CIDR>` builds Asterisk 22 LTS from source (SHA-256 verified), configures it, opens SIP/RTP only to that network, provisions extensions and runs health checks. `scripts/voice_provision.js` creates/rotates SIP accounts from User Management; `node scripts/doctor.js --voice` checks the whole voice stack.
+
+### Changed
+- **Phone provider switch** `ALERT_PHONE_PROVIDER=asterisk|grafana|none` (unset = `asterisk`). The Grafana Cloud OnCall path is unchanged. **`patch.sh` pins `ALERT_PHONE_PROVIDER=grafana` on existing servers**, so upgrading never changes how phones ring until an Admin switches deliberately.
+- **Emergency Stop** now also cancels an open voice escalation (status `CANCELLED`, audited as `VOICE_ESCALATION_CANCELLED`). Shift boundaries and internal alarm stops do not stop calling.
+- The dashboard **Acknowledge** button and `/api/alarm/stop` also acknowledge the voice escalation.
+
+### Security
+- SIP and RTP are accepted only from `--voice-cidr`: firewalld rich rules in the default zone plus a PJSIP ACL on registrations and contacts. No anonymous/guest endpoint, no outbound dialling, one phone per extension, 24-character random SIP passwords.
+- ARI listens on `127.0.0.1` only; its password is generated, kept in `.env` (mode 600) and stored as a SHA-512 crypt hash in `ari.conf`. Phone acknowledgements arrive on a separate loopback-only listener and are verified with a per-call HMAC token.
+- Failed SIP registrations are written to `/var/log/asterisk/security.log` (fail2ban optional, see README).
+
+### Known limitations (Phase 1)
+- **iOS**: Linphone on iPhone cannot reliably ring in the background without Apple push through a third-party service. iOS engineers rely on the console/browser buzzer; this is shown in settings, User Management and the Start Shift check.
+- Softphone extensions only; a SIP trunk to real phone numbers is a later configuration change (the dial target is already an abstract `PJSIP/...` string).
+
 ## v1.1 (Patch #1)
 
 ### Added

@@ -24,10 +24,10 @@ Safety-critical, 24/7 incident monitoring platform designed to run on a Cloud Se
 ```bash
 cd /tmp
 # If the repository is Public:
-curl -fLO https://github.com/kanand1994/WatchDesk/releases/download/v1.1/watch-desk-1.1.tar.gz
-# (If Private, download watch-desk-1.1.tar.gz from GitHub Releases in a browser and scp it to /tmp/)
-tar -xzf watch-desk-1.1.tar.gz
-cd watch-desk-1.1
+curl -fLO https://github.com/kanand1994/WatchDesk/releases/download/v1.2/watch-desk-1.2.tar.gz
+# (If Private, download watch-desk-1.2.tar.gz from GitHub Releases in a browser and scp it to /tmp/)
+tar -xzf watch-desk-1.2.tar.gz
+cd watch-desk-1.2
 ```
 
 ---
@@ -84,10 +84,72 @@ Open **`http://<server-ip>`** (Case 1) or **`https://watchdesk.yourdomain.com`**
 2. Complete mandatory prerequisites inside **Settings**:
    - **Two-Factor Authentication (2FA) → View**: Enroll Microsoft Authenticator (6-digit code).
    - **Microsoft Account → View → Connect Microsoft**: Sign into Outlook Web and Microsoft Teams in the remote interactive browser window, then click **Verify & Save Connection**.
-   - *(Optional)* **OnCall Phone Setup → View**: Save a Grafana Cloud OnCall webhook URL and click **Send Test Phone Alert**.
+   - *(Optional)* **OnCall Phone Setup → View**: with self-hosted voice (`ALERT_PHONE_PROVIDER=asterisk`), pick your phone platform and click **Place Test Call** (see [Self-hosted voice alerts](#self-hosted-voice-alerts-asterisk--linphone)); with `grafana`, save a Grafana Cloud OnCall webhook URL and click **Send Test Phone Alert**.
    - **Buzzer & Audio Calibration → View**: Set alarm volume (`15%–100%`) and click **Arm Sound**.
 3. Return to **Dashboard** (left rail), select **`MT`** from the **Client(s)** dropdown, and click **Start 8h Shift**.
 4. Verify live Outlook scans, Assertion Portal OTP login & incident checks, and hourly `:00` Teams reporting via **Live Activity Stream** (Dashboard) and **Live View** (left rail).
+
+---
+
+## Self-hosted voice alerts (Asterisk + Linphone)
+
+Since v1.2 Watch Desk can phone engineers **without any third-party call service**:
+
+```text
+Watch Desk (Node) --ARI, 127.0.0.1--> Asterisk 22 LTS (same server) --SIP/RTP, office network/VPN--> Linphone on each engineer's phone
+```
+
+A call reads out the alert and asks to **press 1**. Pressing 1 (or **Acknowledge & Stop Calls** on the dashboard) stops the escalation. The chain is: **on-shift engineer → backup → Admins**. The backup is picked at Start Shift / Accept Handover, otherwise the next roster engineer. Admins are called only with `VOICE_CALL_ADMINS=true`, the default. Attempts, ring time, ack wait, rounds and cooldown are set in **Settings → Shift Defaults**. **Emergency Stop** cancels an open escalation.
+
+### Requirements
+- The phones must reach the server **on the office network or over VPN**: one IPv4 range, the `--voice-cidr`. SIP (5060 udp/tcp) and RTP (10000–10100 udp) are accepted only from that range. Nothing is exposed to the internet.
+- The build needs outbound HTTPS once, to `downloads.asterisk.org` and `github.com`. At runtime nothing leaves the server.
+- **Android** phones with Linphone. **iOS (Phase 1):** Linphone on iPhone cannot reliably ring in the background without Apple push through a third-party service, so iOS engineers rely on the browser buzzer in the console. Watch Desk shows this warning at Start Shift.
+
+### Install
+```bash
+# New server:
+sudo ./install.sh --with-voice --voice-cidr 10.20.0.0/16      # use YOUR office/VPN range
+# Existing server (from the extracted release directory):
+sudo bash ./asterisk/install-asterisk.sh --voice-cidr 10.20.0.0/16
+```
+`install-asterisk.sh` does the following:
+1. Builds Asterisk 22 LTS from source and verifies the tarball's SHA-256. It prints the hash; pin it on later installs with `--asterisk-sha256`.
+2. Installs `espeak-ng` + `sox` for the spoken prompts.
+3. Writes `/etc/asterisk`, the systemd unit, logrotate and the firewalld rules.
+4. Generates the ARI password into `/opt/watch-desk/.env` and runs the health checks.
+
+If `ALERT_PHONE_PROVIDER` is already set (for example `grafana`, pinned by `patch.sh` on upgraded servers), it is left alone. Switch it to `asterisk` in `/opt/watch-desk/.env` once the phones are tested, then `sudo systemctl restart watch-desk`.
+
+### Give each engineer an extension
+1. Admin → **Settings → User Management → Set Ext.**, e.g. `PJSIP/1001`.
+2. On the server: `sudo node /opt/watch-desk/scripts/voice_provision.js`. It prints **new SIP passwords once**. Hand each engineer only their own line. Re-running keeps existing passwords. Use `--rotate <username>` (or `--rotate-all`) for new ones; deactivated users are removed.
+
+### Linphone setup (Android)
+1. Install **Linphone**. In the assistant choose **Use SIP account**: *Username* = extension (e.g. `1001`), *Password* = from step 2 above, *Domain* = the server's address on the voice network, *Transport* = **UDP**.
+2. In the account settings, **turn off push notifications**. Push needs a third-party server and is not used; Linphone must keep its own registration alive.
+3. In Linphone settings (Advanced), enable **keep-alive / run as a background service** and **start at boot**.
+4. Android **Settings → Apps → Linphone → Battery → Unrestricted** (turn battery optimisation off; wording varies by vendor). Allow notifications and, ideally, *override Do Not Disturb*.
+5. Stay on the office Wi-Fi or keep the VPN connected for the whole shift.
+6. Test: call **600** from Linphone (echo test). Then in Watch Desk **Settings → OnCall Phone Setup → Place Test Call**, answer and press **1**: you should hear "thank you". User Management should show the extension **Online**.
+
+### During a shift
+- Start Shift / Accept Handover checks that your phone and your backup's phone are online. If not, it lists the problems and continues only after **I understand, continue**, which is written to the audit log.
+- Your phone is checked every 60 s. Offline for more than 3 minutes raises your browser buzzer and a dashboard warning (`VOICE_ENDPOINT_OFFLINE` in the audit trail).
+
+### Security notes
+- PJSIP ACL + firewalld rich rules restrict SIP/RTP to `--voice-cidr`. Rich rules are used instead of a dedicated source zone, because such a zone would also capture SSH/HTTPS from that range. There is no anonymous or guest access, no outbound dialling, and only one phone per extension.
+- ARI and the phone-acknowledgement listener are bound to `127.0.0.1` and are not proxied by nginx. Every acknowledgement carries a per-call HMAC token.
+- Failed registrations are logged to `/var/log/asterisk/security.log` and `messages.log`. **fail2ban (optional, EPEL):** `sudo dnf install fail2ban`, then enable the stock `asterisk` jail with `logpath = /var/log/asterisk/messages.log` in `/etc/fail2ban/jail.d/asterisk.local`.
+- SELinux stays enforcing. The installer only relabels files and reports any denials; policy additions are reviewed from `audit2allow` output on staging (see `docs/voice-staging-test.md`).
+
+### Troubleshooting
+```bash
+sudo node /opt/watch-desk/scripts/doctor.js --voice      # modules, ARI, ack listener, sounds, TTS
+sudo asterisk -rx "pjsip show contacts"                   # which phones are registered
+sudo journalctl -u asterisk -n 50; sudo tail -f /var/log/asterisk/messages.log
+```
+Uninstall: `sudo /opt/watch-desk/uninstall.sh` also removes Asterisk and its firewall rules. With `--keep-data` it only disables Asterisk and keeps `/etc/asterisk`, so the SIP passwords survive a reinstall.
 
 ---
 
@@ -167,6 +229,9 @@ Visit **http://localhost:3000** in any modern browser.
 | `npm run setup -- --user <username>` | Optional local CLI helper to log into an engineer's Microsoft profile on desktop |
 | `npm test` | Runs full verification suite (`node --test` integration checks + OTP extraction cases) |
 | `npm run doctor` | Verifies India timezone, desktop audio dependencies, writable paths, and Chromium launch |
+| `sudo node scripts/doctor.js --voice` | Verifies the self-hosted voice stack (Asterisk modules, ARI, ack listener, prompts, TTS) |
+| `sudo node scripts/voice_provision.js` | Creates/updates Asterisk SIP extensions from User Management (`--rotate <user>`, `--dry-run`) |
+| `npm run test:voice` | Runs the voice escalation tests against a mock Asterisk ARI |
 | `npm run stop:alarm` | Externally cancels active local desktop alarms and resets volume to 25% |
 | `npm run start:cli` | Runs legacy standalone CLI mode |
 
@@ -197,7 +262,8 @@ Visit **http://localhost:3000** in any modern browser.
 │   ├── emailMonitor.js              # Abort-safe multi-mailbox Outlook scanner, 60m tab refresh & OTP poller
 │   ├── portalChecker.js             # Abort-safe multi-portal checker & Event ID / timeline parser
 │   ├── teamsNotifier.js             # Abort-safe personal "(You)" Teams hourly status reporter
-│   ├── alarmPlayer.js               # Per-engineer desktop audio buzzer & bounded Grafana OnCall router
+│   ├── alarmPlayer.js               # Per-engineer desktop audio buzzer & phone provider router (asterisk/grafana/none)
+│   ├── voice/                       # Self-hosted voice: ARI client, escalation, TTS, readiness, provisioning, doctor
 │   ├── desktopAudio.js              # Cross-platform desktop audio commands (macOS, Linux, Windows)
 │   ├── networkMonitor.js            # Parallel TCP/DNS/HTTPS 3-stage connectivity probe
 │   ├── preflight.js                 # Desktop audio, timezone & Chromium preflight validator
@@ -209,7 +275,10 @@ Visit **http://localhost:3000** in any modern browser.
 │   ├── index.html                   # Watch Desk Control Center UI (Fluent layout & Connect Microsoft modal)
 │   ├── style.css                    # Outlook Fluent light theme with #2a2ca1 Assertion purple accents
 │   └── app.js                       # Client state, target pickers, Web Audio fallback & disconnect buzzer guard
+├── deploy/asterisk/                 # Asterisk 22 LTS installer, config templates, systemd unit (--with-voice)
 └── scripts/
+    ├── test_voice.js                # Voice escalation tests against a mock Asterisk ARI
+    ├── voice_provision.js           # WatchDesk users -> Asterisk PJSIP extensions
     ├── test_enterprise.js           # RBAC, 2FA, Microsoft gates, mail fallback, handover & abort tests
     ├── test_parity.js               # Timezone, Teams (You) formatting & portal deduplication tests
     ├── test_reporting.js            # Legacy CLI gated reporting tests
