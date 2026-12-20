@@ -169,6 +169,12 @@ function getDefaultSettings() {
     graphClientId: process.env.GRAPH_CLIENT_ID || '',
     graphClientSecret: process.env.GRAPH_CLIENT_SECRET || '',
     graphSenderEmail: normalizeEmail(process.env.GRAPH_SENDER_EMAIL || ''),
+    voiceAttemptsPerPerson: parseInt(process.env.VOICE_ATTEMPTS_PER_PERSON || '2', 10) || 2,
+    voiceAckWaitSeconds: parseInt(process.env.VOICE_ACK_WAIT_SEC || '75', 10) || 75,
+    voiceRingSeconds: parseInt(process.env.VOICE_RING_SEC || '30', 10) || 30,
+    voiceRounds: parseInt(process.env.VOICE_ROUNDS || '3', 10) || 3,
+    voiceCallAdmins: String(process.env.VOICE_CALL_ADMINS || 'true').toLowerCase() !== 'false',
+    voiceAckCooldownMinutes: Math.max(0, parseInt(process.env.VOICE_ACK_COOLDOWN_MIN ?? '15', 10) || 0),
   };
 }
 
@@ -340,6 +346,36 @@ class AutomationDb {
         missing_scans INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (portal_email, event_id)
       );
+
+      CREATE TABLE IF NOT EXISTS voice_escalations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        alert_keys TEXT NOT NULL,
+        reasons TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('OPEN', 'ACKED', 'UNACKED')),
+        round INTEGER NOT NULL DEFAULT 0,
+        acked_by_user_id INTEGER,
+        acked_by_name TEXT,
+        acked_via TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        closed_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS voice_calls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        escalation_id INTEGER,
+        user_id INTEGER,
+        user_name TEXT,
+        tier TEXT NOT NULL,
+        endpoint TEXT,
+        round INTEGER,
+        attempt INTEGER,
+        channel_id TEXT,
+        result TEXT NOT NULL,
+        detail TEXT,
+        started_at TEXT NOT NULL,
+        ended_at TEXT
+      );
     `);
 
     // Graceful column migrations for existing databases
@@ -352,6 +388,8 @@ class AutomationDb {
     try { this.db.exec('ALTER TABLE users ADD COLUMN microsoft_connected INTEGER NOT NULL DEFAULT 0'); } catch (_) {}
     try { this.db.exec('ALTER TABLE users ADD COLUMN microsoft_email TEXT'); } catch (_) {}
     try { this.db.exec('ALTER TABLE users ADD COLUMN microsoft_verified_at TEXT'); } catch (_) {}
+    try { this.db.exec('ALTER TABLE users ADD COLUMN voice_endpoint TEXT'); } catch (_) {}
+    try { this.db.exec('ALTER TABLE shift_executions ADD COLUMN backup_user_id INTEGER'); } catch (_) {}
     try { this.db.exec('ALTER TABLE roster_overrides ADD COLUMN is_reassignment INTEGER NOT NULL DEFAULT 1'); } catch (_) {}
     try { this.db.exec('ALTER TABLE roster_overrides ADD COLUMN manual_override_at TEXT'); } catch (_) {}
     try {
@@ -396,13 +434,13 @@ class AutomationDb {
   }
 
   getUserById(id) {
-    const stmt = this.db.prepare('SELECT id, username, name, email, role, totp_enabled, must_change_password, oncall_webhook_url, alarm_volume_percent, microsoft_connected, microsoft_email, microsoft_verified_at, active, created_at FROM users WHERE id = ?');
+    const stmt = this.db.prepare('SELECT id, username, name, email, role, totp_enabled, must_change_password, oncall_webhook_url, alarm_volume_percent, microsoft_connected, microsoft_email, microsoft_verified_at, voice_endpoint, active, created_at FROM users WHERE id = ?');
     const rows = stmt.all(id);
     return rows.length > 0 ? rows[0] : null;
   }
 
   listUsers() {
-    const stmt = this.db.prepare('SELECT id, username, name, email, role, totp_enabled, must_change_password, oncall_webhook_url, alarm_volume_percent, microsoft_connected, microsoft_email, microsoft_verified_at, active, created_at FROM users ORDER BY id ASC');
+    const stmt = this.db.prepare('SELECT id, username, name, email, role, totp_enabled, must_change_password, oncall_webhook_url, alarm_volume_percent, microsoft_connected, microsoft_email, microsoft_verified_at, voice_endpoint, active, created_at FROM users ORDER BY id ASC');
     return stmt.all();
   }
 
@@ -430,6 +468,10 @@ class AutomationDb {
 
   setUserOncallWebhook(id, webhookUrl) {
     this.db.prepare('UPDATE users SET oncall_webhook_url = ? WHERE id = ?').run(String(webhookUrl || '').trim(), id);
+  }
+
+  setUserVoiceEndpoint(id, endpoint) {
+    this.db.prepare('UPDATE users SET voice_endpoint = ? WHERE id = ?').run(String(endpoint || '').trim(), id);
   }
 
   setUserAlarmVolume(id, volumePercent) {
@@ -873,12 +915,12 @@ class AutomationDb {
     return stmt.all(limit);
   }
 
-  recordShiftStart(dutyEngineerId, shiftId = null, startedAtIso = new Date().toISOString()) {
+  recordShiftStart(dutyEngineerId, shiftId = null, startedAtIso = new Date().toISOString(), backupUserId = null) {
     const stmt = this.db.prepare(`
-      INSERT INTO shift_executions (shift_id, duty_engineer_id, status, started_at)
-      VALUES (?, ?, 'RUNNING', ?)
+      INSERT INTO shift_executions (shift_id, duty_engineer_id, status, started_at, backup_user_id)
+      VALUES (?, ?, 'RUNNING', ?, ?)
     `);
-    const res = stmt.run(shiftId, dutyEngineerId, startedAtIso);
+    const res = stmt.run(shiftId, dutyEngineerId, startedAtIso, backupUserId || null);
     return res.lastInsertRowid;
   }
 
@@ -936,6 +978,11 @@ class AutomationDb {
       this.db.prepare(
         'DELETE FROM portal_incidents WHERE resolved_at IS NOT NULL AND resolved_alerted = 1 AND resolved_at < ?'
       ).run(resolvedCutoff);
+    } catch (_) {}
+    try {
+      const voiceCutoff = new Date(Date.now() - 30 * 24 * 3600000).toISOString();
+      this.db.prepare('DELETE FROM voice_calls WHERE started_at < ?').run(voiceCutoff);
+      this.db.prepare("DELETE FROM voice_escalations WHERE status != 'OPEN' AND created_at < ?").run(voiceCutoff);
     } catch (_) {}
     return {
       deletedAudits: Number(audits.changes || 0),
@@ -1056,6 +1103,90 @@ class AutomationDb {
     return false;
   }
 
+  _parseVoiceEscalation(row) {
+    if (!row) return null;
+    let alertKeys = [];
+    let reasons = [];
+    try { alertKeys = JSON.parse(row.alert_keys); } catch (_) {}
+    try { reasons = JSON.parse(row.reasons); } catch (_) {}
+    return { ...row, alert_keys: alertKeys, reasons };
+  }
+
+  createVoiceEscalation({ alertKey, reason, nowIso = new Date().toISOString() }) {
+    const res = this.db.prepare(`
+      INSERT INTO voice_escalations (alert_keys, reasons, status, round, created_at, updated_at)
+      VALUES (?, ?, 'OPEN', 0, ?, ?)
+    `).run(JSON.stringify([alertKey]), JSON.stringify([reason]), nowIso, nowIso);
+    return Number(res.lastInsertRowid);
+  }
+
+  getVoiceEscalation(id) {
+    return this._parseVoiceEscalation(this.db.prepare('SELECT * FROM voice_escalations WHERE id = ?').all(id)[0]);
+  }
+
+  listOpenVoiceEscalations() {
+    return this.db.prepare("SELECT * FROM voice_escalations WHERE status = 'OPEN' ORDER BY id ASC").all()
+      .map((r) => this._parseVoiceEscalation(r));
+  }
+
+  listRecentVoiceEscalations(limit = 10) {
+    return this.db.prepare('SELECT * FROM voice_escalations ORDER BY id DESC LIMIT ?').all(limit)
+      .map((r) => this._parseVoiceEscalation(r));
+  }
+
+  updateVoiceEscalation(id, { alertKeys, reasons, status, round, ackedByUserId, ackedByName, ackedVia, closedAt } = {}) {
+    const cur = this.getVoiceEscalation(id);
+    if (!cur) return null;
+    this.db.prepare(`
+      UPDATE voice_escalations
+      SET alert_keys = ?, reasons = ?, status = ?, round = ?, acked_by_user_id = ?, acked_by_name = ?, acked_via = ?, updated_at = ?, closed_at = ?
+      WHERE id = ?
+    `).run(
+      JSON.stringify(alertKeys || cur.alert_keys),
+      JSON.stringify(reasons || cur.reasons),
+      status || cur.status,
+      round !== undefined ? round : cur.round,
+      ackedByUserId !== undefined ? ackedByUserId : cur.acked_by_user_id,
+      ackedByName !== undefined ? ackedByName : cur.acked_by_name,
+      ackedVia !== undefined ? ackedVia : cur.acked_via,
+      new Date().toISOString(),
+      closedAt !== undefined ? closedAt : cur.closed_at,
+      id
+    );
+    return this.getVoiceEscalation(id);
+  }
+
+  createVoiceCall({ escalationId = null, userId = null, userName = '', tier, endpoint = '', round = null, attempt = null, result = 'calling', detail = null, nowIso = new Date().toISOString() }) {
+    const res = this.db.prepare(`
+      INSERT INTO voice_calls (escalation_id, user_id, user_name, tier, endpoint, round, attempt, result, detail, started_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(escalationId, userId, userName, tier, endpoint, round, attempt, result, detail, nowIso);
+    return Number(res.lastInsertRowid);
+  }
+
+  updateVoiceCall(id, { channelId, result, detail, ended = false } = {}) {
+    const cur = this.db.prepare('SELECT * FROM voice_calls WHERE id = ?').all(id)[0];
+    if (!cur) return;
+    this.db.prepare('UPDATE voice_calls SET channel_id = ?, result = ?, detail = ?, ended_at = ? WHERE id = ?').run(
+      channelId !== undefined ? channelId : cur.channel_id,
+      result || cur.result,
+      detail !== undefined ? detail : cur.detail,
+      ended ? new Date().toISOString() : cur.ended_at,
+      id
+    );
+  }
+
+  getVoiceCall(id) {
+    return this.db.prepare('SELECT * FROM voice_calls WHERE id = ?').all(id)[0] || null;
+  }
+
+  listVoiceCalls({ escalationId = null, limit = 50 } = {}) {
+    if (escalationId) {
+      return this.db.prepare('SELECT * FROM voice_calls WHERE escalation_id = ? ORDER BY id DESC LIMIT ?').all(escalationId, limit);
+    }
+    return this.db.prepare('SELECT * FROM voice_calls ORDER BY id DESC LIMIT ?').all(limit);
+  }
+
   _migrateLegacySettingsToClients(map, defaults) {
     let legacyPortal = '';
     if (map.portalLoginEmails) {
@@ -1149,6 +1280,14 @@ class AutomationDb {
       graphClientId: map.graphClientId ?? defaults.graphClientId,
       graphClientSecret: map.graphClientSecret ?? defaults.graphClientSecret,
       graphSenderEmail: map.graphSenderEmail ?? defaults.graphSenderEmail,
+      voiceAttemptsPerPerson: parseInt(map.voiceAttemptsPerPerson, 10) || defaults.voiceAttemptsPerPerson,
+      voiceAckWaitSeconds: parseInt(map.voiceAckWaitSeconds, 10) || defaults.voiceAckWaitSeconds,
+      voiceRingSeconds: parseInt(map.voiceRingSeconds, 10) || defaults.voiceRingSeconds,
+      voiceRounds: parseInt(map.voiceRounds, 10) || defaults.voiceRounds,
+      voiceCallAdmins: map.voiceCallAdmins !== undefined ? String(map.voiceCallAdmins).toLowerCase() === 'true' : defaults.voiceCallAdmins,
+      voiceAckCooldownMinutes: map.voiceAckCooldownMinutes !== undefined && Number.isFinite(parseInt(map.voiceAckCooldownMinutes, 10))
+        ? parseInt(map.voiceAckCooldownMinutes, 10)
+        : defaults.voiceAckCooldownMinutes,
     };
   }
 
