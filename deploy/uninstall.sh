@@ -118,8 +118,8 @@ fi
 # 5. Remove installed files, logs, and system user
 rm -f "/tmp/${APP_NAME}-install.log"
 if [[ "${KEEP_DATA}" == "true" ]]; then
-  for item in VERSION index.js package.json package-lock.json .env.example README.md \
-              install.sh uninstall.sh watch-desk.service nginx-watch-desk.conf.template \
+  for item in VERSION COMMIT index.js package.json package-lock.json .env.example README.md CHANGELOG.md \
+              install.sh uninstall.sh patch.sh watch-desk.service nginx-watch-desk.conf.template \
               integrity.sha256 install.log .install-state \
               src public sounds scripts node_modules .playwright-browsers; do
     rm -rf "${INSTALL_DIR:?}/${item}"

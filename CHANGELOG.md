@@ -3,7 +3,7 @@
 ## v1.3
 
 ### Changed
-- **Update Confirmation Prompt**: `patch.sh` now displays the currently installed server version and requires typing `yes` (defaulting to `No`) to confirm updating to the new release version before making any changes.
+- **Update Confirmation Prompt & Post-Patch Checks**: `patch.sh` displays the currently installed server version, requires typing `yes` (defaulting to `No`) to proceed, and prints a post-update summary (`Watch Desk`, previous version, release commit ID, and 13 server/permission checks).
 
 ## v1.2
 

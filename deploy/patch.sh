@@ -71,7 +71,7 @@ fi
 
 echo "Applying update to ${INSTALL_DIR} (preserving users, DB, sessions, logs, and .env)..."
 rm -f "${INSTALL_DIR}/PATCH"
-for file in VERSION index.js package.json package-lock.json .env.example README.md CHANGELOG.md integrity.sha256; do
+for file in VERSION COMMIT index.js package.json package-lock.json .env.example README.md CHANGELOG.md integrity.sha256; do
   [[ -f "${SOURCE_DIR}/${file}" ]] && cp -f "${SOURCE_DIR}/${file}" "${INSTALL_DIR}/${file}"
 done
 for file in install.sh uninstall.sh patch.sh watch-desk.service nginx-watch-desk.conf.template; do
@@ -111,14 +111,69 @@ if [[ -f "${INSTALL_DIR}/.env" ]]; then
   [[ -n "${ENV_PORT}" ]] && PORT="${ENV_PORT}"
 fi
 
+HEALTH_OK="false"
+HEALTH_JSON=""
 for _ in $(seq 1 15); do
-  if curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
-    echo "Update applied successfully! Watch Desk v$(cat "${INSTALL_DIR}/VERSION") is running on port ${PORT}."
-    echo "Backup saved at: ${BACKUP_DIR}"
-    exit 0
+  if HEALTH_JSON="$(curl -fsS "http://127.0.0.1:${PORT}/api/health" 2>/dev/null)"; then
+    HEALTH_OK="true"
+    break
   fi
   sleep 1
 done
 
-echo "WARNING: Service started but health check on port ${PORT} timed out. Check: sudo journalctl -u ${APP_NAME} -n 50" >&2
-exit 1
+if [[ "${HEALTH_OK}" != "true" ]]; then
+  echo "WARNING: Service started but health check on port ${PORT} timed out. Check: sudo journalctl -u ${APP_NAME} -n 50" >&2
+  exit 1
+fi
+
+TOTAL_CHECKS=0
+PASSED_CHECKS=0
+FAILED_CHECKS=()
+
+run_check() {
+  local name="$1"
+  shift
+  TOTAL_CHECKS=$((TOTAL_CHECKS + 1))
+  if "$@" >/dev/null 2>&1; then
+    PASSED_CHECKS=$((PASSED_CHECKS + 1))
+  else
+    FAILED_CHECKS+=("${name}")
+  fi
+}
+
+check_writable_as_service_user() {
+  su -s /bin/sh "${SERVICE_USER}" -c "test -w '$1'"
+}
+
+run_check "service-active" systemctl is-active --quiet "${APP_NAME}"
+run_check "health-endpoint" test "${HEALTH_OK}" = "true"
+run_check "health-version" grep -q "\"version\":\"${NEW_VER}\"" <<< "${HEALTH_JSON}"
+run_check "install-dir-owner" test "$(stat -c '%U:%G' "${INSTALL_DIR}" 2>/dev/null || true)" = "${SERVICE_USER}:${SERVICE_USER}"
+run_check "data-dir-owner" test "$(stat -c '%U:%G' "${INSTALL_DIR}/data" 2>/dev/null || true)" = "${SERVICE_USER}:${SERVICE_USER}"
+run_check "env-mode-600" test "$(stat -c '%a' "${INSTALL_DIR}/.env" 2>/dev/null || true)" = "600"
+run_check "patch-sh-exec" test -x "${INSTALL_DIR}/patch.sh"
+run_check "install-sh-exec" test -x "${INSTALL_DIR}/install.sh"
+run_check "uninstall-sh-exec" test -x "${INSTALL_DIR}/uninstall.sh"
+run_check "data-writable" check_writable_as_service_user "${INSTALL_DIR}/data"
+run_check "logs-writable" check_writable_as_service_user "${INSTALL_DIR}/Logs"
+run_check "sessions-writable" check_writable_as_service_user "${INSTALL_DIR}/browser-sessions"
+run_check "nginx-config" bash -c "nginx -t && systemctl is-active --quiet nginx"
+
+COMMIT_ID="unknown"
+if [[ -f "${INSTALL_DIR}/COMMIT" ]]; then
+  COMMIT_ID="$(tr -d '[:space:]' < "${INSTALL_DIR}/COMMIT")"
+fi
+
+echo ""
+echo "Watch Desk v${NEW_VER}"
+echo "Previous version : v${CURRENT_VER}"
+echo "Release commit   : ${COMMIT_ID:-unknown}"
+if [[ "${PASSED_CHECKS}" -eq "${TOTAL_CHECKS}" ]]; then
+  echo "Checks           : all ${TOTAL_CHECKS} checks OK."
+  echo "Backup           : ${BACKUP_DIR}"
+  exit 0
+else
+  echo "Checks           : ${PASSED_CHECKS}/${TOTAL_CHECKS} checks OK (failed: ${FAILED_CHECKS[*]})." >&2
+  echo "Backup           : ${BACKUP_DIR}" >&2
+  exit 1
+fi

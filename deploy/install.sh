@@ -148,6 +148,7 @@ if [[ -f "${SOURCE_DIR}/VERSION" ]]; then
 else
   (cd "${SOURCE_DIR}" && node -p "const p=require('./package.json'); p.releaseVersion || p.version" > "${INSTALL_DIR}/VERSION")
 fi
+[[ -f "${SOURCE_DIR}/COMMIT" ]] && cp -f "${SOURCE_DIR}/COMMIT" "${INSTALL_DIR}/COMMIT"
 rm -f "${INSTALL_DIR}/PATCH"
 cp -f "${SOURCE_DIR}/index.js" "${INSTALL_DIR}/index.js"
 cp -f "${SOURCE_DIR}/package.json" "${INSTALL_DIR}/package.json"

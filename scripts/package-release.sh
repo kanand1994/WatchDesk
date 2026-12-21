@@ -8,6 +8,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
 VERSION="$(node -p "const p=require('./package.json'); p.releaseVersion || p.version")"
+COMMIT_ID="$(git rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
 PKG_NAME="watch-desk-${VERSION}"
 DIST_DIR="${ROOT_DIR}/dist"
 STAGE_PARENT="${DIST_DIR}/.stage"
@@ -17,11 +18,12 @@ ARCHIVE_PATH="${DIST_DIR}/${PKG_NAME}.tar.gz"
 echo "Running unit tests before packaging..."
 npm test
 
-echo "Staging ${PKG_NAME}..."
+echo "Staging ${PKG_NAME} (${COMMIT_ID})..."
 rm -rf "${STAGE_PARENT}"
 mkdir -p "${STAGE_DIR}"
 
 echo "${VERSION}" > "${STAGE_DIR}/VERSION"
+echo "${COMMIT_ID}" > "${STAGE_DIR}/COMMIT"
 cp -f index.js package.json package-lock.json .env.example README.md CHANGELOG.md "${STAGE_DIR}/"
 cp -f deploy/install.sh deploy/uninstall.sh deploy/patch.sh deploy/watch-desk.service deploy/nginx-watch-desk.conf.template "${STAGE_DIR}/"
 chmod 755 "${STAGE_DIR}/install.sh" "${STAGE_DIR}/uninstall.sh" "${STAGE_DIR}/patch.sh"
