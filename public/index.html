@@ -120,6 +120,15 @@
       </nav>
 
       <div class="rail-bottom">
+        <button id="appInfoBtn" type="button" class="rail-btn" title="Application Info">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="10"></circle>
+            <line x1="12" y1="16" x2="12" y2="12"></line>
+            <line x1="12" y1="8" x2="12.01" y2="8"></line>
+          </svg>
+          <span>Info</span>
+        </button>
+
         <button class="rail-btn tab-btn" data-tab="settingsTab" title="Settings">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <circle cx="12" cy="12" r="3"></circle>
@@ -483,10 +492,12 @@
       <main id="adminDashboardTab" class="tab-content admin-only">
         <div class="page-heading-center" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.75rem;text-align:left;">
           <h2>Dashboard</h2>
-          <div class="admin-autorefresh-bar">
-            <span class="badge badge-ok admin-refresh-status"><span class="status-dot green-pulse"></span> Auto-refresh: 5s</span>
-            <span class="admin-refresh-last">Last: --:--:-- IST</span>
-            <button type="button" class="btn btn-outline btn-xs admin-refresh-toggle-btn">Pause</button>
+          <div id="adminRefreshPill" class="admin-refresh-pill" aria-live="polite">
+            <span class="admin-refresh-dot"></span>
+            <span class="admin-refresh-updated-label">Updated</span>
+            <strong id="adminRefreshTimestamp" class="admin-refresh-timestamp">--:--:-- (Asia/Calcutta)</strong>
+            <span class="admin-refresh-sep" aria-hidden="true"></span>
+            <span class="admin-refresh-next">Next in <span id="adminRefreshCountdown">0:05</span></span>
           </div>
         </div>
 
@@ -668,7 +679,6 @@
           </div>
           <div class="settings-header-right">
             <button type="button" id="settingsBackBtn" class="btn btn-outline btn-sm hidden">← Back to Settings</button>
-            <span id="settingsVersionBadge" class="badge badge-role" title="Installed Watch Desk version and patch number">v1.1 (Patch #1)</span>
           </div>
         </div>
 
@@ -920,11 +930,6 @@
               <p class="subtitle">Create and assign operators with Admin or Duty Engineer privileges, 2FA status, and password enforcement.</p>
             </div>
             <div style="display:flex;align-items:center;gap:0.65rem;flex-wrap:wrap;">
-              <div class="admin-autorefresh-bar">
-                <span class="badge badge-ok admin-refresh-status"><span class="status-dot green-pulse"></span> Auto-refresh: 5s</span>
-                <span class="admin-refresh-last">Last: --:--:-- IST</span>
-                <button type="button" class="btn btn-outline btn-xs admin-refresh-toggle-btn">Pause</button>
-              </div>
               <button type="button" id="createUserModalBtn" class="btn btn-primary">+ Create New User</button>
             </div>
           </div>
@@ -1081,11 +1086,6 @@
             <div>
               <h3>Security &amp; Operational Audit Trail</h3>
               <p class="subtitle">Immutable record of logins, shift handovers, safety halts, and alarm acknowledgments.</p>
-            </div>
-            <div class="admin-autorefresh-bar">
-              <span class="badge badge-ok admin-refresh-status"><span class="status-dot green-pulse"></span> Auto-refresh: 5s</span>
-              <span class="admin-refresh-last">Last: --:--:-- IST</span>
-              <button type="button" class="btn btn-outline btn-xs admin-refresh-toggle-btn">Pause</button>
             </div>
           </div>
 
@@ -1603,6 +1603,24 @@
       <div class="modal-footer" style="justify-content: space-between;">
         <button type="button" id="msCloseModalBtn" class="btn btn-outline">Close</button>
         <button type="button" id="msVerifySaveBtn" class="btn btn-success">Verify &amp; Save Connection</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Application Info / Version -->
+  <div id="appInfoModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="appInfoName">
+    <div class="modal app-info-modal">
+      <div class="app-info-badge" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="10"></circle>
+          <line x1="12" y1="16" x2="12" y2="12"></line>
+          <line x1="12" y1="8" x2="12.01" y2="8"></line>
+        </svg>
+      </div>
+      <h3 id="appInfoName" class="app-info-title">Watch Desk</h3>
+      <div id="appInfoVersion" class="app-info-version">v1.2</div>
+      <div class="modal-footer" style="justify-content: center; margin-top: 1.35rem;">
+        <button type="button" class="btn btn-primary btn-sm closeModalBtn">Close</button>
       </div>
     </div>
   </div>

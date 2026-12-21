@@ -47,8 +47,9 @@ if systemctl is-active --quiet "${APP_NAME}" 2>/dev/null; then
   systemctl stop "${APP_NAME}"
 fi
 
-echo "Applying code patch to ${INSTALL_DIR} (preserving users, DB, sessions, logs, and .env)..."
-for file in VERSION PATCH index.js package.json package-lock.json .env.example README.md CHANGELOG.md integrity.sha256; do
+echo "Applying update to ${INSTALL_DIR} (preserving users, DB, sessions, logs, and .env)..."
+rm -f "${INSTALL_DIR}/PATCH"
+for file in VERSION index.js package.json package-lock.json .env.example README.md CHANGELOG.md integrity.sha256; do
   [[ -f "${SOURCE_DIR}/${file}" ]] && cp -f "${SOURCE_DIR}/${file}" "${INSTALL_DIR}/${file}"
 done
 for file in install.sh uninstall.sh patch.sh watch-desk.service nginx-watch-desk.conf.template; do
@@ -90,8 +91,7 @@ fi
 
 for _ in $(seq 1 15); do
   if curl -fsS "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
-    PATCH_VAL="$(cat "${INSTALL_DIR}/PATCH" 2>/dev/null || echo "1")"
-    echo "Patch applied successfully! Watch Desk v$(cat "${INSTALL_DIR}/VERSION") (Patch #${PATCH_VAL}) is running on port ${PORT}."
+    echo "Update applied successfully! Watch Desk v$(cat "${INSTALL_DIR}/VERSION") is running on port ${PORT}."
     echo "Backup saved at: ${BACKUP_DIR}"
     exit 0
   fi

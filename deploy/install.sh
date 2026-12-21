@@ -148,11 +148,7 @@ if [[ -f "${SOURCE_DIR}/VERSION" ]]; then
 else
   (cd "${SOURCE_DIR}" && node -p "const p=require('./package.json'); p.releaseVersion || p.version" > "${INSTALL_DIR}/VERSION")
 fi
-if [[ -f "${SOURCE_DIR}/PATCH" ]]; then
-  cp -f "${SOURCE_DIR}/PATCH" "${INSTALL_DIR}/PATCH"
-else
-  (cd "${SOURCE_DIR}" && node -p "require('./package.json').patchNumber || 1" > "${INSTALL_DIR}/PATCH")
-fi
+rm -f "${INSTALL_DIR}/PATCH"
 cp -f "${SOURCE_DIR}/index.js" "${INSTALL_DIR}/index.js"
 cp -f "${SOURCE_DIR}/package.json" "${INSTALL_DIR}/package.json"
 cp -f "${SOURCE_DIR}/package-lock.json" "${INSTALL_DIR}/package-lock.json"

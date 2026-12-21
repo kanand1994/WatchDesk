@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2
+
+### Changed
+- **Simplified Versioning (`v1.2`)**: Removed separate patch numbers (`PATCH` / `patchNumber`) so Watch Desk uses a single clean version (`v1.2`, incrementing to `v1.3` for minor changes or `v2.1` for major releases).
+- **Left-Rail Info (`i`) Version Popup**: Moved version display out of Settings into a dedicated `Info` (`i`) button just above `Settings` on the left rail for all users, opening a popup showing `Watch Desk` and the installed version (`v1.2`).
+- **Admin Dashboard Auto-Refresh Pill**: Replaced the previous auto-refresh controls across Settings sub-pages with a clean live pill (`Updated HH:MM:SS (Asia/Calcutta) | Next in 0:05`) strictly on the Admin Dashboard, refreshing every 5 seconds.
+
 ## v1.1 (Patch #1)
 
 ### Added

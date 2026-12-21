@@ -22,14 +22,20 @@ const framesByTarget = new Map();
 let shiftTargetPicker = null;
 let handoverTargetPicker = null;
 let adminAutoRefreshTimer = null;
-let adminAutoRefreshPaused = false;
 let adminAutoRefreshInFlight = false;
+let adminNextRefreshAt = 0;
+let adminLastUpdatedAt = null;
+let currentVersionLabel = 'v1.2';
+const ADMIN_REFRESH_INTERVAL_MS = 5000;
 
-function updateSettingsVersionBadge(versionInfo) {
-  const el = document.getElementById('settingsVersionBadge');
-  if (!el || !versionInfo) return;
-  const label = versionInfo.label || (versionInfo.version ? `v${versionInfo.version}${versionInfo.patchNumber ? ` (Patch #${versionInfo.patchNumber})` : ''}` : null);
-  if (label) el.textContent = label;
+function updateAppVersionInfo(versionInfo) {
+  if (!versionInfo) return;
+  const label = versionInfo.label || (versionInfo.version ? `v${String(versionInfo.version).replace(/^v/, '')}` : null);
+  if (label) {
+    currentVersionLabel = label;
+    const el = document.getElementById('appInfoVersion');
+    if (el) el.textContent = label;
+  }
 }
 
 const alarmAudio = document.getElementById('alarmAudio');
@@ -148,7 +154,7 @@ async function initAuth() {
   try {
     const data = await apiRequest('/api/auth/me');
     currentUser = data.user;
-    if (data.versionInfo) updateSettingsVersionBadge(data.versionInfo);
+    if (data.versionInfo) updateAppVersionInfo(data.versionInfo);
     onAuthenticated();
   } catch (_) {
     localStorage.removeItem('incident_auth_token');
@@ -1682,7 +1688,7 @@ function renderScreencastGrid() {
 // ── Status Application ───────────────────────────────────────────────────────
 function applyStatus(status) {
   latestStatus = status;
-  if (status?.versionInfo) updateSettingsVersionBadge(status.versionInfo);
+  if (status?.versionInfo) updateAppVersionInfo(status.versionInfo);
   const stateBadge = document.getElementById('globalStateBadge');
   const activeEng = document.getElementById('activeEngineerName');
   const netBadge = document.getElementById('internetStatusBadge');
@@ -2004,7 +2010,7 @@ function showHandoverResultBanner(notif) {
 async function checkHandoverNotifications() {
   try {
     const data = await apiRequest('/api/status');
-    if (data.versionInfo) updateSettingsVersionBadge(data.versionInfo);
+    if (data.versionInfo) updateAppVersionInfo(data.versionInfo);
     if (data.status) applyStatus(data.status);
     if (data.handoverNotification) {
       showHandoverResultBanner(data.handoverNotification);
@@ -2226,7 +2232,7 @@ async function handleAcceptHandover(triggerBtn) {
     });
     modal?.classList.add('hidden');
 
-    if (res.versionInfo) updateSettingsVersionBadge(res.versionInfo);
+    if (res.versionInfo) updateAppVersionInfo(res.versionInfo);
     showHandoverResultBanner({
       id: `ho_ok_${res.session?.startedAt || Date.now()}`,
       type: 'success',
@@ -2356,62 +2362,55 @@ function openSettingsSubpage(viewName = 'main') {
   }
 }
 
-function syncAdminAutoRefreshUi(lastUpdatedDate = null) {
-  const paused = adminAutoRefreshPaused;
-  document.querySelectorAll('.admin-refresh-status').forEach((el) => {
-    el.className = `badge admin-refresh-status ${paused ? 'badge-warning' : 'badge-ok'}`;
-    el.innerHTML = paused
-      ? '<span class="status-dot amber"></span> Auto-refresh: Paused'
-      : '<span class="status-dot green-pulse"></span> Auto-refresh: 5s';
+function formatCalcuttaTime24(date) {
+  return date.toLocaleTimeString('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
   });
-  document.querySelectorAll('.admin-refresh-toggle-btn').forEach((btn) => {
-    btn.textContent = paused ? 'Resume' : 'Pause';
-  });
-  if (lastUpdatedDate) {
-    const ts = lastUpdatedDate.toLocaleTimeString('en-IN', {
-      timeZone: 'Asia/Kolkata',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: true,
-    });
-    document.querySelectorAll('.admin-refresh-last').forEach((el) => {
-      el.textContent = `Last: ${ts} IST`;
-    });
+}
+
+function formatRefreshCountdown(remainingMs) {
+  const secs = Math.max(0, Math.ceil(remainingMs / 1000));
+  const mins = Math.floor(secs / 60);
+  const remSecs = secs % 60;
+  return `${mins}:${String(remSecs).padStart(2, '0')}`;
+}
+
+function syncAdminAutoRefreshUi() {
+  const tsEl = document.getElementById('adminRefreshTimestamp');
+  const cdEl = document.getElementById('adminRefreshCountdown');
+  if (tsEl) {
+    tsEl.textContent = adminLastUpdatedAt
+      ? `${formatCalcuttaTime24(adminLastUpdatedAt)} (Asia/Calcutta)`
+      : '--:--:-- (Asia/Calcutta)';
+  }
+  if (cdEl) {
+    const remaining = adminNextRefreshAt ? Math.max(0, adminNextRefreshAt - Date.now()) : ADMIN_REFRESH_INTERVAL_MS;
+    cdEl.textContent = formatRefreshCountdown(remaining);
   }
 }
 
 async function runAdminAutoRefreshTick() {
-  if (!authToken || currentUser?.role !== 'ADMIN' || adminAutoRefreshPaused || adminAutoRefreshInFlight || document.hidden) {
-    return;
-  }
+  if (!authToken || currentUser?.role !== 'ADMIN') return;
+  const dashActive = document.getElementById('adminDashboardTab')?.classList.contains('active');
+  if (!dashActive || document.hidden) return;
   const hasOpenModal = Array.from(document.querySelectorAll('.modal-overlay')).some((m) => !m.classList.contains('hidden'));
   if (hasOpenModal) return;
 
-  adminAutoRefreshInFlight = true;
-  try {
-    const dashActive = document.getElementById('adminDashboardTab')?.classList.contains('active');
-    const settingsActive = document.getElementById('settingsTab')?.classList.contains('active');
-    const usersVisible = settingsActive && !document.getElementById('settingsViewUsers')?.classList.contains('hidden');
-    const auditsVisible = settingsActive && !document.getElementById('settingsViewAudits')?.classList.contains('hidden');
-
-    if (dashActive) {
-      await loadAdminDashboard();
-    } else if (usersVisible) {
-      await loadUsersTable({ silent: true });
-    } else if (auditsVisible) {
-      await loadAuditsTable({ silent: true });
-    }
-  } finally {
-    adminAutoRefreshInFlight = false;
+  syncAdminAutoRefreshUi();
+  if (!adminAutoRefreshInFlight && Date.now() >= adminNextRefreshAt) {
+    await loadAdminDashboard();
   }
 }
 
 function startAdminAutoRefresh() {
   stopAdminAutoRefresh();
-  adminAutoRefreshPaused = false;
-  syncAdminAutoRefreshUi(new Date());
-  adminAutoRefreshTimer = setInterval(runAdminAutoRefreshTick, 5000);
+  adminNextRefreshAt = Date.now() + ADMIN_REFRESH_INTERVAL_MS;
+  syncAdminAutoRefreshUi();
+  adminAutoRefreshTimer = setInterval(runAdminAutoRefreshTick, 1000);
 }
 
 function stopAdminAutoRefresh() {
@@ -2420,20 +2419,13 @@ function stopAdminAutoRefresh() {
     adminAutoRefreshTimer = null;
   }
   adminAutoRefreshInFlight = false;
+  adminNextRefreshAt = 0;
+  adminLastUpdatedAt = null;
 }
 
-document.querySelectorAll('.admin-refresh-toggle-btn').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    adminAutoRefreshPaused = !adminAutoRefreshPaused;
-    syncAdminAutoRefreshUi();
-    if (!adminAutoRefreshPaused) {
-      runAdminAutoRefreshTick();
-    }
-  });
-});
-
 async function loadAdminDashboard() {
-  if (!currentUser || currentUser.role !== 'ADMIN') return;
+  if (!currentUser || currentUser.role !== 'ADMIN' || adminAutoRefreshInFlight) return;
+  adminAutoRefreshInFlight = true;
   try {
     const [statusRes, usersRes, settingsRes, rosterRes, auditsRes] = await Promise.all([
       apiRequest('/api/status').catch(() => null),
@@ -2443,7 +2435,7 @@ async function loadAdminDashboard() {
       apiRequest('/api/audits').catch(() => null),
     ]);
 
-    if (statusRes?.versionInfo) updateSettingsVersionBadge(statusRes.versionInfo);
+    if (statusRes?.versionInfo) updateAppVersionInfo(statusRes.versionInfo);
     if (statusRes?.status) applyStatus(statusRes.status);
 
     if (usersRes?.users) {
@@ -2495,8 +2487,17 @@ async function loadAdminDashboard() {
         });
       }
     }
-    syncAdminAutoRefreshUi(new Date());
-  } catch (_) {}
+    if (statusRes || usersRes || settingsRes || rosterRes || auditsRes) {
+      adminLastUpdatedAt = new Date();
+    }
+    adminNextRefreshAt = Date.now() + ADMIN_REFRESH_INTERVAL_MS;
+    syncAdminAutoRefreshUi();
+  } catch (_) {
+    adminNextRefreshAt = Date.now() + ADMIN_REFRESH_INTERVAL_MS;
+    syncAdminAutoRefreshUi();
+  } finally {
+    adminAutoRefreshInFlight = false;
+  }
 }
 
 document.querySelectorAll('.open-settings-view-btn').forEach((btn) => {
@@ -2585,10 +2586,10 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
-async function loadUsersTable({ silent = false } = {}) {
+async function loadUsersTable() {
   const tbody = document.getElementById('usersTableBody');
   if (!tbody) return;
-  if (!silent) tbody.innerHTML = '<tr><td colspan="9">Loading users...</td></tr>';
+  tbody.innerHTML = '<tr><td colspan="9">Loading users...</td></tr>';
 
   try {
     const data = await apiRequest('/api/users');
@@ -2648,9 +2649,8 @@ async function loadUsersTable({ silent = false } = {}) {
       `;
       tbody.appendChild(tr);
     });
-    if (currentUser?.role === 'ADMIN') syncAdminAutoRefreshUi(new Date());
   } catch (err) {
-    if (!silent) tbody.innerHTML = `<tr><td colspan="9" class="alert-error">${escapeHtml(err.message)}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="9" class="alert-error">${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -3248,10 +3248,10 @@ document.getElementById('schedClearAllBtn')?.addEventListener('click', async () 
 
 
 // ── Audit Trail ──────────────────────────────────────────────────────────────
-async function loadAuditsTable({ silent = false } = {}) {
+async function loadAuditsTable() {
   const tbody = document.getElementById('auditsTableBody');
   if (!tbody) return;
-  if (!silent) tbody.innerHTML = '<tr><td colspan="4">Loading audit logs...</td></tr>';
+  tbody.innerHTML = '<tr><td colspan="4">Loading audit logs...</td></tr>';
 
   try {
     const data = await apiRequest('/api/audits');
@@ -3267,11 +3267,30 @@ async function loadAuditsTable({ silent = false } = {}) {
       `;
       tbody.appendChild(tr);
     });
-    if (currentUser?.role === 'ADMIN') syncAdminAutoRefreshUi(new Date());
   } catch (err) {
-    if (!silent) tbody.innerHTML = `<tr><td colspan="4" class="alert-error">${escapeHtml(err.message)}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="4" class="alert-error">${escapeHtml(err.message)}</td></tr>`;
   }
 }
+
+// Application Info Modal (Left-rail "i" button for all users)
+document.getElementById('appInfoBtn')?.addEventListener('click', () => {
+  const modal = document.getElementById('appInfoModal');
+  const verEl = document.getElementById('appInfoVersion');
+  if (verEl) verEl.textContent = currentVersionLabel || 'v1.2';
+  modal?.classList.remove('hidden');
+});
+
+document.getElementById('appInfoModal')?.addEventListener('click', (e) => {
+  if (e.target === e.currentTarget) {
+    e.currentTarget.classList.add('hidden');
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    document.getElementById('appInfoModal')?.classList.add('hidden');
+  }
+});
 
 // Close Modals
 document.querySelectorAll('.closeModalBtn').forEach((btn) => {

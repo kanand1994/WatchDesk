@@ -28,21 +28,15 @@ const ROOT_DIR = path.join(__dirname, '..', '..');
 function loadAppVersionInfo() {
   let pkg = {};
   try { pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8')); } catch (_) {}
-  let version = String(pkg.releaseVersion || pkg.version || '1.1').trim();
-  let patchNumber = Number(pkg.patchNumber || 1);
+  let version = String(pkg.releaseVersion || pkg.version || '1.2').trim();
   try {
     const vFile = fs.readFileSync(path.join(ROOT_DIR, 'VERSION'), 'utf8').trim();
     if (vFile) version = vFile;
   } catch (_) {}
-  try {
-    const pFile = parseInt(fs.readFileSync(path.join(ROOT_DIR, 'PATCH'), 'utf8').trim(), 10);
-    if (Number.isFinite(pFile) && pFile > 0) patchNumber = pFile;
-  } catch (_) {}
   const cleanVer = version.startsWith('v') ? version : `v${version}`;
   return {
     version: cleanVer.replace(/^v/, ''),
-    patchNumber,
-    label: `${cleanVer} (Patch #${patchNumber})`,
+    label: cleanVer,
   };
 }
 const APP_VERSION_INFO = loadAppVersionInfo();
@@ -109,8 +103,7 @@ handoverManager.setAutomationHooks({
 handoverManager.syncRosterToStatus();
 broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
 setInterval(() => {
-  try { handoverManager.syncRosterToStatus();
-broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO }); } catch (_) {}
+  try { handoverManager.syncRosterToStatus(); } catch (_) {}
 }, 60 * 1000).unref();
 
 function sendJson(res, statusCode, data) {
@@ -597,7 +590,6 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && pathname === '/api/status') {
       const user = getAuthenticatedUser(req);
       const rosterSnapshot = handoverManager.syncRosterToStatus();
-broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
       return sendJson(res, 200, {
         status: broadcaster.getStatus(),
         activeSession: handoverManager.getActiveSession(),
@@ -957,7 +949,6 @@ broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
 
       db.logAudit(user.id, 'SHIFT_UPDATED', `Updated shift for day ${dayOfWeek} (${startTime}-${endTime}) to user #${userId || 'none'}`);
       handoverManager.syncRosterToStatus();
-broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
       return sendJson(res, 200, { success: true, shifts: db.listShifts() });
     }
 
@@ -984,7 +975,6 @@ broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
 
       db.logAudit(user.id, 'SHIFTS_BATCH_UPDATED', `Batch assigned ${assignments.length} shift slots`);
       handoverManager.syncRosterToStatus();
-broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
       return sendJson(res, 200, { success: true, shifts: db.listShifts() });
     }
 
@@ -1030,7 +1020,6 @@ broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
         db.clearRosterOverride(shiftDate, slotDef.startTime);
         db.logAudit(user.id, 'ROSTER_REVERTED', `Reverted shift ${shiftDate} (${slotDef.label}) to weekly template`);
         handoverManager.syncRosterToStatus();
-broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
         return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(shiftDate) });
       }
 
@@ -1068,7 +1057,6 @@ broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
           `Updated weekly template day ${effectiveDow} (${slotDef.label}) to ${assignedUser ? assignedUser.name : 'Unassigned'}`
         );
         handoverManager.syncRosterToStatus();
-broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
         return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(isValidIsoDate(shiftDate) ? shiftDate : null) });
       }
 
@@ -1092,7 +1080,6 @@ broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
         `Assigned ${assignedUser ? assignedUser.name : 'Unassigned'} for ${shiftDate} (${slotDef.label})${cleanReason ? ` — Reason: ${cleanReason}` : ''}`
       );
       handoverManager.syncRosterToStatus();
-broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
       return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(shiftDate) });
     }
 
@@ -1157,7 +1144,6 @@ broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
       const targetMonday = isValidIsoDate(weekStart) ? getMondayOfIsoDate(weekStart) : null;
       db.logAudit(user.id, 'ROSTER_BATCH_UPDATED', `Updated ${mapped.length} roster slots (${scope}${targetMonday ? ` for week ${targetMonday}` : ''})`);
       handoverManager.syncRosterToStatus();
-broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
       return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(targetMonday) });
     }
 
@@ -1417,7 +1403,6 @@ broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
       return sendJson(res, 200, {
         status: 'healthy',
         version: APP_VERSION_INFO.version,
-        patchNumber: APP_VERSION_INFO.patchNumber,
         versionLabel: APP_VERSION_INFO.label,
         timestamp: new Date().toISOString(),
       });

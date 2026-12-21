@@ -2751,21 +2751,23 @@ test('self-claimed handover without request records HANDOVER_NOT_GIVEN and HANDO
   }
 });
 
-test('release version v1.1 (Patch #1) exposed by API and Settings top-right badge + Admin 5s auto-refresh toggle works', async () => {
+test('release version v1.2 exposed by API, left-rail Info popup for all users, and Admin Dashboard-only 5s auto-refresh pill', async () => {
   const { chromium } = require('playwright');
   const pkg = require('../package.json');
-  assert.equal(pkg.releaseVersion, '1.1');
-  assert.equal(pkg.patchNumber, 1);
+  assert.equal(pkg.releaseVersion, '1.2');
+  assert.equal(pkg.version, '1.2.0');
+  assert.equal(pkg.patchNumber, undefined);
+  assert.equal(fs.existsSync(path.join(__dirname, '..', 'PATCH')), false);
 
   const healthRes = await simulateRequest('/api/health');
   assert.equal(healthRes.status, 200);
-  assert.equal(healthRes.body.version, '1.1');
-  assert.equal(healthRes.body.patchNumber, 1);
-  assert.equal(healthRes.body.versionLabel, 'v1.1 (Patch #1)');
+  assert.equal(healthRes.body.version, '1.2');
+  assert.equal(healthRes.body.patchNumber, undefined);
+  assert.equal(healthRes.body.versionLabel, 'v1.2');
 
   const statusRes = await simulateRequest('/api/status');
   assert.equal(statusRes.status, 200);
-  assert.equal(statusRes.body.versionInfo?.label, 'v1.1 (Patch #1)');
+  assert.equal(statusRes.body.versionInfo?.label, 'v1.2');
 
   const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'));
   const styleCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'));
@@ -2780,11 +2782,11 @@ test('release version v1.1 (Patch #1) exposed by API and Settings top-right badg
       if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
       if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
       if (u.includes('/api/auth/me')) {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 1, username: 'admin', name: 'Admin', role: 'ADMIN', totpEnabled: true }, versionInfo: { version: '1.1', patchNumber: 1, label: 'v1.1 (Patch #1)' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 1, username: 'admin', name: 'Admin', role: 'ADMIN', totpEnabled: true }, versionInfo: { version: '1.2', label: 'v1.2' } }) });
       }
       if (u.includes('/api/status')) {
         dashStatusHits += 1;
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.1', patchNumber: 1, label: 'v1.1 (Patch #1)' } }, versionInfo: { version: '1.1', patchNumber: 1, label: 'v1.1 (Patch #1)' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.2', label: 'v1.2' } }, versionInfo: { version: '1.2', label: 'v1.2' } }) });
       }
       if (u.includes('/api/users')) {
         return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ users: [] }) });
@@ -2804,24 +2806,63 @@ test('release version v1.1 (Patch #1) exposed by API and Settings top-right badg
     await page.addInitScript(() => localStorage.setItem('incident_auth_token', 'fake-admin'));
     await page.goto('http://watchdesk.test/', { waitUntil: 'networkidle' });
 
-    // Confirm Settings top-right version badge shows v1.1 (Patch #1)
-    await page.click('[data-tab="settingsTab"]');
-    const badgeVisible = await page.isVisible('#settingsVersionBadge');
-    const badgeText = await page.textContent('#settingsVersionBadge');
-    assert.equal(badgeVisible, true);
-    assert.equal(badgeText.trim(), 'v1.1 (Patch #1)');
+    // Confirm old Settings version badge is removed and Info button sits above Settings on left rail
+    assert.equal(await page.locator('#settingsVersionBadge').count(), 0);
+    const railOrderOk = await page.evaluate(() => {
+      const infoBtn = document.getElementById('appInfoBtn');
+      const settingsBtn = document.querySelector('.rail-bottom [data-tab="settingsTab"]');
+      return Boolean(infoBtn && settingsBtn && infoBtn.nextElementSibling === settingsBtn);
+    });
+    assert.equal(railOrderOk, true);
 
-    // Return to Admin Dashboard and test Pause/Resume auto-refresh toggle
-    await page.click('[data-tab="adminDashboardTab"]');
-    const refreshStatus = await page.textContent('#adminDashboardTab .admin-refresh-status');
-    assert.match(refreshStatus, /Auto-refresh: 5s/i);
-    await page.click('#adminDashboardTab .admin-refresh-toggle-btn');
-    const pausedStatus = await page.textContent('#adminDashboardTab .admin-refresh-status');
-    assert.match(pausedStatus, /Paused/i);
-    await page.click('#adminDashboardTab .admin-refresh-toggle-btn');
-    const resumedStatus = await page.textContent('#adminDashboardTab .admin-refresh-status');
-    assert.match(resumedStatus, /Auto-refresh: 5s/i);
-    assert.ok(dashStatusHits >= 2);
+    // Click Info button -> popup displays Watch Desk and v1.2
+    await page.click('#appInfoBtn');
+    assert.equal(await page.isVisible('#appInfoModal'), true);
+    assert.equal((await page.textContent('#appInfoName')).trim(), 'Watch Desk');
+    assert.equal((await page.textContent('#appInfoVersion')).trim(), 'v1.2');
+    await page.click('#appInfoModal .closeModalBtn');
+    assert.equal(await page.isVisible('#appInfoModal'), false);
+
+    // Confirm Admin Dashboard auto-refresh pill matches "Updated HH:MM:SS (Asia/Calcutta) | Next in 0:0X" with no Pause button
+    const pillText = (await page.textContent('#adminRefreshPill')).replace(/\s+/g, ' ').trim();
+    assert.match(pillText, /^Updated \d{2}:\d{2}:\d{2} \(Asia\/Calcutta\) Next in 0:0[0-5]$/);
+    assert.equal(await page.locator('.admin-refresh-toggle-btn').count(), 0);
+    assert.equal(await page.locator('#settingsViewUsers .admin-refresh-pill').count(), 0);
+    assert.equal(await page.locator('#settingsViewAudits .admin-refresh-pill').count(), 0);
+
+    // Verify 5s auto-refresh actually triggers another refresh cycle on Admin Dashboard
+    const hitsBefore = dashStatusHits;
+    await page.waitForTimeout(5400);
+    assert.ok(dashStatusHits > hitsBefore, 'Admin Dashboard should auto-refresh after 5 seconds');
+
+    // Also confirm Info button is visible and works for Duty Engineers
+    const engPage = await browser.newPage();
+    await engPage.route('**/*', async (route) => {
+      const u = route.request().url();
+      if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
+      if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
+      if (u.includes('/api/auth/me')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 2, username: 'eng1', name: 'Eng 1', role: 'DUTY_ENGINEER', totpEnabled: true, microsoftConnected: true, alarmVolumePercent: 45 }, versionInfo: { version: '1.2', label: 'v1.2' } }) });
+      }
+      if (u.includes('/api/status')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.2', label: 'v1.2' } }, versionInfo: { version: '1.2', label: 'v1.2' } }) });
+      }
+      if (u.includes('/api/stream')) {
+        return route.fulfill({ status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: ': ok\n\n' });
+      }
+      if (u.includes('/api/')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ users: [], settings: { clients: [] }, roster: { days: [], slots: [] } }) });
+      }
+      return route.fulfill({ status: 200, contentType: 'text/html', body: indexHtml });
+    });
+    await engPage.addInitScript(() => localStorage.setItem('incident_auth_token', 'fake-eng'));
+    await engPage.goto('http://watchdesk.test/', { waitUntil: 'networkidle' });
+    assert.equal(await engPage.isVisible('#appInfoBtn'), true);
+    await engPage.click('#appInfoBtn');
+    assert.equal(await engPage.isVisible('#appInfoModal'), true);
+    assert.equal((await engPage.textContent('#appInfoName')).trim(), 'Watch Desk');
+    assert.equal((await engPage.textContent('#appInfoVersion')).trim(), 'v1.2');
+    await engPage.close();
   } finally {
     await browser.close();
   }
