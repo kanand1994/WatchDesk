@@ -30,6 +30,28 @@ if [[ -f "${SOURCE_DIR}/integrity.sha256" ]]; then
   (cd "${SOURCE_DIR}" && sha256sum -c integrity.sha256 --quiet)
 fi
 
+get_version_from_dir() {
+  local dir="$1"
+  local ver=""
+  if [[ -f "${dir}/VERSION" ]]; then
+    ver="$(tr -d '[:space:]' < "${dir}/VERSION")"
+  elif [[ -f "${dir}/package.json" ]] && command -v node >/dev/null 2>&1; then
+    ver="$(node -p "const p=require(process.argv[1]); p.releaseVersion || p.version || ''" "${dir}/package.json" 2>/dev/null || true)"
+  fi
+  ver="${ver#v}"
+  echo "${ver:-unknown}"
+}
+
+CURRENT_VER="$(get_version_from_dir "${INSTALL_DIR}")"
+NEW_VER="$(get_version_from_dir "${SOURCE_DIR}")"
+
+echo "Current version on server is v${CURRENT_VER}."
+read -r -p "Do you want to update it to v${NEW_VER}? [yes/No]: " CONFIRM || CONFIRM=""
+if [[ ! "${CONFIRM}" =~ ^[Yy][Ee][Ss]$ ]]; then
+  echo "Update cancelled. Watch Desk remains on v${CURRENT_VER}."
+  exit 0
+fi
+
 BACKUP_DIR="/opt/${APP_NAME}-backup/$(date '+%Y%m%d-%H%M%S')"
 echo "Backing up data, .env, and Nginx config to ${BACKUP_DIR}..."
 mkdir -p "${BACKUP_DIR}"

@@ -28,7 +28,7 @@ const ROOT_DIR = path.join(__dirname, '..', '..');
 function loadAppVersionInfo() {
   let pkg = {};
   try { pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8')); } catch (_) {}
-  let version = String(pkg.releaseVersion || pkg.version || '1.2').trim();
+  let version = String(pkg.releaseVersion || pkg.version || '1.3').trim();
   try {
     const vFile = fs.readFileSync(path.join(ROOT_DIR, 'VERSION'), 'utf8').trim();
     if (vFile) version = vFile;

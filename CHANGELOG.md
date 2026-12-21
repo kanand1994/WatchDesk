@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.3
+
+### Changed
+- **Update Confirmation Prompt**: `patch.sh` now displays the currently installed server version and requires typing `yes` (defaulting to `No`) to confirm updating to the new release version before making any changes.
+
 ## v1.2
 
 ### Changed

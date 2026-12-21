@@ -2751,23 +2751,23 @@ test('self-claimed handover without request records HANDOVER_NOT_GIVEN and HANDO
   }
 });
 
-test('release version v1.2 exposed by API, left-rail Info popup for all users, and Admin Dashboard-only 5s auto-refresh pill', async () => {
+test('release version v1.3 exposed by API, left-rail Info popup for all users, and Admin Dashboard-only 5s auto-refresh pill', async () => {
   const { chromium } = require('playwright');
   const pkg = require('../package.json');
-  assert.equal(pkg.releaseVersion, '1.2');
-  assert.equal(pkg.version, '1.2.0');
+  assert.equal(pkg.releaseVersion, '1.3');
+  assert.equal(pkg.version, '1.3.0');
   assert.equal(pkg.patchNumber, undefined);
   assert.equal(fs.existsSync(path.join(__dirname, '..', 'PATCH')), false);
 
   const healthRes = await simulateRequest('/api/health');
   assert.equal(healthRes.status, 200);
-  assert.equal(healthRes.body.version, '1.2');
+  assert.equal(healthRes.body.version, '1.3');
   assert.equal(healthRes.body.patchNumber, undefined);
-  assert.equal(healthRes.body.versionLabel, 'v1.2');
+  assert.equal(healthRes.body.versionLabel, 'v1.3');
 
   const statusRes = await simulateRequest('/api/status');
   assert.equal(statusRes.status, 200);
-  assert.equal(statusRes.body.versionInfo?.label, 'v1.2');
+  assert.equal(statusRes.body.versionInfo?.label, 'v1.3');
 
   const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'));
   const styleCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'));
@@ -2782,11 +2782,11 @@ test('release version v1.2 exposed by API, left-rail Info popup for all users, a
       if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
       if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
       if (u.includes('/api/auth/me')) {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 1, username: 'admin', name: 'Admin', role: 'ADMIN', totpEnabled: true }, versionInfo: { version: '1.2', label: 'v1.2' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 1, username: 'admin', name: 'Admin', role: 'ADMIN', totpEnabled: true }, versionInfo: { version: '1.3', label: 'v1.3' } }) });
       }
       if (u.includes('/api/status')) {
         dashStatusHits += 1;
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.2', label: 'v1.2' } }, versionInfo: { version: '1.2', label: 'v1.2' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.3', label: 'v1.3' } }, versionInfo: { version: '1.3', label: 'v1.3' } }) });
       }
       if (u.includes('/api/users')) {
         return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ users: [] }) });
@@ -2815,11 +2815,11 @@ test('release version v1.2 exposed by API, left-rail Info popup for all users, a
     });
     assert.equal(railOrderOk, true);
 
-    // Click Info button -> popup displays Watch Desk and v1.2
+    // Click Info button -> popup displays Watch Desk and v1.3
     await page.click('#appInfoBtn');
     assert.equal(await page.isVisible('#appInfoModal'), true);
     assert.equal((await page.textContent('#appInfoName')).trim(), 'Watch Desk');
-    assert.equal((await page.textContent('#appInfoVersion')).trim(), 'v1.2');
+    assert.equal((await page.textContent('#appInfoVersion')).trim(), 'v1.3');
     await page.click('#appInfoModal .closeModalBtn');
     assert.equal(await page.isVisible('#appInfoModal'), false);
 
@@ -2842,10 +2842,10 @@ test('release version v1.2 exposed by API, left-rail Info popup for all users, a
       if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
       if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
       if (u.includes('/api/auth/me')) {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 2, username: 'eng1', name: 'Eng 1', role: 'DUTY_ENGINEER', totpEnabled: true, microsoftConnected: true, alarmVolumePercent: 45 }, versionInfo: { version: '1.2', label: 'v1.2' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 2, username: 'eng1', name: 'Eng 1', role: 'DUTY_ENGINEER', totpEnabled: true, microsoftConnected: true, alarmVolumePercent: 45 }, versionInfo: { version: '1.3', label: 'v1.3' } }) });
       }
       if (u.includes('/api/status')) {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.2', label: 'v1.2' } }, versionInfo: { version: '1.2', label: 'v1.2' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.3', label: 'v1.3' } }, versionInfo: { version: '1.3', label: 'v1.3' } }) });
       }
       if (u.includes('/api/stream')) {
         return route.fulfill({ status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: ': ok\n\n' });
@@ -2861,7 +2861,7 @@ test('release version v1.2 exposed by API, left-rail Info popup for all users, a
     await engPage.click('#appInfoBtn');
     assert.equal(await engPage.isVisible('#appInfoModal'), true);
     assert.equal((await engPage.textContent('#appInfoName')).trim(), 'Watch Desk');
-    assert.equal((await engPage.textContent('#appInfoVersion')).trim(), 'v1.2');
+    assert.equal((await engPage.textContent('#appInfoVersion')).trim(), 'v1.3');
     await engPage.close();
   } finally {
     await browser.close();
