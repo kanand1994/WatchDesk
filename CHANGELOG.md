@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.4
+
+### Changed
+- **Portal Incident Completion State (`ACTION_COMPLETE`)**: Updated portal incident lifecycle tracking to complete and trigger the distinct completion chime once when an incident's `Incident State` becomes `ACTION_COMPLETE` (while still treating `RESOLVED` as finished and ringing once only if an incident skipped `ACTION_COMPLETE`), then returning monitoring to normal without re-ringing.
+- **Soft 5-Minute Reminder Buzzer**: Kept the full emergency siren and Grafana OnCall alert on initial portal incident detection, while switching subsequent 5-minute reminder checks for already-open incidents to a lighter, softer Web Audio reminder tone with an amber reminder banner until acknowledged or `ACTION_COMPLETE`.
+
 ## v1.3
 
 ### Changed

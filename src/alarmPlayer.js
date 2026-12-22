@@ -49,8 +49,14 @@ process.on('exit', () => { if (active) stopAlarm(); });
 function getSpeechMessagesForReason(reason = '', alarmType = 'incident') {
   if (alarmType === 'resolved') {
     return [
-      'NOTIFICATION! PORTAL INCIDENT RESOLVED! ACKNOWLEDGE ON DASHBOARD!',
-      'UPDATE! SECURITY INCIDENT STATE IS NOW RESOLVED!',
+      'NOTIFICATION! PORTAL INCIDENT ACTION COMPLETE! ACKNOWLEDGE ON DASHBOARD!',
+      'UPDATE! SECURITY INCIDENT STATE IS NOW ACTION COMPLETE!',
+    ];
+  }
+  if (alarmType === 'reminder') {
+    return [
+      'REMINDER! ONGOING PORTAL INCIDENT PENDING ACTION COMPLETE!',
+      'REMINDER! CHECK THE ONGOING PORTAL INCIDENT!',
     ];
   }
 
@@ -119,7 +125,9 @@ async function playLaptopAlarm(reason = '', options = {}) {
   const current = ++generation;
   fs.writeFileSync(controlFile, '', { mode: 0o600 });
   active = true;
-  const alarmVolume = resolveDutyEngineerVolume(options);
+  const isReminder = options.alarmType === 'reminder';
+  const baseVolume = resolveDutyEngineerVolume(options);
+  const alarmVolume = isReminder ? Math.max(15, Math.round(baseVolume * 0.35)) : baseVolume;
   try { audio.setVolume(alarmVolume); } catch (error) { logger.error('Volume control failed: ' + error.message); }
   const messages = getSpeechMessagesForReason(reason, options.alarmType);
   let nextMessage = 0;
@@ -135,12 +143,16 @@ async function playLaptopAlarm(reason = '', options = {}) {
         logger.error('Audio process stopped unexpectedly: ' + code);
         return;
       }
-      if (speech) speechTimer = setTimeout(() => launch(true), 15000);
-      else launch(false);
+      if (speech) speechTimer = setTimeout(() => launch(true), isReminder ? 30000 : 15000);
+      else if (!isReminder) launch(false);
     });
   }
-  for (let i = 0; i < 3; i++) launch(false);
-  launch(true);
+  if (isReminder) {
+    launch(true);
+  } else {
+    for (let i = 0; i < 3; i++) launch(false);
+    launch(true);
+  }
   controlTimer = setInterval(() => {
     if (!fs.existsSync(controlFile)) stopAlarm();
   }, 200);

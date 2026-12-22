@@ -1005,7 +1005,7 @@ class AutomationDb {
     ).run(cleanEmail, cleanId);
   }
 
-  markPortalIncidentResolved({ portalEmail, eventId, name = '', state = 'RESOLVED', createdMs = null, recentMs = null, nowIso = new Date().toISOString(), resolvedAlerted = false }) {
+  markPortalIncidentResolved({ portalEmail, eventId, name = '', state = 'ACTION_COMPLETE', createdMs = null, recentMs = null, nowIso = new Date().toISOString(), resolvedAlerted = false }) {
     const cleanEmail = normalizeEmail(portalEmail);
     const cleanId = String(eventId || '').trim();
     if (!cleanEmail || !cleanId) return;
@@ -1021,7 +1021,7 @@ class AutomationDb {
         resolved_at = COALESCE(portal_incidents.resolved_at, excluded.resolved_at),
         resolved_alerted = MAX(portal_incidents.resolved_alerted, excluded.resolved_alerted),
         missing_scans = 0
-    `).run(cleanEmail, cleanId, String(name || ''), String(state || 'RESOLVED'), createdMs || null, recentMs || null, nowIso, nowIso, nowIso, alertedInt);
+    `).run(cleanEmail, cleanId, String(name || ''), String(state || 'ACTION_COMPLETE'), createdMs || null, recentMs || null, nowIso, nowIso, nowIso, alertedInt);
   }
 
   markPortalIncidentsResolvedAlerted(portalEmail, eventIds = []) {

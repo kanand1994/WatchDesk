@@ -13,8 +13,9 @@ const broadcaster = require('./broadcaster');
 const { getSettings, getClientById, normalizeClientSelection } = require('../config');
 const { getDb, getIstDateString } = require('../db/database');
 
-function isResolvedPortalState(state) {
-  return String(state || '').trim().toUpperCase() === 'RESOLVED';
+function isCompletedPortalState(state) {
+  const normalized = String(state || '').trim().toUpperCase();
+  return normalized === 'ACTION_COMPLETE' || normalized === 'RESOLVED';
 }
 
 function getDefaultEmailInterval() {
@@ -244,7 +245,9 @@ class AutomationWorker {
   async triggerAlarm(reason, options = {}) {
     if (this.abortController?.signal?.aborted) return;
     this.state.alarmCount += 1;
-    const alarmType = options.alarmType === 'resolved' ? 'resolved' : 'incident';
+    const alarmType = options.alarmType === 'resolved'
+      ? 'resolved'
+      : (options.alarmType === 'reminder' ? 'reminder' : 'incident');
     const broadcastSeq = typeof broadcaster.getStatus === 'function' ? (broadcaster.getStatus().alarmSequence || 0) : 0;
     const nextSeq = Math.max(this.state.alarmSequence || 0, broadcastSeq) + 1;
     this.state.alarmSequence = nextSeq;
@@ -432,19 +435,40 @@ class AutomationWorker {
 
   /**
    * Reconciles portal scan results against persistent `portal_incidents` tracking:
-   * - Rings incident buzzer on initial detection AND repeats every 5-min check until RESOLVED
-   * - Fires Grafana Cloud OnCall phone alert ONCE per incident (on initial detection only)
-   * - Rings a distinct Resolved buzzer strictly ONCE when an Event ID is RESOLVED
+   * - Rings normal emergency buzzer + Grafana OnCall ONCE on initial detection
+   * - Repeats a light soft reminder buzzer every 5-min check while not ACTION_COMPLETE/RESOLVED
+   * - Rings a distinct completion chime strictly ONCE when an Event ID reaches ACTION_COMPLETE (or RESOLVED if skipped)
    */
   async processPortalScanResults(scanResults = [], nowMs = Date.now()) {
     const db = this._getDb();
     const nowIso = new Date(nowMs).toISOString();
     const failedPortals = [];
-    const activeIncidentAlerts = [];
+    const newIncidentAlerts = [];
+    const repeatIncidentAlerts = [];
     const resolvedAlerts = [];
     const resolvedToMarkAlerted = new Map(); // portalEmail -> string[]
     const phoneTriggers = []; // { portalEmail, eventId }
     let needsPhoneAlert = false;
+
+    const recordOpenIncident = (portalEmail, item, existing, summary) => {
+      db.upsertActivePortalIncident({
+        portalEmail,
+        eventId: item.id || item.event_id,
+        name: item.name || item.incident_name,
+        state: item.state,
+        createdMs: item.createdMs,
+        recentMs: item.recentMs,
+        nowIso,
+      });
+      const wasAlerted = Boolean(existing && !existing.resolved_at && existing.oncall_alerted);
+      if (wasAlerted) {
+        repeatIncidentAlerts.push(summary);
+      } else {
+        newIncidentAlerts.push(summary);
+        phoneTriggers.push({ portalEmail, eventId: item.id || item.event_id });
+        needsPhoneAlert = true;
+      }
+    };
 
     for (const item of scanResults) {
       if (!item.ok) {
@@ -470,7 +494,7 @@ class AutomationWorker {
           const alertKey = `${portalEmail}|${inc.id}|${Math.floor(occTs / 60000)}`;
           if (!this.alertedPortalEvents.has(alertKey)) {
             this.alertedPortalEvents.add(alertKey);
-            activeIncidentAlerts.push(`[${portalEmail}] ${inc.summary}`);
+            newIncidentAlerts.push(`[${portalEmail}] ${inc.summary}`);
             needsPhoneAlert = true;
           }
           continue;
@@ -480,68 +504,14 @@ class AutomationWorker {
         if (!eventId) continue;
         handledIds.add(eventId);
 
-        const resolvedNow = isResolvedPortalState(inc.state);
+        const completedNow = isCompletedPortalState(inc.state);
         const existing = db.getPortalIncident(portalEmail, eventId);
         const createdMs = inc.createdMs || inc.epochMs || nowMs;
         const recentMs = inc.recentMs || inc.epochMs || nowMs;
+        const normInc = { ...inc, id: eventId, createdMs, recentMs };
 
-        if (!existing) {
-          if (resolvedNow) {
-            db.markPortalIncidentResolved({
-              portalEmail,
-              eventId,
-              name: inc.name,
-              state: inc.state,
-              createdMs,
-              recentMs,
-              nowIso,
-              resolvedAlerted: false,
-            });
-          } else {
-            db.upsertActivePortalIncident({
-              portalEmail,
-              eventId,
-              name: inc.name,
-              state: inc.state,
-              createdMs,
-              recentMs,
-              nowIso,
-            });
-            activeIncidentAlerts.push(`[${portalEmail}] ${inc.summary}`);
-            phoneTriggers.push({ portalEmail, eventId });
-            needsPhoneAlert = true;
-          }
-        } else if (!existing.resolved_at) {
-          if (resolvedNow) {
-            db.markPortalIncidentResolved({
-              portalEmail,
-              eventId,
-              name: inc.name,
-              state: inc.state,
-              createdMs,
-              recentMs,
-              nowIso,
-              resolvedAlerted: false,
-            });
-          } else {
-            db.upsertActivePortalIncident({
-              portalEmail,
-              eventId,
-              name: inc.name,
-              state: inc.state,
-              createdMs,
-              recentMs,
-              nowIso,
-            });
-            activeIncidentAlerts.push(`[${portalEmail}] ${inc.summary}`);
-            if (!existing.oncall_alerted) {
-              phoneTriggers.push({ portalEmail, eventId });
-              needsPhoneAlert = true;
-            }
-          }
-        } else if (!resolvedNow) {
-          // Incident reverted from RESOLVED back to active
-          db.upsertActivePortalIncident({
+        if (completedNow) {
+          db.markPortalIncidentResolved({
             portalEmail,
             eventId,
             name: inc.name,
@@ -549,12 +519,10 @@ class AutomationWorker {
             createdMs,
             recentMs,
             nowIso,
+            resolvedAlerted: Boolean(existing?.resolved_alerted),
           });
-          activeIncidentAlerts.push(`[${portalEmail}] ${inc.summary}`);
-          if (!existing.oncall_alerted) {
-            phoneTriggers.push({ portalEmail, eventId });
-            needsPhoneAlert = true;
-          }
+        } else {
+          recordOpenIncident(portalEmail, normInc, existing, `[${portalEmail}] ${inc.summary}`);
         }
       }
 
@@ -564,7 +532,7 @@ class AutomationWorker {
         if (handledIds.has(row.event_id)) continue;
         const tableRow = allById.get(row.event_id);
         if (tableRow) {
-          if (isResolvedPortalState(tableRow.state)) {
+          if (isCompletedPortalState(tableRow.state)) {
             db.markPortalIncidentResolved({
               portalEmail,
               eventId: row.event_id,
@@ -576,51 +544,53 @@ class AutomationWorker {
               resolvedAlerted: false,
             });
           } else {
-            db.upsertActivePortalIncident({
+            const summary = `[${portalEmail}] ${tableRow.summary || `${row.incident_name || 'Incident'} (${row.event_id}) [${tableRow.state || 'OPEN'}]`}`;
+            recordOpenIncident(
               portalEmail,
-              eventId: row.event_id,
-              name: tableRow.name,
-              state: tableRow.state,
-              createdMs: tableRow.createdMs,
-              recentMs: tableRow.recentMs,
-              nowIso,
-            });
-            activeIncidentAlerts.push(
-              `[${portalEmail}] ${tableRow.summary || `${row.incident_name || 'Incident'} (${row.event_id}) [${tableRow.state || 'OPEN'}]`}`
+              {
+                id: row.event_id,
+                name: tableRow.name,
+                state: tableRow.state,
+                createdMs: tableRow.createdMs,
+                recentMs: tableRow.recentMs,
+              },
+              row,
+              summary
             );
-            if (!row.oncall_alerted) {
-              phoneTriggers.push({ portalEmail, eventId: row.event_id });
-              needsPhoneAlert = true;
-            }
           }
         } else {
           db.recordPortalIncidentMissingScan(portalEmail, row.event_id, { nowIso, staleAfterScans: 2 });
         }
       }
 
-      // 3. Collect any resolved Event IDs awaiting their single resolved notification
+      // 3. Collect any completed Event IDs awaiting their single completion notification
       const pendingResolved = db.getPendingResolvedPortalIncidents(portalEmail, 30 * 60 * 1000, nowMs);
       for (const r of pendingResolved) {
         if (!resolvedToMarkAlerted.has(portalEmail)) {
           resolvedToMarkAlerted.set(portalEmail, []);
         }
         resolvedToMarkAlerted.get(portalEmail).push(r.event_id);
-        resolvedAlerts.push(`[${portalEmail}] ${r.incident_name || 'Incident'} (${r.event_id}) — RESOLVED`);
+        resolvedAlerts.push(`[${portalEmail}] ${r.incident_name || 'Incident'} (${r.event_id}) — ${r.state || 'ACTION_COMPLETE'}`);
       }
     }
 
     this._syncActivePortalIncidentsToBroadcaster();
 
+    const activeIncidentAlerts = [...newIncidentAlerts, ...repeatIncidentAlerts];
     if (activeIncidentAlerts.length > 0) {
       const incidentList = activeIncidentAlerts.slice(0, 4).join(' | ');
       const resolvedSuffix = resolvedAlerts.length > 0
-        ? ` | Recently resolved: ${resolvedAlerts.slice(0, 2).join(', ')}`
+        ? ` | Recently completed: ${resolvedAlerts.slice(0, 2).join(', ')}`
         : '';
       for (const pt of phoneTriggers) {
         db.markPortalIncidentOncallAlerted(pt.portalEmail, pt.eventId);
       }
-      await this.triggerAlarm(`INCIDENT FOUND ON PORTAL! Details: ${incidentList}${resolvedSuffix}`, {
-        alarmType: 'incident',
+      const hasNewIncident = newIncidentAlerts.length > 0;
+      const prefix = hasNewIncident
+        ? 'INCIDENT FOUND ON PORTAL!'
+        : 'ONGOING PORTAL INCIDENT REMINDER (Pending ACTION_COMPLETE):';
+      await this.triggerAlarm(`${prefix} Details: ${incidentList}${resolvedSuffix}`, {
+        alarmType: hasNewIncident ? 'incident' : 'reminder',
         skipPhoneAlert: !needsPhoneAlert,
       });
     } else if (resolvedAlerts.length > 0) {
@@ -629,7 +599,7 @@ class AutomationWorker {
         db.markPortalIncidentsResolvedAlerted(portalEmail, eventIds);
       }
       const resolvedList = resolvedAlerts.slice(0, 4).join(' | ');
-      await this.triggerAlarm(`INCIDENT RESOLVED ON PORTAL: ${resolvedList}`, {
+      await this.triggerAlarm(`INCIDENT ACTION COMPLETE ON PORTAL: ${resolvedList}`, {
         alarmType: 'resolved',
         skipPhoneAlert: true,
       });

@@ -105,6 +105,35 @@ test('retrigger and external cancellation terminate owned playback and speech', 
   } finally { stopAlarm(); Object.assign(audio, original); }
 });
 
+test('reminder and resolved alarm types use gentle volume/speech without overlapping siren', async () => {
+  const { EventEmitter } = require('node:events');
+  const audio = require('../src/desktopAudio');
+  const { playLaptopAlarm, stopAlarm } = require('../src/alarmPlayer');
+  const original = { ...audio };
+  const playedMessages = [];
+  const volumes = [];
+  try {
+    audio.setVolume = (v) => volumes.push(v);
+    audio.play = (msg) => {
+      playedMessages.push(msg);
+      const child = new EventEmitter();
+      child.kill = () => { child.killed = true; child.emit('close', null); };
+      return child;
+    };
+    await playLaptopAlarm('portal', { alarmType: 'reminder', volumePercent: 60 });
+    assert.deepEqual(volumes, [21]);
+    assert.equal(playedMessages.length, 1);
+    assert.match(playedMessages[0], /REMINDER.*ACTION COMPLETE/i);
+
+    playedMessages.length = 0;
+    await playLaptopAlarm('portal', { alarmType: 'resolved', volumePercent: 60 });
+    assert.deepEqual(volumes, [21, 60]);
+    const resolvedSpeech = playedMessages.filter(Boolean);
+    assert.equal(resolvedSpeech.length, 1);
+    assert.match(resolvedSpeech[0], /ACTION COMPLETE/i);
+  } finally { stopAlarm(); Object.assign(audio, original); }
+});
+
 test('personal Teams (You) matching, per-email hourly formats, and portal Event ID + timeline deduplication', () => {
   assert.equal(isPersonalChatName('Kushagra Jaiswal (CTR) (You)'), true);
   assert.equal(isPersonalChatName('Alex Rivera (You)'), true);

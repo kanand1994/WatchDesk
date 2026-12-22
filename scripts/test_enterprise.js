@@ -2381,7 +2381,7 @@ test('Teams message delivery verification catches stuck/failed messages and succ
   );
 });
 
-test('portal unresolved Event ID repeats alarm every 5m without duplicate OnCall, chimes once on RESOLVED, and never repeats', async () => {
+test('portal unresolved Event ID repeats reminder every 5m without duplicate OnCall, chimes once on ACTION_COMPLETE (or RESOLVED fallback), and never repeats', async () => {
   const { parsePortalIncidents } = require('../src/portalChecker');
   const { AutomationWorker } = require('../src/server/automationWorker');
   const { AutomationDb } = require('../src/db/database');
@@ -2416,7 +2416,7 @@ test('portal unresolved Event ID repeats alarm every 5m without duplicate OnCall
     assert.equal(parsedOld.allTableIncidents[0].id, 'bc229e25-eaef-4377-81e9-29889db17b45');
     assert.equal(parsedOld.allTableIncidents[0].state, 'ACTIVE');
 
-    // 2. End-to-end AutomationWorker state machine across 5-minute checks + handover + resolution
+    // 2. End-to-end AutomationWorker state machine across 5-minute checks + handover + ACTION_COMPLETE -> RESOLVED
     const createWorker = () => {
       const w = new AutomationWorker();
       w.dbOverride = testDb;
@@ -2430,9 +2430,12 @@ test('portal unresolved Event ID repeats alarm every 5m without duplicate OnCall
       w.triggerAlarm = async (reason, options = {}) => {
         w.recordedCalls.push({ reason, options });
         const nextSeq = (broadcaster.getStatus().alarmSequence || 0) + 1;
+        const alarmType = options.alarmType === 'resolved'
+          ? 'resolved'
+          : (options.alarmType === 'reminder' ? 'reminder' : 'incident');
         broadcaster.updateStatus({
           alarmActive: true,
-          alarmType: options.alarmType === 'resolved' ? 'resolved' : 'incident',
+          alarmType,
           alarmSequence: nextSeq,
           alarmReason: reason,
         });
@@ -2444,7 +2447,7 @@ test('portal unresolved Event ID repeats alarm every 5m without duplicate OnCall
     const ev1 = 'aaaaaaaa-1111-2222-3333-444444444444';
     const hourKey = `${new Date(baseMs).getFullYear()}-${new Date(baseMs).getMonth()}-${new Date(baseMs).getDate()}-${new Date(baseMs).getHours()}`;
 
-    // Check #1 (13:30 IST): ev1 newly detected as ACTIVE -> incident alarm WITH phone alert
+    // Check #1 (13:30 IST): ev1 newly detected as ACTIVE -> normal incident alarm WITH phone alert
     const row1Active = {
       id: ev1,
       name: 'Remote worker enumeration',
@@ -2469,36 +2472,38 @@ test('portal unresolved Event ID repeats alarm every 5m without duplicate OnCall
     const seqAfterCheck1 = broadcaster.getStatus().alarmSequence;
 
     // Check #2 (13:35 IST): ev1 aged past 5m cutoff (not in incidentItems), still IN_PROGRESS in allTableIncidents
-    // Must re-ring browser buzzer with new alarmSequence, WITHOUT firing Grafana OnCall phone alert again
+    // Must re-ring light soft reminder buzzer with new alarmSequence, WITHOUT firing Grafana OnCall phone alert again
     const row1StillOpen = { ...row1Active, state: 'IN_PROGRESS' };
     await workerA.processPortalScanResults([
       { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: false, incidentItems: [], allTableIncidents: [row1StillOpen] } },
     ], baseMs + 5 * 60000);
     assert.equal(workerA.recordedCalls.length, 2);
-    assert.equal(workerA.recordedCalls[1].options.alarmType, 'incident');
+    assert.equal(workerA.recordedCalls[1].options.alarmType, 'reminder');
     assert.equal(workerA.recordedCalls[1].options.skipPhoneAlert, true);
     assert.ok(broadcaster.getStatus().alarmSequence > seqAfterCheck1);
     assert.equal(workerA.getHourIncidentCount(hourKey, 'mt'), 1);
 
-    // Check #3 (after simulated handover / restart to workerB): ev1 becomes RESOLVED -> distinct resolved sound ONCE, no phone call
+    // Check #3 (after simulated handover / restart to workerB): ev1 becomes ACTION_COMPLETE -> distinct completion chime ONCE, no phone call
     const workerB = createWorker();
-    const row1Resolved = { ...row1Active, state: 'Resolved', recentMs: baseMs + 9 * 60000 };
+    const row1ActionComplete = { ...row1Active, state: 'ACTION_COMPLETE', recentMs: baseMs + 9 * 60000 };
     await workerB.processPortalScanResults([
-      { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: true, incidentItems: [row1Resolved], allTableIncidents: [row1Resolved] } },
+      { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: true, incidentItems: [row1ActionComplete], allTableIncidents: [row1ActionComplete] } },
     ], baseMs + 10 * 60000);
     assert.equal(workerB.recordedCalls.length, 1);
     assert.equal(workerB.recordedCalls[0].options.alarmType, 'resolved');
     assert.equal(workerB.recordedCalls[0].options.skipPhoneAlert, true);
+    assert.match(workerB.recordedCalls[0].reason, /ACTION COMPLETE/i);
     assert.equal(testDb.getPortalIncident('poc_mt@assertion.cloud', ev1).resolved_alerted, 1);
 
-    // Check #4 (13:45 IST): ev1 is still RESOLVED in table (and even inside 5m window) -> MUST NOT re-ring resolved sound
+    // Check #4 (13:45 IST): ev1 later transitions ACTION_COMPLETE -> RESOLVED in table (even inside 5m window) -> MUST NOT re-ring
+    const row1ResolvedAfterAction = { ...row1Active, state: 'RESOLVED', recentMs: baseMs + 14 * 60000 };
     await workerB.processPortalScanResults([
-      { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: true, incidentItems: [row1Resolved], allTableIncidents: [row1Resolved] } },
+      { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: true, incidentItems: [row1ResolvedAfterAction], allTableIncidents: [row1ResolvedAfterAction] } },
     ], baseMs + 15 * 60000);
     assert.equal(workerB.recordedCalls.length, 1);
     assert.equal(testDb.getUnresolvedPortalIncidents('poc_mt@assertion.cloud').length, 0);
 
-    // Check #5: New ev2 created AND already RESOLVED within first 5m check -> chimes resolved ONCE, counts as 1 incident
+    // Check #5: New ev2 created AND skipped ACTION_COMPLETE directly to RESOLVED within first 5m check -> chimes once, counts as 1 incident
     const ev2 = 'bbbbbbbb-1111-2222-3333-555555555555';
     const row2AutoResolved = {
       id: ev2,
@@ -2511,25 +2516,68 @@ test('portal unresolved Event ID repeats alarm every 5m without duplicate OnCall
       isTableRow: true,
     };
     await workerB.processPortalScanResults([
-      { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: true, incidentItems: [row2AutoResolved], allTableIncidents: [row1Resolved, row2AutoResolved] } },
+      { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: true, incidentItems: [row2AutoResolved], allTableIncidents: [row1ResolvedAfterAction, row2AutoResolved] } },
     ], baseMs + 20 * 60000);
     assert.equal(workerB.recordedCalls.length, 2);
     assert.equal(workerB.recordedCalls[1].options.alarmType, 'resolved');
     assert.equal(workerB.recordedCalls[1].options.skipPhoneAlert, true);
     assert.equal(workerB.getHourIncidentCount(hourKey, 'mt'), 2);
 
-    // Check #6: Next check after ev2 auto-resolved -> MUST NOT ring resolved sound again
+    // Check #6: Next check after ev2 auto-resolved -> MUST NOT ring completion sound again
     await workerB.processPortalScanResults([
-      { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: true, incidentItems: [row2AutoResolved], allTableIncidents: [row1Resolved, row2AutoResolved] } },
+      { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: true, incidentItems: [row2AutoResolved], allTableIncidents: [row1ResolvedAfterAction, row2AutoResolved] } },
     ], baseMs + 25 * 60000);
     assert.equal(workerB.recordedCalls.length, 2);
 
-    // Check #7: Prior-day unresolved incident flips includeYesterday=true on portal target
+    // Check #7: New ev3 detected alongside existing open ev3 -> first check normal incident buzzer,
+    // and if brand-new ev4 arrives during ev3 reminder, normal incident buzzer rings for ev4
     const ev3 = 'cccccccc-1111-2222-3333-666666666666';
+    const ev4 = 'dddddddd-1111-2222-3333-777777777777';
+    const row3Open = {
+      id: ev3,
+      name: 'Persistent anomaly',
+      state: 'OPEN',
+      createdMs: baseMs + 28 * 60000,
+      recentMs: baseMs + 28 * 60000,
+      epochMs: baseMs + 28 * 60000,
+      summary: `${ev3} | Persistent anomaly | OPEN`,
+      isTableRow: true,
+    };
+    await workerB.processPortalScanResults([
+      { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: true, incidentItems: [row3Open], allTableIncidents: [row3Open] } },
+    ], baseMs + 30 * 60000);
+    assert.equal(workerB.recordedCalls[2].options.alarmType, 'incident');
+    assert.equal(workerB.recordedCalls[2].options.skipPhoneAlert, false);
+
+    const row4New = {
+      id: ev4,
+      name: 'Second simultaneous incident',
+      state: 'OPEN',
+      createdMs: baseMs + 34 * 60000,
+      recentMs: baseMs + 34 * 60000,
+      epochMs: baseMs + 34 * 60000,
+      summary: `${ev4} | Second simultaneous incident | OPEN`,
+      isTableRow: true,
+    };
+    await workerB.processPortalScanResults([
+      { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: true, incidentItems: [row4New], allTableIncidents: [row3Open, row4New] } },
+    ], baseMs + 35 * 60000);
+    assert.equal(workerB.recordedCalls[3].options.alarmType, 'incident');
+    assert.equal(workerB.recordedCalls[3].options.skipPhoneAlert, false);
+
+    // Check #8: Next check when both ev3 and ev4 remain open -> soft reminder buzzer without phone call
+    await workerB.processPortalScanResults([
+      { portalEmail: 'poc_mt@assertion.cloud', ok: true, result: { hasIncident: false, incidentItems: [], allTableIncidents: [row3Open, row4New] } },
+    ], baseMs + 40 * 60000);
+    assert.equal(workerB.recordedCalls[4].options.alarmType, 'reminder');
+    assert.equal(workerB.recordedCalls[4].options.skipPhoneAlert, true);
+
+    // Check #9: Prior-day unresolved incident flips includeYesterday=true on portal target
+    const evYesterday = 'eeeeeeee-1111-2222-3333-888888888888';
     const oldMs = Date.now() - 26 * 3600000;
     testDb.upsertActivePortalIncident({
       portalEmail: 'poc_mt@assertion.cloud',
-      eventId: ev3,
+      eventId: evYesterday,
       name: 'Yesterday open alert',
       state: 'OPEN',
       createdMs: oldMs,
@@ -2637,14 +2685,56 @@ test('browser audio topbar arming and alarm playback activate cleanly for target
 
     const activeState = await page.evaluate(() => ({
       isAudioPlaying,
+      currentPlayingAlarmType,
       ctxState: audioCtx?.state,
       hasBufSrc: Boolean(alarmBufferSource),
       bannerVisible: !document.getElementById('alarmBanner')?.classList.contains('hidden'),
+      bannerTitle: document.getElementById('alarmBannerTitle')?.textContent,
     }));
     assert.equal(activeState.isAudioPlaying, true);
+    assert.equal(activeState.currentPlayingAlarmType, 'incident');
     assert.equal(activeState.ctxState, 'running');
     assert.equal(activeState.hasBufSrc, true);
     assert.equal(activeState.bannerVisible, true);
+    assert.equal(activeState.bannerTitle, 'EMERGENCY INCIDENT ALARM ACTIVE');
+
+    // Switch to soft 5-min reminder -> amber reminder banner and gentle loop (no loud alarm.wav buffer)
+    await page.evaluate(() => {
+      applyStatus({ state: 'RUNNING', activeEngineer: { id: 2, username: 'eng1', name: 'Eng 1' }, alarmActive: true, alarmType: 'reminder', alarmSequence: 2, alarmReason: 'ONGOING PORTAL INCIDENT REMINDER' });
+    });
+    await page.waitForTimeout(200);
+    const reminderState = await page.evaluate(() => ({
+      isAudioPlaying,
+      currentPlayingAlarmType,
+      hasBufSrc: Boolean(alarmBufferSource),
+      hasReminderClass: document.getElementById('alarmBanner')?.classList.contains('reminder-banner'),
+      bannerTitle: document.getElementById('alarmBannerTitle')?.textContent,
+      silenceText: document.getElementById('silenceAlarmBtn')?.textContent,
+    }));
+    assert.equal(reminderState.isAudioPlaying, true);
+    assert.equal(reminderState.currentPlayingAlarmType, 'reminder');
+    assert.equal(reminderState.hasBufSrc, false);
+    assert.equal(reminderState.hasReminderClass, true);
+    assert.equal(reminderState.bannerTitle, 'ONGOING PORTAL INCIDENT REMINDER');
+    assert.equal(reminderState.silenceText, 'Silence Reminder & Acknowledge');
+
+    // Switch to ACTION_COMPLETE completion chime -> green banner
+    await page.evaluate(() => {
+      applyStatus({ state: 'RUNNING', activeEngineer: { id: 2, username: 'eng1', name: 'Eng 1' }, alarmActive: true, alarmType: 'resolved', alarmSequence: 3, alarmReason: 'INCIDENT ACTION COMPLETE ON PORTAL' });
+    });
+    await page.waitForTimeout(200);
+    const resolvedState = await page.evaluate(() => ({
+      isAudioPlaying,
+      currentPlayingAlarmType,
+      hasResolvedClass: document.getElementById('alarmBanner')?.classList.contains('resolved-banner'),
+      hasReminderClass: document.getElementById('alarmBanner')?.classList.contains('reminder-banner'),
+      bannerTitle: document.getElementById('alarmBannerTitle')?.textContent,
+    }));
+    assert.equal(resolvedState.isAudioPlaying, true);
+    assert.equal(resolvedState.currentPlayingAlarmType, 'resolved');
+    assert.equal(resolvedState.hasResolvedClass, true);
+    assert.equal(resolvedState.hasReminderClass, false);
+    assert.equal(resolvedState.bannerTitle, 'INCIDENT ACTION COMPLETE ON PORTAL');
 
     await page.click('#silenceAlarmBtn');
     await page.waitForTimeout(100);
@@ -2751,23 +2841,23 @@ test('self-claimed handover without request records HANDOVER_NOT_GIVEN and HANDO
   }
 });
 
-test('release version v1.3 exposed by API, left-rail Info popup for all users, and Admin Dashboard-only 5s auto-refresh pill', async () => {
+test('release version v1.4 exposed by API, left-rail Info popup for all users, and Admin Dashboard-only 5s auto-refresh pill', async () => {
   const { chromium } = require('playwright');
   const pkg = require('../package.json');
-  assert.equal(pkg.releaseVersion, '1.3');
-  assert.equal(pkg.version, '1.3.0');
+  assert.equal(pkg.releaseVersion, '1.4');
+  assert.equal(pkg.version, '1.4.0');
   assert.equal(pkg.patchNumber, undefined);
   assert.equal(fs.existsSync(path.join(__dirname, '..', 'PATCH')), false);
 
   const healthRes = await simulateRequest('/api/health');
   assert.equal(healthRes.status, 200);
-  assert.equal(healthRes.body.version, '1.3');
+  assert.equal(healthRes.body.version, '1.4');
   assert.equal(healthRes.body.patchNumber, undefined);
-  assert.equal(healthRes.body.versionLabel, 'v1.3');
+  assert.equal(healthRes.body.versionLabel, 'v1.4');
 
   const statusRes = await simulateRequest('/api/status');
   assert.equal(statusRes.status, 200);
-  assert.equal(statusRes.body.versionInfo?.label, 'v1.3');
+  assert.equal(statusRes.body.versionInfo?.label, 'v1.4');
 
   const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'));
   const styleCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'));
@@ -2782,11 +2872,11 @@ test('release version v1.3 exposed by API, left-rail Info popup for all users, a
       if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
       if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
       if (u.includes('/api/auth/me')) {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 1, username: 'admin', name: 'Admin', role: 'ADMIN', totpEnabled: true }, versionInfo: { version: '1.3', label: 'v1.3' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 1, username: 'admin', name: 'Admin', role: 'ADMIN', totpEnabled: true }, versionInfo: { version: '1.4', label: 'v1.4' } }) });
       }
       if (u.includes('/api/status')) {
         dashStatusHits += 1;
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.3', label: 'v1.3' } }, versionInfo: { version: '1.3', label: 'v1.3' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.4', label: 'v1.4' } }, versionInfo: { version: '1.4', label: 'v1.4' } }) });
       }
       if (u.includes('/api/users')) {
         return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ users: [] }) });
@@ -2815,11 +2905,11 @@ test('release version v1.3 exposed by API, left-rail Info popup for all users, a
     });
     assert.equal(railOrderOk, true);
 
-    // Click Info button -> popup displays Watch Desk and v1.3
+    // Click Info button -> popup displays Watch Desk and v1.4
     await page.click('#appInfoBtn');
     assert.equal(await page.isVisible('#appInfoModal'), true);
     assert.equal((await page.textContent('#appInfoName')).trim(), 'Watch Desk');
-    assert.equal((await page.textContent('#appInfoVersion')).trim(), 'v1.3');
+    assert.equal((await page.textContent('#appInfoVersion')).trim(), 'v1.4');
     await page.click('#appInfoModal .closeModalBtn');
     assert.equal(await page.isVisible('#appInfoModal'), false);
 
@@ -2842,10 +2932,10 @@ test('release version v1.3 exposed by API, left-rail Info popup for all users, a
       if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
       if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
       if (u.includes('/api/auth/me')) {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 2, username: 'eng1', name: 'Eng 1', role: 'DUTY_ENGINEER', totpEnabled: true, microsoftConnected: true, alarmVolumePercent: 45 }, versionInfo: { version: '1.3', label: 'v1.3' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 2, username: 'eng1', name: 'Eng 1', role: 'DUTY_ENGINEER', totpEnabled: true, microsoftConnected: true, alarmVolumePercent: 45 }, versionInfo: { version: '1.4', label: 'v1.4' } }) });
       }
       if (u.includes('/api/status')) {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.3', label: 'v1.3' } }, versionInfo: { version: '1.3', label: 'v1.3' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.4', label: 'v1.4' } }, versionInfo: { version: '1.4', label: 'v1.4' } }) });
       }
       if (u.includes('/api/stream')) {
         return route.fulfill({ status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: ': ok\n\n' });
@@ -2861,7 +2951,7 @@ test('release version v1.3 exposed by API, left-rail Info popup for all users, a
     await engPage.click('#appInfoBtn');
     assert.equal(await engPage.isVisible('#appInfoModal'), true);
     assert.equal((await engPage.textContent('#appInfoName')).trim(), 'Watch Desk');
-    assert.equal((await engPage.textContent('#appInfoVersion')).trim(), 'v1.3');
+    assert.equal((await engPage.textContent('#appInfoVersion')).trim(), 'v1.4');
     await engPage.close();
   } finally {
     await browser.close();

@@ -25,7 +25,7 @@ let adminAutoRefreshTimer = null;
 let adminAutoRefreshInFlight = false;
 let adminNextRefreshAt = 0;
 let adminLastUpdatedAt = null;
-let currentVersionLabel = 'v1.3';
+let currentVersionLabel = 'v1.4';
 const ADMIN_REFRESH_INTERVAL_MS = 5000;
 
 function updateAppVersionInfo(versionInfo) {
@@ -678,6 +678,17 @@ let currentPlayingAlarmType = null;
 let lastAcknowledgedAlarmSequence = 0;
 let primeGeneration = 0;
 
+function resumeActiveAlarmAudio() {
+  if (!isAudioPlaying) return;
+  if (currentPlayingAlarmType === 'resolved') {
+    startResolvedChimeLoop();
+  } else if (currentPlayingAlarmType === 'reminder') {
+    startSoftReminderLoop();
+  } else if (!alarmBufferSource && audioCtx?.state === 'running') {
+    if (!startBufferLoopPlayback()) startOscillatorSiren();
+  }
+}
+
 function ensureAudioGraph() {
   const Ctx = window.AudioContext || window.webkitAudioContext;
   if (!Ctx) return false;
@@ -692,13 +703,7 @@ function ensureAudioGraph() {
         isAudioUnlocked = true;
         isSoundArmed = true;
         setAudioButtonUI(true, getMyAlarmVolume());
-        if (isAudioPlaying) {
-          if (currentPlayingAlarmType === 'resolved') {
-            startResolvedChimeLoop();
-          } else if (!alarmBufferSource) {
-            if (!startBufferLoopPlayback()) startOscillatorSiren();
-          }
-        }
+        resumeActiveAlarmAudio();
       } else {
         setAudioButtonUI(false, getMyAlarmVolume());
       }
@@ -712,7 +717,7 @@ function ensureAudioGraph() {
       .then((decoded) => {
         decodedAlarmBuffer = decoded;
         // If emergency alarm is currently ringing via fallback, seamlessly upgrade to alarm.wav buffer
-        if (isAudioPlaying && currentPlayingAlarmType !== 'resolved' && !alarmBufferSource && audioCtx?.state === 'running') {
+        if (isAudioPlaying && currentPlayingAlarmType === 'incident' && !alarmBufferSource && audioCtx?.state === 'running') {
           startBufferLoopPlayback();
         }
       })
@@ -794,32 +799,31 @@ function startOscillatorSiren() {
   const vol = getMyAlarmVolume();
   playOscillatorTone(vol, 900);
   fallbackSirenTimer = setInterval(() => {
-    if (!isAudioPlaying || currentPlayingAlarmType === 'resolved') return;
+    if (!isAudioPlaying || currentPlayingAlarmType !== 'incident') return;
     if (startBufferLoopPlayback()) return;
     playOscillatorTone(getMyAlarmVolume(), 900);
   }, 1150);
 }
 
-function playResolvedChimeOnce(vol) {
+function playToneSequence(freqs, { type = 'triangle', peakScale = 0.45, minGain = 0.08, stepSec = 0.16, durSec = 0.55 } = {}, vol = getMyAlarmVolume()) {
   if (!ensureAudioGraph() || !audioCtx) return false;
   try {
     const now = audioCtx.currentTime;
-    const notes = [523.25, 659.25, 783.99]; // C5 -> E5 -> G5 bright resolution chord
-    const peakGain = Math.max(0.08, (vol / 100) * 0.45);
-    notes.forEach((freq, idx) => {
-      const startAt = now + idx * 0.16;
+    const peakGain = Math.max(minGain, (vol / 100) * peakScale);
+    freqs.forEach((freq, idx) => {
+      const startAt = now + idx * stepSec;
       const gain = audioCtx.createGain();
       gain.gain.setValueAtTime(0.001, startAt);
       gain.gain.exponentialRampToValueAtTime(peakGain, startAt + 0.03);
-      gain.gain.exponentialRampToValueAtTime(0.001, startAt + 0.55);
+      gain.gain.exponentialRampToValueAtTime(0.001, startAt + durSec);
       gain.connect(audioCtx.destination);
 
       const osc = audioCtx.createOscillator();
-      osc.type = 'triangle';
+      osc.type = type;
       osc.frequency.setValueAtTime(freq, startAt);
       osc.connect(gain);
       osc.start(startAt);
-      osc.stop(startAt + 0.58);
+      osc.stop(startAt + durSec + 0.03);
     });
     return audioCtx.state === 'running';
   } catch (_) {
@@ -827,24 +831,30 @@ function playResolvedChimeOnce(vol) {
   }
 }
 
-function startResolvedChimeLoop() {
+function startGentleLoop(alarmType, freqs, toneOpts, intervalMs) {
   stopFallbackSiren();
   if (alarmAudio) {
     alarmAudio.pause();
     try { alarmAudio.currentTime = 0; } catch (_) {}
   }
-  const running = playResolvedChimeOnce(getMyAlarmVolume());
+  const running = playToneSequence(freqs, toneOpts, getMyAlarmVolume());
   const unlockBtn = document.getElementById('alarmAudioUnlockBtn');
-  if (running) {
-    unlockBtn?.classList.add('hidden');
-  } else {
-    unlockBtn?.classList.remove('hidden');
-  }
+  if (running) unlockBtn?.classList.add('hidden');
+  else unlockBtn?.classList.remove('hidden');
+
   fallbackSirenTimer = setInterval(() => {
-    if (isAudioPlaying && currentPlayingAlarmType === 'resolved') {
-      playResolvedChimeOnce(getMyAlarmVolume());
+    if (isAudioPlaying && currentPlayingAlarmType === alarmType) {
+      playToneSequence(freqs, toneOpts, getMyAlarmVolume());
     }
-  }, 2200);
+  }, intervalMs);
+}
+
+function startResolvedChimeLoop() {
+  startGentleLoop('resolved', [523.25, 659.25, 783.99], { type: 'triangle', peakScale: 0.45, minGain: 0.08, stepSec: 0.16, durSec: 0.55 }, 2200);
+}
+
+function startSoftReminderLoop() {
+  startGentleLoop('reminder', [440, 523.25], { type: 'sine', peakScale: 0.16, minGain: 0.02, stepSec: 0.24, durSec: 0.35 }, 3500);
 }
 
 function setAudioButtonUI(armed, vol = getMyAlarmVolume()) {
@@ -907,13 +917,7 @@ function primeAudioFromGesture({ preview = false } = {}) {
         isAudioUnlocked = true;
         isSoundArmed = true;
         setAudioButtonUI(true, vol);
-        if (isAudioPlaying) {
-          if (currentPlayingAlarmType === 'resolved') {
-            startResolvedChimeLoop();
-          } else if (!alarmBufferSource) {
-            if (!startBufferLoopPlayback()) startOscillatorSiren();
-          }
-        }
+        resumeActiveAlarmAudio();
       }
     });
   }
@@ -991,8 +995,7 @@ document.addEventListener('visibilitychange', () => {
   if (isAudioPlaying && audioCtx && audioCtx.state !== 'running') {
     audioCtx.resume().then(() => {
       if (!isAudioPlaying || audioCtx?.state !== 'running') return;
-      if (currentPlayingAlarmType === 'resolved') startResolvedChimeLoop();
-      else if (!alarmBufferSource && !startBufferLoopPlayback()) startOscillatorSiren();
+      resumeActiveAlarmAudio();
     }).catch(() => {});
   }
 });
@@ -1024,13 +1027,7 @@ document.getElementById('topbarAudioArmBtn')?.addEventListener('click', () => {
 
 document.getElementById('alarmAudioUnlockBtn')?.addEventListener('click', () => {
   primeAudioFromGesture({ preview: false });
-  if (isAudioPlaying) {
-    if (currentPlayingAlarmType === 'resolved') {
-      startResolvedChimeLoop();
-    } else if (!startBufferLoopPlayback()) {
-      startOscillatorSiren();
-    }
-  }
+  resumeActiveAlarmAudio();
 });
 
 function isAssignedDutyEngineer() {
@@ -1050,7 +1047,7 @@ function isAlarmTargetEngineer() {
 
 function playBuzzer(alarmType = 'incident') {
   if (!isAlarmTargetEngineer() && !clientDisconnectActive) return;
-  const targetType = alarmType === 'resolved' ? 'resolved' : 'incident';
+  const targetType = alarmType === 'resolved' ? 'resolved' : (alarmType === 'reminder' ? 'reminder' : 'incident');
   const vol = getMyAlarmVolume();
   ensureAudioGraph();
 
@@ -1070,16 +1067,16 @@ function playBuzzer(alarmType = 'incident') {
   if (audioCtx && audioCtx.state !== 'running') {
     audioCtx.resume().then(() => {
       if (!isAudioPlaying || audioCtx?.state !== 'running') return;
-      if (currentPlayingAlarmType === 'resolved') {
-        startResolvedChimeLoop();
-      } else if (!alarmBufferSource) {
-        if (!startBufferLoopPlayback()) startOscillatorSiren();
-      }
+      resumeActiveAlarmAudio();
     }).catch(() => {});
   }
 
   if (targetType === 'resolved') {
     startResolvedChimeLoop();
+    return;
+  }
+  if (targetType === 'reminder') {
+    startSoftReminderLoop();
     return;
   }
 
@@ -1931,25 +1928,28 @@ function applyStatus(status) {
   const alarmSeq = Number(status.alarmSequence || 0);
   const ackedThisSequence = alarmSeq > 0 && alarmSeq === lastAcknowledgedAlarmSequence;
   if (status.alarmActive && isAlarmTargetEngineer() && !ackedThisSequence) {
-    const alarmType = status.alarmType === 'resolved' ? 'resolved' : 'incident';
+    const alarmType = status.alarmType === 'resolved'
+      ? 'resolved'
+      : (status.alarmType === 'reminder' ? 'reminder' : 'incident');
     const titleEl = document.getElementById('alarmBannerTitle');
     const silenceBtn = document.getElementById('silenceAlarmBtn');
     alarmBanner?.classList.toggle('resolved-banner', alarmType === 'resolved');
+    alarmBanner?.classList.toggle('reminder-banner', alarmType === 'reminder');
     if (titleEl) {
       titleEl.textContent = alarmType === 'resolved'
-        ? 'INCIDENT RESOLVED ON PORTAL'
-        : 'EMERGENCY INCIDENT ALARM ACTIVE';
+        ? 'INCIDENT ACTION COMPLETE ON PORTAL'
+        : (alarmType === 'reminder' ? 'ONGOING PORTAL INCIDENT REMINDER' : 'EMERGENCY INCIDENT ALARM ACTIVE');
     }
     if (silenceBtn) {
       silenceBtn.textContent = alarmType === 'resolved'
-        ? 'Acknowledge Resolution & Silence'
-        : 'Silence Alarm & Acknowledge';
+        ? 'Acknowledge Action Complete & Silence'
+        : (alarmType === 'reminder' ? 'Silence Reminder & Acknowledge' : 'Silence Alarm & Acknowledge');
     }
     alarmBanner?.classList.remove('hidden');
     document.getElementById('alarmBannerReason').textContent = status.alarmReason || 'Active incident or critical failure detected!';
     playBuzzer(alarmType);
   } else if (!clientDisconnectActive) {
-    alarmBanner?.classList.remove('resolved-banner');
+    alarmBanner?.classList.remove('resolved-banner', 'reminder-banner');
     alarmBanner?.classList.add('hidden');
     stopBuzzer();
   }
@@ -2295,7 +2295,7 @@ document.getElementById('silenceAlarmBtn')?.addEventListener('click', async () =
   }
   try {
     await apiRequest('/api/alarm/stop', 'POST');
-    document.getElementById('alarmBanner')?.classList.remove('resolved-banner');
+    document.getElementById('alarmBanner')?.classList.remove('resolved-banner', 'reminder-banner');
     document.getElementById('alarmBanner')?.classList.add('hidden');
     stopBuzzer();
   } catch (err) {
@@ -3276,7 +3276,7 @@ async function loadAuditsTable() {
 document.getElementById('appInfoBtn')?.addEventListener('click', () => {
   const modal = document.getElementById('appInfoModal');
   const verEl = document.getElementById('appInfoVersion');
-  if (verEl) verEl.textContent = currentVersionLabel || 'v1.3';
+  if (verEl) verEl.textContent = currentVersionLabel || 'v1.4';
   modal?.classList.remove('hidden');
 });
 

@@ -336,7 +336,7 @@ async function selectPortalDateRange(page, nowMs = Date.now(), spanYesterday = f
 /**
  * Parses Incident Viewer table rows and timeline markers into deduplicated incident items.
  * Returns cutoff-filtered `incidentItems` plus `allTableIncidents` across all visible rows
- * so tracked unresolved Event IDs can be monitored until their state becomes RESOLVED.
+ * so tracked unresolved Event IDs can be monitored until their state becomes ACTION_COMPLETE (or RESOLVED).
  */
 function parsePortalIncidents(rows = [], timelineEntries = [], cutoffMs = 0, nowMs = Date.now()) {
   const itemById = new Map();

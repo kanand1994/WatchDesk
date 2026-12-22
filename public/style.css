@@ -897,6 +897,30 @@ html, body {
   color: #064e3b;
 }
 
+.alarm-banner.reminder-banner {
+  background: #b45309;
+  border-bottom-color: #92400e;
+  animation: reminder-flash 2.2s ease-in-out infinite alternate;
+}
+
+@keyframes reminder-flash {
+  from { background-color: #b45309; }
+  to { background-color: #92400e; }
+}
+
+.alarm-banner.reminder-banner p {
+  color: #fef3c7;
+}
+
+.alarm-banner.reminder-banner .btn-danger {
+  color: #92400e;
+}
+
+.alarm-banner.reminder-banner .btn-danger:hover {
+  background: #fffbeb;
+  color: #78350f;
+}
+
 /* ── Tab Content Views & Assertion Page Headers ───────────────────────────── */
 .tab-content {
   display: none;

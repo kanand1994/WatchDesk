@@ -19,7 +19,7 @@ let currentStatus = {
   startWindowReason: null,
   versionInfo: null,
   alarmActive: false,
-  alarmType: null, // 'incident' | 'resolved' | null
+  alarmType: null, // 'incident' | 'reminder' | 'resolved' | null
   alarmSequence: 0,
   alarmReason: null,
   alarmTargetUserId: null,
