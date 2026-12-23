@@ -2841,23 +2841,23 @@ test('self-claimed handover without request records HANDOVER_NOT_GIVEN and HANDO
   }
 });
 
-test('release version v1.4 exposed by API, left-rail Info popup for all users, and Admin Dashboard-only 5s auto-refresh pill', async () => {
+test('release version v1.5 exposed by API, left-rail Info popup for all users, and Admin Dashboard-only 5s auto-refresh pill', async () => {
   const { chromium } = require('playwright');
   const pkg = require('../package.json');
-  assert.equal(pkg.releaseVersion, '1.4');
-  assert.equal(pkg.version, '1.4.0');
+  assert.equal(pkg.releaseVersion, '1.5');
+  assert.equal(pkg.version, '1.5.0');
   assert.equal(pkg.patchNumber, undefined);
   assert.equal(fs.existsSync(path.join(__dirname, '..', 'PATCH')), false);
 
   const healthRes = await simulateRequest('/api/health');
   assert.equal(healthRes.status, 200);
-  assert.equal(healthRes.body.version, '1.4');
+  assert.equal(healthRes.body.version, '1.5');
   assert.equal(healthRes.body.patchNumber, undefined);
-  assert.equal(healthRes.body.versionLabel, 'v1.4');
+  assert.equal(healthRes.body.versionLabel, 'v1.5');
 
   const statusRes = await simulateRequest('/api/status');
   assert.equal(statusRes.status, 200);
-  assert.equal(statusRes.body.versionInfo?.label, 'v1.4');
+  assert.equal(statusRes.body.versionInfo?.label, 'v1.5');
 
   const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'));
   const styleCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'));
@@ -2872,11 +2872,11 @@ test('release version v1.4 exposed by API, left-rail Info popup for all users, a
       if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
       if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
       if (u.includes('/api/auth/me')) {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 1, username: 'admin', name: 'Admin', role: 'ADMIN', totpEnabled: true }, versionInfo: { version: '1.4', label: 'v1.4' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 1, username: 'admin', name: 'Admin', role: 'ADMIN', totpEnabled: true }, versionInfo: { version: '1.5', label: 'v1.5' } }) });
       }
       if (u.includes('/api/status')) {
         dashStatusHits += 1;
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.4', label: 'v1.4' } }, versionInfo: { version: '1.4', label: 'v1.4' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.5', label: 'v1.5' } }, versionInfo: { version: '1.5', label: 'v1.5' } }) });
       }
       if (u.includes('/api/users')) {
         return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ users: [] }) });
@@ -2905,11 +2905,11 @@ test('release version v1.4 exposed by API, left-rail Info popup for all users, a
     });
     assert.equal(railOrderOk, true);
 
-    // Click Info button -> popup displays Watch Desk and v1.4
+    // Click Info button -> popup displays Watch Desk and v1.5
     await page.click('#appInfoBtn');
     assert.equal(await page.isVisible('#appInfoModal'), true);
     assert.equal((await page.textContent('#appInfoName')).trim(), 'Watch Desk');
-    assert.equal((await page.textContent('#appInfoVersion')).trim(), 'v1.4');
+    assert.equal((await page.textContent('#appInfoVersion')).trim(), 'v1.5');
     await page.click('#appInfoModal .closeModalBtn');
     assert.equal(await page.isVisible('#appInfoModal'), false);
 
@@ -2932,10 +2932,10 @@ test('release version v1.4 exposed by API, left-rail Info popup for all users, a
       if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
       if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
       if (u.includes('/api/auth/me')) {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 2, username: 'eng1', name: 'Eng 1', role: 'DUTY_ENGINEER', totpEnabled: true, microsoftConnected: true, alarmVolumePercent: 45 }, versionInfo: { version: '1.4', label: 'v1.4' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 2, username: 'eng1', name: 'Eng 1', role: 'DUTY_ENGINEER', totpEnabled: true, microsoftConnected: true, alarmVolumePercent: 45 }, versionInfo: { version: '1.5', label: 'v1.5' } }) });
       }
       if (u.includes('/api/status')) {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.4', label: 'v1.4' } }, versionInfo: { version: '1.4', label: 'v1.4' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.5', label: 'v1.5' } }, versionInfo: { version: '1.5', label: 'v1.5' } }) });
       }
       if (u.includes('/api/stream')) {
         return route.fulfill({ status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: ': ok\n\n' });
@@ -2951,8 +2951,121 @@ test('release version v1.4 exposed by API, left-rail Info popup for all users, a
     await engPage.click('#appInfoBtn');
     assert.equal(await engPage.isVisible('#appInfoModal'), true);
     assert.equal((await engPage.textContent('#appInfoName')).trim(), 'Watch Desk');
-    assert.equal((await engPage.textContent('#appInfoVersion')).trim(), 'v1.4');
+    assert.equal((await engPage.textContent('#appInfoVersion')).trim(), 'v1.5');
     await engPage.close();
+  } finally {
+    await browser.close();
+  }
+});
+
+test('OTP polling rejects stale top-row verification emails, skips already-used codes, and extracts fresh code from conversation threads', async () => {
+  const vm = require('node:vm');
+  const { createRequire } = require('node:module');
+  const { chromium } = require('playwright');
+  const { isOtpRowRecentEnough, extractAllOtpsFromEmailText } = require('../src/emailMonitor');
+
+  // 1. Unit checks for isOtpRowRecentEnough & extractAllOtpsFromEmailText
+  const nowMs = Date.now();
+  const now = new Date(nowMs);
+  const requestedAtMs = nowMs - 10000;
+
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const curHHMM = `${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+  const oldDate = new Date(nowMs - 5 * 60000);
+  const oldHHMM = `${pad2(oldDate.getHours())}:${pad2(oldDate.getMinutes())}`;
+
+  assert.equal(isOtpRowRecentEnough(`Assertion verification code ${oldHHMM}`, requestedAtMs, nowMs), false);
+  assert.equal(isOtpRowRecentEnough(`Assertion verification code Yesterday ${curHHMM}`, requestedAtMs, nowMs), false);
+  assert.equal(isOtpRowRecentEnough(`Assertion verification code 18/12/2026`, requestedAtMs, nowMs), false);
+  assert.equal(isOtpRowRecentEnough(`Assertion verification code ${curHHMM}`, requestedAtMs, nowMs), true);
+
+  const threadText = `
+    Use the verification code below to complete your sign-in.
+    k p p d 4 j
+    Tip: Triple-click the code above.
+    ---
+    Use the verification code below to complete your sign-in.
+    m 9 x 2 q p
+    Tip: Triple-click the code above.
+  `;
+  assert.deepEqual(extractAllOtpsFromEmailText(threadText), ['kppd4j', 'm9x2qp']);
+
+  // 2. End-to-end pollSingleMailboxForOtp with a real Playwright page simulating Outlook DOM
+  const emPath = path.join(__dirname, '..', 'src', 'emailMonitor.js');
+  const realEmReq = createRequire(emPath);
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    await page.route('https://outlook.cloud.microsoft/**', (route) => route.fulfill({
+      status: 200,
+      contentType: 'text/html',
+      body: `
+        <div role="treeitem" title="poc_mt" aria-expanded="true"></div>
+        <div role="treeitem" title="Inbox" aria-level="2" aria-selected="true"></div>
+        <div id="inboxRows"></div>
+        <div role="main" id="readingPane"></div>
+      `,
+    }));
+    await page.goto('https://outlook.cloud.microsoft/mail/', { waitUntil: 'domcontentloaded' });
+
+    const emCtx = vm.createContext({
+      require: (id) => {
+        if (id === './browserSession') {
+          return {
+            getOutlookPage: async () => page,
+            getOutlookMonitorPage: async () => page,
+            getOtpOutlookPage: async () => page,
+            newPage: async () => page,
+          };
+        }
+        if (id === './logger') return new Proxy({}, { get: () => () => {} });
+        return realEmReq(id);
+      },
+      module: { exports: {} },
+      exports: {},
+      process, console, Date, Set, Map, Promise, setTimeout, clearTimeout,
+    });
+    emCtx.exports = emCtx.module.exports;
+    vm.runInContext(
+      fs.readFileSync(emPath, 'utf8') + '\nglobalThis.pollSingleMailboxForOtp = pollSingleMailboxForOtp;\nglobalThis.markOtpUsed = markOtpUsed;',
+      emCtx
+    );
+
+    const realNow = new Date();
+    const fiveMinsAgo = new Date(realNow.getTime() - 5 * 60000);
+    const fmt = (d) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+
+    // A) Only stale 5-min-old email exists -> MUST return null (no blind index-0 fallback!)
+    await page.evaluate((tOld) => {
+      document.getElementById('inboxRows').innerHTML = `
+        <div role="option" aria-label="Assertion SecureVoice verification code ${tOld}">Assertion verification code ${tOld}</div>
+      `;
+      document.getElementById('readingPane').innerHTML = `
+        <div aria-label="Message body"><p>Use the verification code below to complete your sign-in.</p><p>k p p d 4 j</p><p>Tip: Triple-click</p></div>
+      `;
+    }, fmt(fiveMinsAgo));
+
+    const staleRes = await emCtx.pollSingleMailboxForOtp(page, 'poc_mt@assertion.cloud', realNow.getTime() - 5000, 1, realNow.getTime());
+    assert.equal(staleRes, null, 'Stale 5m-old OTP email must never be returned via blind index-0 fallback');
+
+    // B) Conversation thread arrives at index 0 containing already-used kppd4j AND new m9x2qp -> MUST skip kppd4j and return m9x2qp
+    emCtx.markOtpUsed('poc_mt@assertion.cloud', 'kppd4j');
+    await page.evaluate((tNow) => {
+      document.getElementById('inboxRows').innerHTML = `
+        <div role="option" aria-label="Assertion SecureVoice verification code ${tNow}">Assertion verification code ${tNow}</div>
+      `;
+      document.getElementById('readingPane').innerHTML = `
+        <div aria-label="Message body"><p>Use the verification code below to complete your sign-in.</p><p>k p p d 4 j</p><p>Tip: Triple-click</p></div>
+        <div aria-label="Message body"><p>Use the verification code below to complete your sign-in.</p><p>m 9 x 2 q p</p><p>Tip: Triple-click</p></div>
+      `;
+    }, fmt(realNow));
+
+    const freshRes = await emCtx.pollSingleMailboxForOtp(page, 'poc_mt@assertion.cloud', realNow.getTime() - 5000, 2, realNow.getTime());
+    assert.equal(freshRes, 'm9x2qp');
+
+    // C) Immediate retry in the same minute when no newer code exists -> MUST NOT reuse m9x2qp!
+    const retryRes = await emCtx.pollSingleMailboxForOtp(page, 'poc_mt@assertion.cloud', realNow.getTime() - 2000, 1, realNow.getTime());
+    assert.equal(retryRes, null, 'Already-used OTP m9x2qp must not be reused on subsequent retry');
   } finally {
     await browser.close();
   }

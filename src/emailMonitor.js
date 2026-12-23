@@ -561,11 +561,77 @@ function extractOtpFromEmailText(text) {
   return null;
 }
 
+function extractAllOtpsFromEmailText(text) {
+  if (!text || typeof text !== 'string') return [];
+  const normalized = text.replace(/\u00A0/g, ' ');
+  const found = [];
+  const addCode = (code) => {
+    const clean = String(code || '').trim();
+    if (/^[a-zA-Z0-9]{6}$/.test(clean) && !found.some((c) => c.toLowerCase() === clean.toLowerCase())) {
+      found.push(clean);
+    }
+  };
+
+  const patterns = [
+    /(?:complete your sign-in|verification code below)[.:\s]+?([a-zA-Z0-9](?:[\s]*[a-zA-Z0-9]){5})\s*(?:Tip|Triple-click|the code above|\(or tap and hold\)|If you didn)/gi,
+    /([a-zA-Z0-9](?:[\s]*[a-zA-Z0-9]){5})\s*(?:Tip:?|Triple-click|the code above|\(or tap and hold\))/gi,
+    /(?:verification code(?: to login to Assertion.*?)?\s+(?:is|:)|verification code:?)\s*['"‘“]?([a-zA-Z0-9]{6})['"’”]?/gi,
+    /(?:complete your sign-in|verification code below)[.:\s]+([a-zA-Z0-9]{6})\b/gi,
+  ];
+  for (const re of patterns) {
+    for (const m of normalized.matchAll(re)) {
+      addCode(m[1].replace(/\s+/g, ''));
+    }
+  }
+  const spacedRe = /(?:^|\s)([a-zA-Z0-9])\s+([a-zA-Z0-9])\s+([a-zA-Z0-9])\s+([a-zA-Z0-9])\s+([a-zA-Z0-9])\s+([a-zA-Z0-9])(?=\s|$)/g;
+  for (const m of normalized.matchAll(spacedRe)) {
+    addCode(m.slice(1, 7).join(''));
+  }
+  return found;
+}
+
 // Multiplexed single-tab OTP poller queue so simultaneous portal logins read their
 // respective shared mailboxes sequentially on one lightweight Outlook tab without collisions.
 const otpQueue = [];
 let otpPollerRunning = false;
 let otpGeneration = 0;
+
+// Remember recently returned OTPs per mailbox (60m TTL) so retries/subsequent checks never reuse a stale code.
+const USED_OTP_TTL_MS = 60 * 60 * 1000;
+const usedOtpCodesByMailbox = new Map();
+
+function pruneUsedOtps(mailbox, nowMs = Date.now()) {
+  const key = String(mailbox || '').trim().toLowerCase();
+  const list = usedOtpCodesByMailbox.get(key);
+  if (!list) return [];
+  const kept = list.filter((entry) => nowMs - entry.usedAt < USED_OTP_TTL_MS).slice(-30);
+  if (kept.length > 0) usedOtpCodesByMailbox.set(key, kept);
+  else usedOtpCodesByMailbox.delete(key);
+  return kept;
+}
+
+function isOtpUsed(mailbox, code) {
+  if (!code) return false;
+  const clean = String(code).trim().toLowerCase();
+  return pruneUsedOtps(mailbox).some((entry) => entry.code === clean);
+}
+
+function markOtpUsed(mailbox, code) {
+  if (!code) return;
+  const key = String(mailbox || '').trim().toLowerCase();
+  const clean = String(code).trim().toLowerCase();
+  if (!key || !clean) return;
+  const list = pruneUsedOtps(key);
+  if (!list.some((entry) => entry.code === clean)) {
+    list.push({ code: clean, usedAt: Date.now() });
+    usedOtpCodesByMailbox.set(key, list.slice(-30));
+  }
+}
+
+function clearUsedOtpCache(mailbox = null) {
+  if (mailbox) usedOtpCodesByMailbox.delete(String(mailbox).trim().toLowerCase());
+  else usedOtpCodesByMailbox.clear();
+}
 
 function cancelPendingOtpPolls() {
   otpGeneration += 1;
@@ -575,7 +641,26 @@ function cancelPendingOtpPolls() {
   }
 }
 
-async function pollSingleMailboxForOtp(page, mailbox, requestedAfterMs, attempt) {
+function isOtpRowRecentEnough(fullText, requestedAfterMs, nowMs = Date.now()) {
+  const full = String(fullText || '');
+  if (!/assertion|verification code|securevoice/i.test(full)) return false;
+
+  const todayName = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date(nowMs).getDay()];
+  const dayMatch = full.match(/\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun|Yesterday)\b/i);
+  if (dayMatch && dayMatch[1].toLowerCase() !== todayName.toLowerCase()) {
+    return false;
+  }
+
+  // Older emails without HH:MM (e.g. "Dec 18", "18/12/2026") cannot be from the last 2 minutes
+  const timeMatch = full.match(/\b(\d{1,2}:\d{2}(?:\s*[AP]M)?)\b/i);
+  if (!timeMatch) return false;
+
+  const receivedMs = parseRelativeTime(timeMatch[1], full);
+  const requestedMinuteStart = Math.floor((requestedAfterMs - 2000) / 60000) * 60000;
+  return receivedMs >= requestedMinuteStart && receivedMs <= nowMs + 2 * 60 * 1000;
+}
+
+async function pollSingleMailboxForOtp(page, mailbox, requestedAfterMs, attempt, nowMs = Date.now()) {
   await maybeRefreshOutlookTab(page);
   await navigateToSharedMailboxInbox(page, mailbox);
   logger.info(`Polling [${mailbox}] for fresh verification email (attempt #${attempt})...`);
@@ -601,91 +686,100 @@ async function pollSingleMailboxForOtp(page, mailbox, requestedAfterMs, attempt)
       }));
   });
 
-  let candidateIndex = -1;
-  for (const row of emailRows) {
-    const full = `${row.ariaLabel} ${row.text}`;
-    if (!/assertion|verification code|securevoice/i.test(full)) continue;
+  const matchingRows = emailRows.filter((row) =>
+    isOtpRowRecentEnough(`${row.ariaLabel} ${row.text}`, requestedAfterMs, nowMs)
+  );
+  if (matchingRows.length === 0) return null;
 
-    const isFromPastDay = /\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun|Yesterday)\b/i.test(full) &&
-      !new RegExp(`\\b${['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][new Date().getDay()]}\\b`, 'i').test(full);
-    if (isFromPastDay) continue;
+  for (const row of matchingRows) {
+    logger.info(`Opening verification email in [${mailbox}] at index ${row.index}...`);
+    await page.evaluate((targetIdx) => {
+      document.querySelectorAll('[data-wd-otp-row]').forEach((el) => el.removeAttribute('data-wd-otp-row'));
+      const rows = Array.from(document.querySelectorAll('[role="option"], [role="listitem"], [data-convid]'))
+        .filter((r) => !r.parentElement?.closest('[role="option"], [role="listitem"], [data-convid]'));
+      if (rows[targetIdx]) rows[targetIdx].setAttribute('data-wd-otp-row', '1');
+    }, row.index);
+    await page.locator('[data-wd-otp-row="1"]').first().click();
+    await page.evaluate(() => {
+      document.querySelectorAll('[data-wd-otp-row]').forEach((el) => el.removeAttribute('data-wd-otp-row'));
+    }).catch(() => {});
+    await page.waitForTimeout(2200);
 
-    const timeMatch = full.match(/\b(\d{1,2}:\d{2}(?:\s*[AP]M)?)\b/i);
-    if (timeMatch) {
-      const receivedMs = parseRelativeTime(timeMatch[1], full);
-      if (receivedMs < requestedAfterMs - 60000) continue;
-    }
+    const extraction = await page.evaluate(() => {
+      const blocks = [];
+      const msgBodies = Array.from(document.querySelectorAll('[aria-label*="Message body" i], div[role="document"]'))
+        .filter((el) => !el.parentElement?.closest('[aria-label*="Message body" i], div[role="document"]'));
+      const containers = msgBodies.length > 0
+        ? msgBodies
+        : [document.querySelector('.ReadingPane, [aria-label*="Reading Pane" i], [role="main"]') || document.body];
 
-    candidateIndex = row.index;
-    break;
-  }
+      const collectDomCodes = (root) => {
+        const codes = [];
+        try {
+          const elements = Array.from(root.querySelectorAll('p, div, span, td, font, b, strong'));
+          for (const el of elements) {
+            const t = (el.innerText || '').trim().replace(/\u00A0/g, ' ');
+            const m = t.match(/^([a-zA-Z0-9])\s+([a-zA-Z0-9])\s+([a-zA-Z0-9])\s+([a-zA-Z0-9])\s+([a-zA-Z0-9])\s+([a-zA-Z0-9])$/);
+            if (m) codes.push(m.slice(1, 7).join(''));
+          }
+        } catch (_) {}
+        return codes;
+      };
 
-  if (candidateIndex === -1 && emailRows.length > 0) {
-    const topFull = `${emailRows[0].ariaLabel} ${emailRows[0].text}`;
-    if (/assertion|verification code|securevoice/i.test(topFull)) {
-      candidateIndex = 0;
-    }
-  }
-
-  if (candidateIndex === -1) return null;
-
-  logger.info(`Opening verification email in [${mailbox}] at index ${candidateIndex}...`);
-  const rowLocator = page.locator('[role="option"], [role="listitem"], [data-convid]').nth(candidateIndex);
-  await rowLocator.click();
-  await page.waitForTimeout(2200);
-
-  const extraction = await page.evaluate(() => {
-    let rawText = '';
-    const bodyEl = document.querySelector('[aria-label="Message body"]') ||
-                   document.querySelector('[aria-label*="Message body" i]') ||
-                   document.querySelector('div[role="document"]') ||
-                   document.querySelector('.ReadingPane') ||
-                   document.querySelector('[role="main"]') ||
-                   document.querySelector('[aria-label*="Reading Pane" i]');
-
-    if (bodyEl) rawText = bodyEl.innerText || '';
-
-    const iframes = Array.from(document.querySelectorAll('iframe'));
-    for (const iframe of iframes) {
-      try {
-        const doc = iframe.contentDocument || iframe.contentWindow.document;
-        if (doc && doc.body && doc.body.innerText) {
-          rawText += '\n' + doc.body.innerText;
-        }
-      } catch (_) {}
-    }
-
-    let domCode = null;
-    try {
-      const root = bodyEl || document.body;
-      const elements = Array.from(root.querySelectorAll('p, div, span, td, font, b, strong'));
-      for (const el of elements) {
-        const t = (el.innerText || '').trim().replace(/\u00A0/g, ' ');
-        const m = t.match(/^([a-zA-Z0-9])\s+([a-zA-Z0-9])\s+([a-zA-Z0-9])\s+([a-zA-Z0-9])\s+([a-zA-Z0-9])\s+([a-zA-Z0-9])$/);
-        if (m) {
-          domCode = m.slice(1, 7).join('');
-          break;
-        }
+      const domCodes = [];
+      for (const el of containers) {
+        const txt = el.innerText || '';
+        if (txt) blocks.push(txt);
+        domCodes.push(...collectDomCodes(el));
       }
-    } catch (_) {}
 
-    return {
-      domCode,
-      rawText,
-      collapsedText: rawText.trim().replace(/\s+/g, ' '),
+      const iframes = Array.from(document.querySelectorAll('iframe'));
+      for (const iframe of iframes) {
+        try {
+          const doc = iframe.contentDocument || iframe.contentWindow.document;
+          if (doc && doc.body && doc.body.innerText) {
+            blocks.push(doc.body.innerText);
+            domCodes.push(...collectDomCodes(doc.body));
+          }
+        } catch (_) {}
+      }
+
+      const rawText = blocks.join('\n');
+      return {
+        domCodes,
+        blocks,
+        rawText,
+        collapsedText: rawText.trim().replace(/\s+/g, ' '),
+      };
+    });
+
+    const candidates = [];
+    const pushCandidate = (c) => {
+      if (c && !candidates.some((x) => x.toLowerCase() === c.toLowerCase())) {
+        candidates.push(c);
+      }
     };
-  });
+    for (const c of extraction.domCodes || []) pushCandidate(c);
+    for (const blk of extraction.blocks || []) {
+      const c = extractOtpFromEmailText(blk);
+      if (c) pushCandidate(c);
+    }
+    for (const c of extractAllOtpsFromEmailText(extraction.rawText)) pushCandidate(c);
+    for (const c of extractAllOtpsFromEmailText(extraction.collapsedText)) pushCandidate(c);
 
-  let code = extraction.domCode ||
-    extractOtpFromEmailText(extraction.rawText) ||
-    extractOtpFromEmailText(extraction.collapsedText);
-
-  if (code) {
-    logger.success(`Assertion verification code extracted from [${mailbox}]: ${code}`);
-    return code;
+    const freshCode = candidates.find((c) => !isOtpUsed(mailbox, c));
+    if (freshCode) {
+      markOtpUsed(mailbox, freshCode);
+      logger.success(`Assertion verification code extracted from [${mailbox}]: ${freshCode}`);
+      return freshCode;
+    }
+    if (candidates.length > 0) {
+      logger.info(`Skipping already-used verification code(s) in [${mailbox}] row #${row.index}: ${candidates.join(', ')}`);
+    } else {
+      logger.warn(`Opened email in [${mailbox}] but could not parse verification code yet.`);
+    }
   }
 
-  logger.warn(`Opened email in [${mailbox}] but could not parse verification code yet.`);
   return null;
 }
 
@@ -814,6 +908,10 @@ module.exports = {
   getEmailIncidentKeys,
   navigateToSharedMailboxInbox,
   extractOtpFromEmailText,
+  extractAllOtpsFromEmailText,
+  isOtpRowRecentEnough,
+  markOtpUsed,
+  clearUsedOtpCache,
   isTimeOrDateString,
   parseRelativeTime,
 };

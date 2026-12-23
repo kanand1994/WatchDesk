@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.5
+
+### Fixed
+- **Stale Portal OTP Reuse & Thread Extraction (`emailMonitor.js`)**: Removed the blind row-0 fallback that could immediately grab an older verification code whenever Outlook delivery took longer than ~8 seconds, tightened the timestamp window to the OTP request minute, added per-mailbox tracking of already-used OTPs (60-minute TTL), and scanned all reading-pane message bodies so grouped Outlook threads skip used codes and extract only fresh OTPs.
+- **Headless Server Audio Log Noise (`alarmPlayer.js`)**: Handled missing local Linux audio utilities (`pactl`, `paplay`, `espeak-ng`) quietly on headless servers so alarms do not emit repeated `ENOENT` errors while Web Console buzzers and Grafana OnCall continue operating normally.
+
 ## v1.4
 
 ### Changed

@@ -12,6 +12,7 @@ const players = new Set();
 let active = false;
 let generation = 0;
 let alarmTimer, controlTimer, speechTimer;
+let loggedMissingAudioBackend = false;
 
 // Background retry queue for Grafana Cloud OnCall in case network drops
 let phoneRetryTimer = null;
@@ -128,17 +129,42 @@ async function playLaptopAlarm(reason = '', options = {}) {
   const isReminder = options.alarmType === 'reminder';
   const baseVolume = resolveDutyEngineerVolume(options);
   const alarmVolume = isReminder ? Math.max(15, Math.round(baseVolume * 0.35)) : baseVolume;
-  try { audio.setVolume(alarmVolume); } catch (error) { logger.error('Volume control failed: ' + error.message); }
+  try {
+    audio.setVolume(alarmVolume);
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      if (!loggedMissingAudioBackend) {
+        loggedMissingAudioBackend = true;
+        logger.info('No server-side audio mixer installed; relying on Web Console buzzer and Grafana OnCall.');
+      }
+      if (process.env.HEADLESS === 'true') {
+        stopLocalAudio();
+        return;
+      }
+    } else {
+      logger.error('Volume control failed: ' + error.message);
+    }
+  }
   const messages = getSpeechMessagesForReason(reason, options.alarmType);
   let nextMessage = 0;
   function launch(speech) {
     if (current !== generation) return;
     const child = audio.play(speech ? messages[nextMessage++ % messages.length] : undefined);
     players.add(child);
-    child.on('error', error => logger.error('Audio launch failed: ' + error.message));
+    child.on('error', error => {
+      if (error?.code === 'ENOENT') {
+        child._missingBinary = true;
+        if (!loggedMissingAudioBackend) {
+          loggedMissingAudioBackend = true;
+          logger.info('No server-side audio player installed; relying on Web Console buzzer and Grafana OnCall.');
+        }
+        return;
+      }
+      logger.error('Audio launch failed: ' + error.message);
+    });
     child.once('close', code => {
       players.delete(child);
-      if (current !== generation) return;
+      if (current !== generation || child._missingBinary) return;
       if (code !== 0) {
         logger.error('Audio process stopped unexpectedly: ' + code);
         return;

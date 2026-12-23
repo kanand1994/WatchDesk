@@ -25,7 +25,7 @@ let adminAutoRefreshTimer = null;
 let adminAutoRefreshInFlight = false;
 let adminNextRefreshAt = 0;
 let adminLastUpdatedAt = null;
-let currentVersionLabel = 'v1.4';
+let currentVersionLabel = 'v1.5';
 const ADMIN_REFRESH_INTERVAL_MS = 5000;
 
 function updateAppVersionInfo(versionInfo) {
@@ -3276,7 +3276,7 @@ async function loadAuditsTable() {
 document.getElementById('appInfoBtn')?.addEventListener('click', () => {
   const modal = document.getElementById('appInfoModal');
   const verEl = document.getElementById('appInfoVersion');
-  if (verEl) verEl.textContent = currentVersionLabel || 'v1.4';
+  if (verEl) verEl.textContent = currentVersionLabel || 'v1.5';
   modal?.classList.remove('hidden');
 });
 
