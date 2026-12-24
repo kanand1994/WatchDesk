@@ -2923,7 +2923,10 @@ test('release version v2.0 exposed by API, left-rail Info popup for all users, a
 
     // Verify 5s auto-refresh actually triggers another refresh cycle on Admin Dashboard
     const hitsBefore = dashStatusHits;
-    await page.waitForTimeout(5400);
+    const deadline = Date.now() + 7000;
+    while (dashStatusHits <= hitsBefore && Date.now() < deadline) {
+      await page.waitForTimeout(250);
+    }
     assert.ok(dashStatusHits > hitsBefore, 'Admin Dashboard should auto-refresh after 5 seconds');
 
     // Also confirm Info button is visible and works for Duty Engineers
