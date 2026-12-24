@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.0
+
+### Added
+- **Incident Email Table Extraction & Outbound International Call Counting (`emailMonitor.js`, `portalChecker.js`, `automationWorker.js`, Watch Desk Web UI)**:
+  - Automatically opens newly detected `Active Security Incident Detected` emails in Outlook Web and extracts `Event ID`, `Extension` (strictly from the `Extension` table column), and `Incident Created At`.
+  - Immediately verifies the `Event ID` in Assertion Portal Incident Viewer (alerting Duty Engineer with normal Web UI buzzer and skipping if not found), and when `Extension` is blank, opens the row's `(i)` modal to confirm `Extension` is blank before skipping with `0 calls made`.
+  - When `Extension` is present, navigates Dashboard → `Calls Screened` circle → `OUTBOUND` → `Filter` (`Calling number` = extension, `Start time` = `Incident Created At` converted to IST − 1 minute, `End time` = EOD `23:59`, `Yesterday`–`Today` range when crossing midnight), paginates all rows, counts `Called number` entries with ≥ 10 digits excluding `+230...`, `020230...`, and ≤ 8-digit numbers (including duplicates, ignoring dispositions), and displays the call count and full called-numbers list in the new **Incident Outbound Call Analysis** table and alarm banner on Watch Desk Web UI (leaving Grafana OnCall and hourly Teams messages unchanged).
+
+### Fixed
+- **Visible `react-date-range` Calendar Selection (`portalChecker.js`)**: Targeted `.rdrCalendarWrapper:visible` with Playwright clicks in `clickRdrDay` so `Yesterday` → `Today` range selection reliably updates React state across midnight.
+- **Dead Code Cleanup (`emailMonitor.js`)**: Removed unused `clearUsedOtpCache` helper.
+
 ## v1.5
 
 ### Fixed

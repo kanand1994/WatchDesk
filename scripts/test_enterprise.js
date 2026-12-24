@@ -1895,7 +1895,7 @@ test('clean handover worker shutdown waits for active run, cancels OTP polls, an
     require: (id) => wMocks[id] || realWorkerReq(id),
     module: { exports: {} },
     exports: {},
-    process, console, Date, Set, Map, Promise, setTimeout, clearTimeout,
+    process, console, Date, Array, Set, Map, Promise, setTimeout, clearTimeout,
   });
   wCtx.exports = wCtx.module.exports;
   vm.runInContext(fs.readFileSync(workerPath, 'utf8'), wCtx);
@@ -1929,7 +1929,7 @@ test('clean handover worker shutdown waits for active run, cancels OTP polls, an
     },
     module: { exports: {} },
     exports: {},
-    process, console, Date, Set, Map, Promise, setTimeout, clearTimeout,
+    process, console, Date, Array, Set, Map, Promise, setTimeout, clearTimeout,
   });
   emCtx.exports = emCtx.module.exports;
   vm.runInContext(fs.readFileSync(emPath, 'utf8') + '\nglobalThis.maybeRefreshOutlookTab = maybeRefreshOutlookTab;', emCtx);
@@ -2245,6 +2245,7 @@ test('permanent user deletion and date-aware weekly roster reassignment + templa
   });
   assert.equal(activeDeleteErr.status, 400);
   await hm.stopShift(readyTemp, 'Test cleanup');
+  db.clearRosterOverride(delCur.shiftDate, delCur.startTime);
 
   // 2. Date-aware roster reassignment & clean baseline rotation (no false "Reassigned")
   // First set weekly template Wednesday 20:00 to eng1 so overriding 2026-12-16 is a real reassignment
@@ -2841,23 +2842,23 @@ test('self-claimed handover without request records HANDOVER_NOT_GIVEN and HANDO
   }
 });
 
-test('release version v1.5 exposed by API, left-rail Info popup for all users, and Admin Dashboard-only 5s auto-refresh pill', async () => {
+test('release version v2.0 exposed by API, left-rail Info popup for all users, and Admin Dashboard-only 5s auto-refresh pill', async () => {
   const { chromium } = require('playwright');
   const pkg = require('../package.json');
-  assert.equal(pkg.releaseVersion, '1.5');
-  assert.equal(pkg.version, '1.5.0');
+  assert.equal(pkg.releaseVersion, '2.0');
+  assert.equal(pkg.version, '2.0.0');
   assert.equal(pkg.patchNumber, undefined);
   assert.equal(fs.existsSync(path.join(__dirname, '..', 'PATCH')), false);
 
   const healthRes = await simulateRequest('/api/health');
   assert.equal(healthRes.status, 200);
-  assert.equal(healthRes.body.version, '1.5');
+  assert.equal(healthRes.body.version, '2.0');
   assert.equal(healthRes.body.patchNumber, undefined);
-  assert.equal(healthRes.body.versionLabel, 'v1.5');
+  assert.equal(healthRes.body.versionLabel, 'v2.0');
 
   const statusRes = await simulateRequest('/api/status');
   assert.equal(statusRes.status, 200);
-  assert.equal(statusRes.body.versionInfo?.label, 'v1.5');
+  assert.equal(statusRes.body.versionInfo?.label, 'v2.0');
 
   const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'));
   const styleCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'));
@@ -2872,11 +2873,11 @@ test('release version v1.5 exposed by API, left-rail Info popup for all users, a
       if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
       if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
       if (u.includes('/api/auth/me')) {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 1, username: 'admin', name: 'Admin', role: 'ADMIN', totpEnabled: true }, versionInfo: { version: '1.5', label: 'v1.5' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 1, username: 'admin', name: 'Admin', role: 'ADMIN', totpEnabled: true }, versionInfo: { version: '2.0', label: 'v2.0' } }) });
       }
       if (u.includes('/api/status')) {
         dashStatusHits += 1;
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.5', label: 'v1.5' } }, versionInfo: { version: '1.5', label: 'v1.5' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '2.0', label: 'v2.0' } }, versionInfo: { version: '2.0', label: 'v2.0' } }) });
       }
       if (u.includes('/api/users')) {
         return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ users: [] }) });
@@ -2905,11 +2906,11 @@ test('release version v1.5 exposed by API, left-rail Info popup for all users, a
     });
     assert.equal(railOrderOk, true);
 
-    // Click Info button -> popup displays Watch Desk and v1.5
+    // Click Info button -> popup displays Watch Desk and v2.0
     await page.click('#appInfoBtn');
     assert.equal(await page.isVisible('#appInfoModal'), true);
     assert.equal((await page.textContent('#appInfoName')).trim(), 'Watch Desk');
-    assert.equal((await page.textContent('#appInfoVersion')).trim(), 'v1.5');
+    assert.equal((await page.textContent('#appInfoVersion')).trim(), 'v2.0');
     await page.click('#appInfoModal .closeModalBtn');
     assert.equal(await page.isVisible('#appInfoModal'), false);
 
@@ -2932,10 +2933,10 @@ test('release version v1.5 exposed by API, left-rail Info popup for all users, a
       if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
       if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
       if (u.includes('/api/auth/me')) {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 2, username: 'eng1', name: 'Eng 1', role: 'DUTY_ENGINEER', totpEnabled: true, microsoftConnected: true, alarmVolumePercent: 45 }, versionInfo: { version: '1.5', label: 'v1.5' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 2, username: 'eng1', name: 'Eng 1', role: 'DUTY_ENGINEER', totpEnabled: true, microsoftConnected: true, alarmVolumePercent: 45 }, versionInfo: { version: '2.0', label: 'v2.0' } }) });
       }
       if (u.includes('/api/status')) {
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '1.5', label: 'v1.5' } }, versionInfo: { version: '1.5', label: 'v1.5' } }) });
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, versionInfo: { version: '2.0', label: 'v2.0' } }, versionInfo: { version: '2.0', label: 'v2.0' } }) });
       }
       if (u.includes('/api/stream')) {
         return route.fulfill({ status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: ': ok\n\n' });
@@ -2951,7 +2952,7 @@ test('release version v1.5 exposed by API, left-rail Info popup for all users, a
     await engPage.click('#appInfoBtn');
     assert.equal(await engPage.isVisible('#appInfoModal'), true);
     assert.equal((await engPage.textContent('#appInfoName')).trim(), 'Watch Desk');
-    assert.equal((await engPage.textContent('#appInfoVersion')).trim(), 'v1.5');
+    assert.equal((await engPage.textContent('#appInfoVersion')).trim(), 'v2.0');
     await engPage.close();
   } finally {
     await browser.close();
@@ -3068,5 +3069,431 @@ test('OTP polling rejects stale top-row verification emails, skips already-used 
     assert.equal(retryRes, null, 'Already-used OTP m9x2qp must not be reused on subsequent retry');
   } finally {
     await browser.close();
+  }
+});
+
+test('email incident table extraction, IST-1m filter window, international call counting, and portal call verification flow', async () => {
+  const vm = require('node:vm');
+  const { createRequire } = require('node:module');
+  const { chromium } = require('playwright');
+  const { extractIncidentReportRowsFromTables, parseEmailIncidentCreatedAtMs } = require('../src/emailMonitor');
+  const {
+    computeOutboundFilterWindow,
+    isCountableInternationalNumber,
+    countInternationalCalls,
+  } = require('../src/portalChecker');
+
+  // 1. Email table extraction: blank extension vs populated Extension column (ignoring Details)
+  const sampleTables = [
+    [
+      ['Event ID', 'Incident Name', 'SBC Targeted', 'Incident Created At', 'Attacker source', 'Extension', 'Details'],
+      ['42083907-0883-42ac-bd22-ca403cd66858', 'Remote worker enumeration', 'SBCE_20210706_10.177.0.41', 'Wed Dec 23 2026 12:36:56 GMT+0000', '41.207.52.242', '', 'Extension: "9999"\nCOUNT: 5'],
+      ['438bee69-5dcc-4601-b169-1f282f59d8be', 'Remote worker enumeration', 'SBC-HA_10.187.0.42', 'Fri Nov 13 2026 06:37:31 GMT+0000', '156.38.17.226', '4007', 'Extension: "4007"\nCOUNT: 8'],
+    ],
+  ];
+  const parsedRows = extractIncidentReportRowsFromTables(sampleTables);
+  assert.equal(parsedRows.length, 2);
+  assert.equal(parsedRows[0].eventId, '42083907-0883-42ac-bd22-ca403cd66858');
+  assert.equal(parsedRows[0].extension, '', 'Must read strictly from Extension column, never Details');
+  assert.equal(parsedRows[0].incidentCreatedAtMs, Date.UTC(2026, 11, 23, 12, 36, 56));
+  assert.equal(parsedRows[1].eventId, '438bee69-5dcc-4601-b169-1f282f59d8be');
+  assert.equal(parsedRows[1].extension, '4007');
+  assert.equal(parsedRows[1].incidentCreatedAtMs, parseEmailIncidentCreatedAtMs('Fri Nov 13 2026 06:37:31 GMT+0000'));
+
+  // 2. IST - 1 minute conversion, EOD 23:59, and midnight rollover detection
+  const dec23Utc = Date.UTC(2026, 11, 23, 12, 36, 56); // 18:06:56 IST on 2026-12-23
+  const winSameDay = computeOutboundFilterWindow(dec23Utc, Date.UTC(2026, 11, 23, 12, 38, 0));
+  assert.equal(winSameDay.startLocal, '2026-12-23T18:05');
+  assert.equal(winSameDay.endLocal, '2026-12-23T23:59');
+  assert.equal(winSameDay.spansYesterday, false);
+
+  const midnightCrossingUtc = Date.UTC(2026, 11, 23, 18, 30, 30); // 00:00:30 IST on 2026-12-24 -> -1m = 23:59 on 2026-12-23
+  const winMidnight = computeOutboundFilterWindow(midnightCrossingUtc, Date.UTC(2026, 11, 23, 18, 32, 0));
+  assert.equal(winMidnight.startLocal, '2026-12-23T23:59');
+  assert.equal(winMidnight.endLocal, '2026-12-24T23:59');
+  assert.equal(winMidnight.spansYesterday, true);
+
+  // 3. International Called number filtering (+230, 020230, <= 8 / < 10 digits ignored; >= 10 digits & duplicates counted)
+  assert.equal(isCountableInternationalNumber('+23059301548'), false);
+  assert.equal(isCountableInternationalNumber('02023059301548'), false);
+  assert.equal(isCountableInternationalNumber('54772067'), false);
+  assert.equal(isCountableInternationalNumber('8912'), false);
+  assert.equal(isCountableInternationalNumber('+447911123456'), true);
+  assert.equal(isCountableInternationalNumber('00447911123456'), true);
+  assert.equal(isCountableInternationalNumber('919876543210'), true);
+
+  const counted = countInternationalCalls([
+    '+23059301548',
+    '02023054772067',
+    '54772067',
+    '+447911123456',
+    '919876543210',
+    '+447911123456', // duplicate row must still count
+  ]);
+  assert.equal(counted.callsMade, 3);
+  assert.deepEqual(counted.calledNumbers, ['+447911123456', '919876543210', '+447911123456']);
+
+  // 4. Full Playwright portal verification flow across all 3 scenarios
+  const portalPath = path.join(__dirname, '..', 'src', 'portalChecker.js');
+  const realPortalReq = createRequire(portalPath);
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    let scenario = 'no_ext';
+    let lastFilterSubmitted = null;
+
+    await page.route('https://portal.assertion.cloud/**', async (route) => {
+      const u = new URL(route.request().url());
+      if (u.pathname.includes('/session/signin')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'text/html',
+          body: `
+            <input type="email" name="email" />
+            <button type="button" onclick="document.getElementById('otpBox').style.display='block'">Sign In</button>
+            <div id="otpBox" style="display:none">
+              <input name="password" placeholder="Verification code" />
+              <button type="button" onclick="window.location.href='/summary-report'">Verify Code</button>
+            </div>
+          `,
+        });
+      }
+      if (u.pathname.includes('/incident-viewer')) {
+        const rowsHtml = scenario === 'not_found'
+          ? `<tr><td colspan="6">No data found</td></tr>`
+          : `<tr>
+              <td>42083907-0883-42ac-bd22-ca403cd66858</td>
+              <td>Remote worker enumeration</td>
+              <td>RESOLVED</td>
+              <td>23-Dec-2026 18:06:56</td>
+              <td>23-Dec-2026 17:34:36</td>
+              <td><button type="button" onclick="document.getElementById('dlg').style.display='block'"><span class="material-icons">info</span></button></td>
+            </tr>`;
+        const extVal = scenario === 'no_ext' ? '' : '4007';
+        return route.fulfill({
+          status: 200,
+          contentType: 'text/html',
+          body: `
+            <a href="/summary-report">Dashboard</a>
+            <button type="button" onclick="document.getElementById('cal').style.display='block'">Select date range</button>
+            <div id="cal" style="display:none" class="rdrCalendarWrapper">
+              <button class="rdrStaticRange">Today</button>
+              <button class="rdrDay"><span class="rdrDayNumber"><span>23</span></span></button>
+              <button class="rdrDay"><span class="rdrDayNumber"><span>24</span></span></button>
+              <button type="button" onclick="fetch('/api/getactiveSecurityIncidents').catch(()=>{});document.getElementById('cal').style.display='none'">Submit</button>
+            </div>
+            <table><tbody>${rowsHtml}</tbody></table>
+            <div id="dlg" role="dialog" style="display:none">
+              <span>Investigation Details</span>
+              <span>Extension</span><span>${extVal}</span>
+            </div>
+          `,
+        });
+      }
+      if (u.pathname.includes('/summary-report')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'text/html',
+          body: `
+            <h3>Calls Screened</h3>
+            <a href="/calls-screened?direction=IN"><div><span>11,038</span><span>Calls</span></div></a>
+          `,
+        });
+      }
+      if (u.pathname.includes('/calls-screened')) {
+        return route.fulfill({
+          status: 200,
+          contentType: 'text/html',
+          body: `
+            <button role="tab" id="tabIn" aria-selected="true" onclick="this.setAttribute('aria-selected','true');document.getElementById('tabOut').setAttribute('aria-selected','false');window.__dir='IN'">INBOUND</button>
+            <button role="tab" id="tabOut" aria-selected="false" onclick="this.setAttribute('aria-selected','true');document.getElementById('tabIn').setAttribute('aria-selected','false');window.__dir='OUT';fetch('/api/callScreenedTableStats').catch(()=>{})">OUTBOUND</button>
+            <button type="button" onclick="document.getElementById('filterDlg').style.display='block'">Filter</button>
+            <div id="filterDlg" role="dialog" style="display:none">
+              <form onsubmit="event.preventDefault(); window.__applyFilter();">
+                <div><p>Calling number</p><input id="fCaller" type="text" /></div>
+                <div><p>Start time (Asia/Calcutta)</p><input id="fStart" type="datetime-local" value="2026-12-23T00:00" /></div>
+                <div><p>End time (Asia/Calcutta)</p><input id="fEnd" type="datetime-local" value="2026-12-23T23:59" /></div>
+                <button type="submit">Apply filter</button>
+              </form>
+            </div>
+            <table>
+              <thead><tr><th>Calling number</th><th>Called number</th><th>Defender Disposition</th></tr></thead>
+              <tbody id="csBody"><tr><td>100</td><td>8912</td><td>ALLOWED</td></tr></tbody>
+            </table>
+            <button aria-label="Go to next page" id="nextPageBtn" disabled onclick="window.__loadPage2()">Next</button>
+            <script>
+              window.__dir = 'IN';
+              window.__applyFilter = function() {
+                window.__lastFilter = {
+                  dir: window.__dir,
+                  caller: document.getElementById('fCaller').value,
+                  start: document.getElementById('fStart').value,
+                  end: document.getElementById('fEnd').value,
+                };
+                document.getElementById('filterDlg').style.display = 'none';
+                document.getElementById('csBody').innerHTML =
+                  '<tr><td>4007</td><td>+23059301548</td><td>ALLOWED</td></tr>' +
+                  '<tr><td>4007</td><td>02023054772067</td><td>BLOCKED</td></tr>' +
+                  '<tr><td>4007</td><td>54772067</td><td>ALLOWED</td></tr>' +
+                  '<tr><td>4007</td><td>+447911123456</td><td>BLOCKED</td></tr>';
+                document.getElementById('nextPageBtn').disabled = false;
+                fetch('/api/callScreenedTableStats').catch(()=>{});
+              };
+              window.__loadPage2 = function() {
+                document.getElementById('csBody').innerHTML =
+                  '<tr><td>4007</td><td>919876543210</td><td>ALLOWED</td></tr>' +
+                  '<tr><td>4007</td><td>+447911123456</td><td>ALLOWED</td></tr>';
+                document.getElementById('nextPageBtn').disabled = true;
+                fetch('/api/callScreenedTableStats').catch(()=>{});
+              };
+            </script>
+          `,
+        });
+      }
+      return route.fulfill({ status: 200, body: 'ok' });
+    });
+
+    const pMocks = {
+      './logger': new Proxy({}, { get: () => () => {} }),
+      './config': {
+        getSettings: () => ({
+          clients: [{
+            id: 'mt',
+            name: 'MT',
+            supported: true,
+            config: {
+              portalUrl: 'https://portal.assertion.cloud/session/signin',
+              incidentViewerUrl: 'https://portal.assertion.cloud/incident-viewer',
+              portalLoginEmail: 'poc_mt@assertion.cloud',
+            },
+          }],
+        }),
+      },
+      './browserSession': {
+        createIsolatedPortalContext: async () => ({
+          newPage: async () => page,
+          close: async () => {},
+        }),
+      },
+      './emailMonitor': {
+        requestOtpFromMailbox: async () => 'ab12cd',
+      },
+    };
+    const pCtx = vm.createContext({
+      require: (id) => pMocks[id] || realPortalReq(id),
+      module: { exports: {} },
+      exports: {},
+      process, console, Date, Array, Set, Map, Promise, setTimeout, clearTimeout, URL,
+    });
+    pCtx.exports = pCtx.module.exports;
+    vm.runInContext(fs.readFileSync(portalPath, 'utf8'), pCtx);
+    const { verifyIncidentAndCountOutboundCalls } = pCtx.module.exports;
+
+    // A) Blank extension -> confirms Event ID + (i) modal Extension is blank -> skips Calls Screened
+    scenario = 'no_ext';
+    const resNoExt = await verifyIncidentAndCountOutboundCalls({
+      eventId: '42083907-0883-42ac-bd22-ca403cd66858',
+      emailExtension: '',
+      incidentCreatedAtMs: dec23Utc,
+      portalEmail: 'poc_mt@assertion.cloud',
+    });
+    assert.equal(resNoExt.status, 'NO_EXTENSION');
+    assert.equal(resNoExt.callsMade, 0);
+    assert.deepEqual([...resNoExt.calledNumbers], []);
+
+    // B) Not found on portal -> returns NOT_FOUND_ON_PORTAL
+    scenario = 'not_found';
+    const resNotFound = await verifyIncidentAndCountOutboundCalls({
+      eventId: '42083907-0883-42ac-bd22-ca403cd66858',
+      emailExtension: '4007',
+      incidentCreatedAtMs: dec23Utc,
+      portalEmail: 'poc_mt@assertion.cloud',
+    });
+    assert.equal(resNotFound.status, 'NOT_FOUND_ON_PORTAL');
+    assert.equal(resNotFound.callsMade, null);
+
+    // C) Extension present -> navigates Dashboard -> Calls Screened -> OUTBOUND -> Filter -> counts across pages
+    scenario = 'has_ext';
+    const resExt = await verifyIncidentAndCountOutboundCalls({
+      eventId: '438bee69-5dcc-4601-b169-1f282f59d8be',
+      emailExtension: '4007',
+      incidentCreatedAtMs: dec23Utc,
+      portalEmail: 'poc_mt@assertion.cloud',
+    });
+    // Note: in mock /incident-viewer row ID is 42083907..., so let's query with that Event ID + extension 4007
+    const resExtMatched = await verifyIncidentAndCountOutboundCalls({
+      eventId: '42083907-0883-42ac-bd22-ca403cd66858',
+      emailExtension: '4007',
+      incidentCreatedAtMs: dec23Utc,
+      portalEmail: 'poc_mt@assertion.cloud',
+    });
+    lastFilterSubmitted = await page.evaluate(() => window.__lastFilter);
+    assert.equal(resExt.status, 'NOT_FOUND_ON_PORTAL');
+    assert.equal(resExtMatched.status, 'COMPLETED');
+    assert.equal(lastFilterSubmitted.dir, 'OUT', 'Must click OUTBOUND before filtering');
+    assert.equal(lastFilterSubmitted.caller, '4007');
+    assert.equal(lastFilterSubmitted.start, '2026-12-23T18:05');
+    assert.match(lastFilterSubmitted.end, /T23:59$/);
+    assert.equal(resExtMatched.callsMade, 3);
+    assert.deepEqual([...resExtMatched.calledNumbers], ['+447911123456', '919876543210', '+447911123456']);
+
+    await context.close();
+  } finally {
+    await browser.close();
+  }
+
+  // 5. AutomationWorker executes call verification once per incident Event ID without re-triggering OnCall or changing Teams format
+  const workerPath = path.join(__dirname, '..', 'src', 'server', 'automationWorker.js');
+  const realWReq = createRequire(workerPath);
+  let verifyCalls = 0;
+  const triggeredAlarms = [];
+  const statusUpdates = [];
+  let currentBroadcasterStatus = { alarmActive: false, alarmReason: null };
+  const wMocks = {
+    '../logger': new Proxy({}, { get: () => () => {} }),
+    '../networkMonitor': { isInternetAvailable: async () => true },
+    '../alarmPlayer': { triggerFullAlarm: async () => {}, stopAlarm() {} },
+    '../browserSession': { closeBrowser: async () => {}, setActiveSessionUser() {} },
+    './broadcaster': {
+      getStatus: () => currentBroadcasterStatus,
+      updateStatus: (patch) => {
+        currentBroadcasterStatus = { ...currentBroadcasterStatus, ...patch };
+        statusUpdates.push(patch);
+      },
+      clearFrames() {},
+    },
+    '../portalChecker': {
+      checkMultiplePortalIncidents: async () => [],
+      verifyIncidentAndCountOutboundCalls: async ({ eventId, emailExtension }) => {
+        verifyCalls += 1;
+        return {
+          portalEmail: 'poc_mt@assertion.cloud',
+          status: 'COMPLETED',
+          eventId,
+          extension: emailExtension,
+          callsMade: 2,
+          calledNumbers: ['+447911123456', '919876543210'],
+          startTimeIst: '2026-12-23T18:05',
+          endTimeIst: '2026-12-23T23:59',
+        };
+      },
+    },
+    '../emailMonitor': {
+      getEmailIncidentKeys: realWReq('../emailMonitor').getEmailIncidentKeys,
+      checkMultipleIncidentEmails: async () => [{
+        mailbox: 'status-monitor@assertion.cloud',
+        ok: true,
+        result: {
+          mailbox: 'status-monitor@assertion.cloud',
+          found: true,
+          emails: [{
+            convId: 'conv-call-1',
+            subject: 'Active Security Incident Detected until 12-23-2026 12:36:59',
+            receivedMs: dec23Utc,
+            reportRows: [{
+              eventId: '438bee69-5dcc-4601-b169-1f282f59d8be',
+              extension: '4007',
+              incidentCreatedAtRaw: 'Wed Dec 23 2026 12:36:56 GMT+0000',
+              incidentCreatedAtMs: dec23Utc,
+            }],
+          }],
+          coverage: { start: dec23Utc - 120000, end: dec23Utc + 60000 },
+        },
+      }],
+    },
+    '../teamsNotifier': {
+      formatStatusMessage: realWReq('../teamsNotifier').formatStatusMessage,
+      sendTeamsMessages: async () => true,
+    },
+    '../config': {
+      getSettings: () => ({
+        clients: [{
+          id: 'mt',
+          name: 'MT',
+          supported: true,
+          config: {
+            monitoredEmail: 'status-monitor@assertion.cloud',
+            portalLoginEmail: 'poc_mt@assertion.cloud',
+            portalUrl: 'https://portal.assertion.cloud/session/signin',
+            incidentViewerUrl: 'https://portal.assertion.cloud/incident-viewer',
+            emailCheckIntervalMinutes: 2,
+            portalCheckIntervalMinutes: 5,
+          },
+        }],
+      }),
+      getClientById: () => null,
+      normalizeClientSelection: realWReq('../config').normalizeClientSelection,
+    },
+  };
+  const wCtx = vm.createContext({
+    require: (id) => wMocks[id] || realWReq(id),
+    module: { exports: {} },
+    exports: {},
+    process, console, Date, Array, Set, Map, Promise, setTimeout, clearTimeout,
+  });
+  wCtx.exports = wCtx.module.exports;
+  vm.runInContext(fs.readFileSync(workerPath, 'utf8'), wCtx);
+  const w = new wCtx.module.exports.AutomationWorker();
+  w.running = true;
+  w.runId = 1;
+  w.selection = realWReq('../config').normalizeClientSelection(['mt'], wMocks['../config'].getSettings());
+  w.clientIdByMonitoredEmail.set('status-monitor@assertion.cloud', 'mt');
+  w.triggerAlarm = async (reason, opts = {}) => {
+    triggeredAlarms.push({ reason, opts });
+    currentBroadcasterStatus = { ...currentBroadcasterStatus, alarmActive: true, alarmReason: reason };
+  };
+
+  await w.runEmailCheck(1);
+  assert.match(currentBroadcasterStatus.alarmReason, /2 international call\(s\) made/);
+  assert.match(currentBroadcasterStatus.alarmReason, /\+447911123456, 919876543210/);
+
+  // Repeat scan for same incident Event ID (even if alertedEmails cleared) must NOT re-run portal call check
+  w.alertedEmails.clear();
+  await w.runEmailCheck(1);
+
+  assert.equal(verifyCalls, 1, 'Portal call verification must run strictly once per incident Event ID');
+  assert.equal(w.incidentCallReports.length, 1);
+  assert.equal(w.incidentCallReports[0].callsMade, 2);
+  assert.deepEqual([...w.incidentCallReports[0].calledNumbers], ['+447911123456', '919876543210']);
+
+  // 6. Verify Duty Engineer UI renders Incident Outbound Call Analysis section & called number chips
+  const uiBrowser = await chromium.launch();
+  try {
+    const uiPage = await uiBrowser.newPage();
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'));
+    const styleCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'));
+    const appJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'));
+    await uiPage.route('**/*', async (route) => {
+      const u = route.request().url();
+      if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
+      if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
+      if (u.includes('/api/auth/me')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 2, username: 'eng1', name: 'Eng 1', role: 'DUTY_ENGINEER', totpEnabled: true, microsoftConnected: true, alarmVolumePercent: 45 } }) });
+      }
+      if (u.includes('/api/status')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'RUNNING', activeEngineer: { id: 2, username: 'eng1', name: 'Eng 1' }, incidentCallReports: [] } }) });
+      }
+      if (u.includes('/api/stream')) {
+        return route.fulfill({ status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: ': ok\n\n' });
+      }
+      if (u.includes('/api/')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ users: [], settings: { clients: [] }, roster: { days: [], slots: [] } }) });
+      }
+      return route.fulfill({ status: 200, contentType: 'text/html', body: indexHtml });
+    });
+    await uiPage.addInitScript(() => localStorage.setItem('incident_auth_token', 'fake-eng'));
+    await uiPage.goto('http://watchdesk.test/', { waitUntil: 'networkidle' });
+    assert.equal(await uiPage.isVisible('#incidentCallAnalysisSection'), false);
+
+    await uiPage.evaluate((reports) => {
+      applyStatus({ state: 'RUNNING', activeEngineer: { id: 2, username: 'eng1', name: 'Eng 1' }, incidentCallReports: reports });
+    }, w.incidentCallReports);
+
+    assert.equal(await uiPage.isVisible('#incidentCallAnalysisSection'), true);
+    const chips = await uiPage.locator('.call-number-chip').allTextContents();
+    assert.deepEqual(chips, ['+447911123456', '919876543210']);
+  } finally {
+    await uiBrowser.close();
   }
 });

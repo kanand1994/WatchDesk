@@ -408,6 +408,32 @@
         </div>
       </section>
 
+      <!-- Incident Outbound Call Analysis (Displayed to Duty Engineer when incidents occur) -->
+      <section id="incidentCallAnalysisSection" class="settings-card settings-card-wide hidden" style="margin-bottom: 1rem;">
+        <div class="panel-header" style="margin-bottom: 0.65rem;">
+          <div>
+            <h3>Incident Outbound Call Analysis</h3>
+            <p class="subtitle">International outbound calls (&ge; 10 digits, excluding +230 / 020230 / &le; 8-digit local numbers) checked from Incident Created At &minus; 1m.</p>
+          </div>
+          <span id="incidentCallReportCount" class="tag">0 Reports</span>
+        </div>
+        <div class="table-responsive">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Checked (IST)</th>
+                <th>Event ID</th>
+                <th>Extension</th>
+                <th>Calls Made</th>
+                <th>Called Numbers</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody id="incidentCallReportsBody"></tbody>
+          </table>
+        </div>
+      </section>
+
       <!-- Live Terminal Console -->
       <section class="terminal-section">
         <div class="terminal-header">
@@ -1618,7 +1644,7 @@
         </svg>
       </div>
       <h3 id="appInfoName" class="app-info-title">Watch Desk</h3>
-      <div id="appInfoVersion" class="app-info-version">v1.5</div>
+      <div id="appInfoVersion" class="app-info-version">v2.0</div>
       <div class="modal-footer" style="justify-content: center; margin-top: 1.35rem;">
         <button type="button" class="btn btn-primary btn-sm closeModalBtn">Close</button>
       </div>

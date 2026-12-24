@@ -24,6 +24,7 @@ let currentStatus = {
   alarmReason: null,
   alarmTargetUserId: null,
   activePortalIncidents: [],
+  incidentCallReports: [],
   lastEmailCheck: null,
   lastPortalCheck: null,
   lastHourlyReport: null,

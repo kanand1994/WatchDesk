@@ -4,7 +4,7 @@ process.env.TZ = process.env.TZ || 'Asia/Kolkata';
 
 const logger = require('../logger');
 const { checkMultipleIncidentEmails, getEmailIncidentKeys, cancelPendingOtpPolls } = require('../emailMonitor');
-const { checkMultiplePortalIncidents } = require('../portalChecker');
+const { checkMultiplePortalIncidents, verifyIncidentAndCountOutboundCalls } = require('../portalChecker');
 const { triggerFullAlarm, stopAlarm } = require('../alarmPlayer');
 const { sendTeamsMessages, formatStatusMessage } = require('../teamsNotifier');
 const { closeBrowser, setActiveSessionUser } = require('../browserSession');
@@ -72,6 +72,8 @@ class AutomationWorker {
     this.runId = 0;
     this.alertedEmails = new Set();
     this.alertedPortalEvents = new Set();
+    this.processedCallCheckEvents = new Set();
+    this.incidentCallReports = [];
     this.hourlyBuckets = new Map();
     this.selection = {
       clientIds: [],
@@ -365,6 +367,7 @@ class AutomationWorker {
 
       const failedBoxes = [];
       const newIncidentSummaries = [];
+      const pendingCallVerifications = [];
 
       for (const item of scanResults) {
         if (!item.ok) {
@@ -380,6 +383,7 @@ class AutomationWorker {
             if (!alreadyAlerted) {
               for (const k of keys) this.alertedEmails.add(k);
               newIncidentSummaries.push(`[${item.mailbox}] ${e.subject}`);
+              pendingCallVerifications.push({ mailbox: item.mailbox, email: e });
             } else {
               logger.info(`Suppressing duplicate buzzer for already-alerted email in [${item.mailbox}]: "${e.subject}"`);
             }
@@ -390,6 +394,10 @@ class AutomationWorker {
       if (newIncidentSummaries.length > 0) {
         const detail = newIncidentSummaries.join(' | ');
         await this.triggerAlarm(`Incident email detected! ${detail}`);
+      }
+
+      if (pendingCallVerifications.length > 0) {
+        await this._runCallVerificationsForEmails(pendingCallVerifications, myRunId, myAbortSignal);
       }
 
       if (failedBoxes.length > 0) {
@@ -421,6 +429,153 @@ class AutomationWorker {
       });
       await this.triggerAlarm(`EMAIL MONITOR FAILURE: ${err.message}`);
       return false;
+    }
+  }
+
+  _getClientForMailbox(mailbox) {
+    const clean = String(mailbox || '').trim().toLowerCase();
+    const clientId = this.clientIdByMonitoredEmail.get(clean);
+    if (clientId) {
+      const matched = (this.selection.clients || []).find((c) => c.id === clientId);
+      if (matched) return matched;
+    }
+    return (this.selection.clients || []).find((c) => String(c.config?.monitoredEmail || '').toLowerCase() === clean) || null;
+  }
+
+  _pushIncidentCallReport(report) {
+    this.incidentCallReports.unshift(report);
+    if (this.incidentCallReports.length > 25) {
+      this.incidentCallReports.length = 25;
+    }
+    broadcaster.updateStatus({ incidentCallReports: [...this.incidentCallReports] });
+  }
+
+  async _runCallVerificationsForEmails(items = [], myRunId = this.runId, signal = null) {
+    if (typeof verifyIncidentAndCountOutboundCalls !== 'function') return;
+
+    for (const { mailbox, email } of items) {
+      if (!this.running || this.runId !== myRunId || signal?.aborted) break;
+      const client = this._getClientForMailbox(mailbox);
+      const portalEmail = client?.config?.portalLoginEmail || null;
+      const portalUrl = client?.config?.portalUrl || null;
+      const incidentViewerUrl = client?.config?.incidentViewerUrl || null;
+      const clientName = client?.name || 'MT';
+
+      const rows = Array.isArray(email?.reportRows) && email.reportRows.length > 0
+        ? email.reportRows
+        : (email?.eventId
+          ? [{
+              eventId: email.eventId,
+              extension: email.extension || '',
+              incidentCreatedAtRaw: email.incidentCreatedAtRaw || '',
+              incidentCreatedAtMs: email.incidentCreatedAtMs || email.receivedMs,
+            }]
+          : []);
+
+      if (rows.length === 0) {
+        const msg = `Could not parse Event ID / Incident Created At table from email [${mailbox}]: "${email?.subject || ''}".`;
+        logger.warn(msg);
+        this._pushIncidentCallReport({
+          id: `parse_err_${Date.now()}`,
+          clientName,
+          mailbox,
+          portalEmail: portalEmail || '',
+          eventId: '',
+          extension: '',
+          status: 'TABLE_PARSE_FAILED',
+          callsMade: null,
+          calledNumbers: [],
+          summary: msg,
+          checkedAt: new Date().toISOString(),
+        });
+        continue;
+      }
+
+      for (const row of rows) {
+        if (!this.running || this.runId !== myRunId || signal?.aborted) break;
+        const cleanEventId = String(row.eventId || '').trim();
+        const dedupeKey = `${client?.id || mailbox}|${cleanEventId.toLowerCase()}`;
+        if (this.processedCallCheckEvents.has(dedupeKey)) {
+          logger.info(`Call verification already executed once for Event ID ${cleanEventId}; skipping repeat.`);
+          continue;
+        }
+        this.processedCallCheckEvents.add(dedupeKey);
+        if (this.processedCallCheckEvents.size > 200) {
+          const oldest = this.processedCallCheckEvents.values().next().value;
+          this.processedCallCheckEvents.delete(oldest);
+        }
+
+        try {
+          const res = await verifyIncidentAndCountOutboundCalls({
+            eventId: cleanEventId,
+            emailExtension: row.extension || '',
+            incidentCreatedAtMs: row.incidentCreatedAtMs || email.receivedMs,
+            portalEmail,
+            portalUrl,
+            incidentViewerUrl,
+            signal,
+          });
+          if (!this.running || this.runId !== myRunId || signal?.aborted) break;
+
+          let summary = '';
+          if (res.status === 'NO_EXTENSION') {
+            summary = `Event ${res.eventId}: No extension in email & portal — 0 calls made.`;
+            logger.info(summary);
+          } else if (res.status === 'NOT_FOUND_ON_PORTAL') {
+            summary = `Event ${res.eventId}: Not found in Portal Incident Viewer — skipped outbound call check.`;
+            logger.warn(summary);
+          } else if (res.callsMade > 0) {
+            summary = `Event ${res.eventId} (Ext ${res.extension}): ${res.callsMade} international call(s) made — Called numbers: ${res.calledNumbers.join(', ')}`;
+            logger.alarm(summary);
+          } else {
+            summary = `Event ${res.eventId} (Ext ${res.extension}): 0 international calls made.`;
+            logger.info(summary);
+          }
+
+          this._pushIncidentCallReport({
+            id: `${dedupeKey}|${Date.now()}`,
+            clientName,
+            mailbox,
+            portalEmail: res.portalEmail || portalEmail || '',
+            eventId: res.eventId,
+            extension: res.extension || '',
+            status: res.status,
+            callsMade: res.callsMade,
+            calledNumbers: res.calledNumbers || [],
+            startTimeIst: res.startTimeIst || null,
+            endTimeIst: res.endTimeIst || null,
+            summary,
+            checkedAt: new Date().toISOString(),
+          });
+
+          const curStatus = typeof broadcaster.getStatus === 'function' ? broadcaster.getStatus() : {};
+          if (res.status === 'NOT_FOUND_ON_PORTAL') {
+            await this.triggerAlarm(summary, { skipPhoneAlert: true });
+          } else if (curStatus.alarmActive && curStatus.alarmReason) {
+            broadcaster.updateStatus({ alarmReason: `${curStatus.alarmReason} | ${summary}` });
+          } else if (res.callsMade > 0) {
+            await this.triggerAlarm(summary, { skipPhoneAlert: true });
+          }
+        } catch (err) {
+          if (!this.running || this.runId !== myRunId || signal?.aborted) break;
+          const errMsg = `Event ${cleanEventId}: Portal call verification failed — ${err.message}`;
+          logger.error(errMsg);
+          this._pushIncidentCallReport({
+            id: `${dedupeKey}|err|${Date.now()}`,
+            clientName,
+            mailbox,
+            portalEmail: portalEmail || '',
+            eventId: cleanEventId,
+            extension: row.extension || '',
+            status: 'CHECK_FAILED',
+            callsMade: null,
+            calledNumbers: [],
+            summary: errMsg,
+            checkedAt: new Date().toISOString(),
+          });
+          await this.triggerAlarm(errMsg, { skipPhoneAlert: true });
+        }
+      }
     }
   }
 
@@ -749,6 +904,7 @@ class AutomationWorker {
     this.alertedPortalEvents = new Set();
     if (!preserveHourlyBuckets) {
       this.hourlyBuckets = new Map();
+      this.incidentCallReports = [];
     } else {
       this._pruneOldBuckets();
     }
@@ -787,6 +943,7 @@ class AutomationWorker {
       lastEmailCheck: null,
       lastPortalCheck: null,
       selectedClients: this.selection.clientIds,
+      incidentCallReports: [...this.incidentCallReports],
     });
 
     const emailInterval = this._getEmailInterval();

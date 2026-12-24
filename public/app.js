@@ -25,7 +25,7 @@ let adminAutoRefreshTimer = null;
 let adminAutoRefreshInFlight = false;
 let adminNextRefreshAt = 0;
 let adminLastUpdatedAt = null;
-let currentVersionLabel = 'v1.5';
+let currentVersionLabel = 'v2.0';
 const ADMIN_REFRESH_INTERVAL_MS = 5000;
 
 function updateAppVersionInfo(versionInfo) {
@@ -1701,6 +1701,7 @@ function applyStatus(status) {
   document.getElementById('metricPortalCount').textContent = status.portalCheckCount || 0;
   document.getElementById('metricTeamsCount').textContent = status.teamsMsgCount || 0;
   document.getElementById('metricAlarmCount').textContent = status.alarmCount || 0;
+  renderIncidentCallReports(status.incidentCallReports || []);
 
   if (status.lastEmailCheck) {
     document.getElementById('metricEmailLast').textContent = `Last scan: ${new Date(status.lastEmailCheck).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })}`;
@@ -1952,6 +1953,53 @@ function applyStatus(status) {
     alarmBanner?.classList.remove('resolved-banner', 'reminder-banner');
     alarmBanner?.classList.add('hidden');
     stopBuzzer();
+  }
+}
+
+function renderIncidentCallReports(reports = []) {
+  const section = document.getElementById('incidentCallAnalysisSection');
+  const tbody = document.getElementById('incidentCallReportsBody');
+  const countEl = document.getElementById('incidentCallReportCount');
+  if (!section || !tbody) return;
+
+  if (!Array.isArray(reports) || reports.length === 0) {
+    section.classList.add('hidden');
+    tbody.innerHTML = '';
+    if (countEl) countEl.textContent = '0 Reports';
+    return;
+  }
+
+  section.classList.remove('hidden');
+  if (countEl) countEl.textContent = `${reports.length} Report${reports.length === 1 ? '' : 's'}`;
+  tbody.innerHTML = '';
+
+  for (const r of reports) {
+    const tr = document.createElement('tr');
+    const timeStr = r.checkedAt
+      ? new Date(r.checkedAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true })
+      : '—';
+    const extLabel = r.extension ? escapeHtml(r.extension) : '<span style="color:var(--text-tertiary);">Blank (None)</span>';
+
+    let callsBadge = '<span class="badge badge-ok">0</span>';
+    if (r.status === 'NOT_FOUND_ON_PORTAL' || r.status === 'CHECK_FAILED' || r.status === 'TABLE_PARSE_FAILED') {
+      callsBadge = '<span class="badge badge-warning">Skipped</span>';
+    } else if (Number(r.callsMade) > 0) {
+      callsBadge = `<span class="badge badge-down">${Number(r.callsMade)}</span>`;
+    }
+
+    const numbersHtml = Array.isArray(r.calledNumbers) && r.calledNumbers.length > 0
+      ? `<div class="call-numbers-list">${r.calledNumbers.map((num) => `<span class="call-number-chip">${escapeHtml(num)}</span>`).join('')}</div>`
+      : '<span style="color:var(--text-tertiary);font-size:0.78rem;">None</span>';
+
+    tr.innerHTML = `
+      <td style="font-family:var(--font-mono);font-size:0.78rem;color:var(--text-tertiary);white-space:nowrap;">${escapeHtml(timeStr)}</td>
+      <td style="font-family:var(--font-mono);font-size:0.78rem;">${escapeHtml(r.eventId || 'N/A')}</td>
+      <td style="font-family:var(--font-mono);font-size:0.8rem;">${extLabel}</td>
+      <td>${callsBadge}</td>
+      <td>${numbersHtml}</td>
+      <td style="font-size:0.8rem;color:var(--text-secondary);">${escapeHtml(r.summary || '')}</td>
+    `;
+    tbody.appendChild(tr);
   }
 }
 
@@ -3276,7 +3324,7 @@ async function loadAuditsTable() {
 document.getElementById('appInfoBtn')?.addEventListener('click', () => {
   const modal = document.getElementById('appInfoModal');
   const verEl = document.getElementById('appInfoVersion');
-  if (verEl) verEl.textContent = currentVersionLabel || 'v1.5';
+  if (verEl) verEl.textContent = currentVersionLabel || 'v2.0';
   modal?.classList.remove('hidden');
 });
 

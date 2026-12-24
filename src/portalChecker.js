@@ -215,7 +215,64 @@ function getIstDateParts(epochMs = Date.now()) {
     month: Number(map.month),
     day: Number(map.day),
     ym: `${map.year}-${map.month}`,
+    ymd: `${map.year}-${map.month}-${map.day}`,
   };
+}
+
+function formatIstDatetimeLocal(epochMs = Date.now()) {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date(epochMs));
+  const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  const hour = map.hour === '24' ? '00' : map.hour;
+  return `${map.year}-${map.month}-${map.day}T${hour}:${map.minute}`;
+}
+
+function getIstEodDatetimeLocal(nowMs = Date.now()) {
+  return `${getIstDateParts(nowMs).ymd}T23:59`;
+}
+
+function computeOutboundFilterWindow(incidentCreatedAtMs, nowMs = Date.now()) {
+  const baseMs = Number.isFinite(Number(incidentCreatedAtMs)) ? Number(incidentCreatedAtMs) : nowMs;
+  const startMs = baseMs - 60 * 1000;
+  const startParts = getIstDateParts(startMs);
+  const todayParts = getIstDateParts(nowMs);
+  return {
+    startMs,
+    startLocal: formatIstDatetimeLocal(startMs),
+    endLocal: getIstEodDatetimeLocal(nowMs),
+    spansYesterday: startParts.ymd < todayParts.ymd,
+  };
+}
+
+/**
+ * Classifies a Called number cell for international unauthorized-call counting:
+ * - Mauritius numbers (+230..., 020230..., or <= 8 digits) and any < 10-digit numbers are NOT counted.
+ * - Numbers >= 10 digits (not starting with +230 or 020230) ARE counted as international calls.
+ */
+function isCountableInternationalNumber(rawNumber) {
+  const raw = String(rawNumber || '').trim();
+  if (!raw) return false;
+  if (raw.startsWith('+230') || raw.startsWith('020230')) return false;
+  const digits = raw.replace(/\D/g, '');
+  return digits.length >= 10;
+}
+
+function countInternationalCalls(rawCalledNumbers = []) {
+  const calledNumbers = [];
+  for (const raw of rawCalledNumbers || []) {
+    const trimmed = String(raw || '').trim();
+    if (isCountableInternationalNumber(trimmed)) {
+      calledNumbers.push(trimmed);
+    }
+  }
+  return { callsMade: calledNumbers.length, calledNumbers };
 }
 
 function isIstMidnightRolloverWindow(nowMs = Date.now()) {
@@ -230,6 +287,15 @@ function isIstMidnightRolloverWindow(nowMs = Date.now()) {
 }
 
 async function clickRdrDay(page, dayNum) {
+  const visibleDay = page
+    .locator('.rdrCalendarWrapper:visible .rdrDay:not(.rdrDayPassive):not(.rdrDayDisabled)')
+    .filter({ hasText: new RegExp(`^${dayNum}$`) })
+    .first();
+  if (await visibleDay.isVisible({ timeout: 1000 }).catch(() => false)) {
+    await visibleDay.click();
+    await page.waitForTimeout(300);
+    return true;
+  }
   const clicked = await page.evaluate((targetDay) => {
     const days = Array.from(document.querySelectorAll('.rdrCalendarWrapper .rdrDay:not(.rdrDayPassive):not(.rdrDayDisabled)'));
     const match = days.find((btn) => {
@@ -617,11 +683,333 @@ async function checkMultiplePortalIncidents(portalTargets = [], lookback = 5, ma
   return results;
 }
 
+async function waitForPortalApiResponse(page, urlSubstring, triggerFn, timeoutMs = 12000) {
+  const waitPromise = typeof page.waitForResponse === 'function'
+    ? page.waitForResponse((res) => res.url().includes(urlSubstring), { timeout: timeoutMs }).catch(() => null)
+    : Promise.resolve(null);
+  await triggerFn();
+  await waitPromise;
+  await page.waitForTimeout(600);
+}
+
+async function readIncidentExtensionFromInfoModal(page, eventId) {
+  const cleanId = String(eventId || '').trim().toLowerCase();
+  const marked = await page.evaluate((targetId) => {
+    document.querySelectorAll('[data-wd-info-btn]').forEach((el) => el.removeAttribute('data-wd-info-btn'));
+    const rows = Array.from(document.querySelectorAll('table tbody tr, [role="row"]:not([role="columnheader"])'));
+    const row = rows.find((tr) => (tr.innerText || '').toLowerCase().includes(targetId));
+    if (!row) return false;
+    const btn = row.querySelector('td:last-child button, [role="cell"]:last-child button, button');
+    if (!btn) return false;
+    btn.setAttribute('data-wd-info-btn', '1');
+    return true;
+  }, cleanId).catch(() => false);
+
+  if (!marked) return { opened: false, extension: '' };
+
+  await page.locator('[data-wd-info-btn="1"]').first().click();
+  await page.evaluate(() => {
+    document.querySelectorAll('[data-wd-info-btn]').forEach((el) => el.removeAttribute('data-wd-info-btn'));
+  }).catch(() => {});
+
+  const dialog = page.locator('[role="dialog"]').first();
+  await dialog.waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
+  await page.waitForTimeout(400);
+
+  const extension = await page.evaluate(() => {
+    const dlg = document.querySelector('[role="dialog"]');
+    if (!dlg) return '';
+    const spans = Array.from(dlg.querySelectorAll('span'));
+    const extIdx = spans.findIndex((s) => s.textContent.trim().toLowerCase() === 'extension');
+    if (extIdx !== -1 && spans[extIdx + 1]) {
+      return spans[extIdx + 1].textContent.trim();
+    }
+    return '';
+  }).catch(() => '');
+
+  await page.keyboard.press('Escape').catch(() => {});
+  await page.waitForTimeout(300);
+  return { opened: true, extension };
+}
+
+async function findEventIdInIncidentViewer(page, eventId) {
+  const cleanId = String(eventId || '').trim().toLowerCase();
+  if (!cleanId) return false;
+
+  for (let pageNum = 0; pageNum < 10; pageNum++) {
+    const found = await page.evaluate((targetId) => {
+      const rows = Array.from(document.querySelectorAll('table tbody tr, [role="row"]:not([role="columnheader"])'));
+      return rows.some((tr) => (tr.innerText || '').toLowerCase().includes(targetId));
+    }, cleanId).catch(() => false);
+    if (found) return true;
+
+    const nextBtn = page.locator('button[aria-label="Go to next page"]:not([disabled])').first();
+    if (!(await nextBtn.isVisible({ timeout: 500 }).catch(() => false))) break;
+    await nextBtn.click();
+    await page.waitForTimeout(1500);
+  }
+  return false;
+}
+
+async function collectAllOutboundCalledNumbers(page, { signal = null } = {}) {
+  // Bump Rows per page to 500 when available to minimize pagination round-trips
+  const rppControl = page.locator('text=Rows per page:').locator('..').locator('[role="button"], .MuiSelect-select').first();
+  if (await rppControl.isVisible({ timeout: 1000 }).catch(() => false)) {
+    await rppControl.click().catch(() => {});
+    await page.waitForTimeout(300);
+    const opt500 = page.locator('[role="option"][data-value="500"], li[data-value="500"]').first();
+    if (await opt500.isVisible({ timeout: 1000 }).catch(() => false)) {
+      await waitForPortalApiResponse(page, 'callScreenedTableStats', () => opt500.click());
+    } else {
+      await page.keyboard.press('Escape').catch(() => {});
+    }
+  }
+
+  const allNumbers = [];
+  for (let pageNum = 0; pageNum < 50; pageNum++) {
+    if (signal?.aborted) break;
+    const pageData = await page.evaluate(() => {
+      const bodyText = document.body.innerText || '';
+      const noData = /No data found/i.test(bodyText) || /\bCount:\s*0\b/i.test(bodyText);
+      const headers = Array.from(document.querySelectorAll('table thead th')).map((th) => th.innerText.trim().toLowerCase());
+      const calledIdx = headers.findIndex((h) => h.includes('called number'));
+      const colIdx = calledIdx !== -1 ? calledIdx : 1;
+      const rows = Array.from(document.querySelectorAll('table tbody tr')).map((tr) => {
+        const cells = Array.from(tr.querySelectorAll('td'));
+        return cells[colIdx] ? cells[colIdx].innerText.trim() : '';
+      }).filter((val) => val && !/no data found/i.test(val));
+      return { noData, rows };
+    });
+
+    if (pageData.noData && pageNum === 0 && pageData.rows.length === 0) {
+      return [];
+    }
+    allNumbers.push(...pageData.rows);
+
+    const nextBtn = page.locator('button[aria-label="Go to next page"]:not([disabled])').first();
+    if (!(await nextBtn.isVisible({ timeout: 500 }).catch(() => false))) break;
+    await waitForPortalApiResponse(page, 'callScreenedTableStats', () => nextBtn.click());
+  }
+  return allNumbers;
+}
+
+/**
+ * Verifies a newly email-detected incident on Assertion Portal and counts unauthorized
+ * outbound international calls made from its Extension:
+ *   1. Confirm Event ID exists in Incident Viewer
+ *   2. If email Extension is blank, click (i) button to confirm Extension is blank there too & skip
+ *   3. Otherwise go back to Dashboard -> click inside Calls Screened circle -> OUTBOUND -> Filter
+ *      (Calling number = extension, Start time = Incident Created At in IST - 1 min, End time = EOD)
+ *   4. Count all Called number rows >= 10 digits excluding +230... and 020230...
+ */
+async function verifyIncidentAndCountOutboundCalls({
+  eventId,
+  emailExtension = '',
+  incidentCreatedAtMs = null,
+  portalEmail = null,
+  portalUrl = null,
+  incidentViewerUrl = null,
+  signal = null,
+} = {}) {
+  if (signal?.aborted) {
+    throw new Error('Portal call check cancelled (shift stopped).');
+  }
+  const cleanEventId = String(eventId || '').trim();
+  const cleanEmailExt = String(emailExtension || '').trim();
+  const targetEmail = String(portalEmail || getDefaultPortalEmail()).trim().toLowerCase();
+  const now = Date.now();
+  const filterWindow = computeOutboundFilterWindow(incidentCreatedAtMs, now);
+  const spanYesterday = Boolean(filterWindow.spansYesterday || isIstMidnightRolloverWindow(now));
+
+  logger.section(`INCIDENT CALL VERIFICATION [${targetEmail}] Event: ${cleanEventId || 'N/A'}`);
+
+  const isolatedCtx = await createIsolatedPortalContext();
+  const onAbort = () => {
+    isolatedCtx.close().catch(() => {});
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const page = await isolatedCtx.newPage();
+
+  try {
+    await ensurePortalLoggedIn(page, targetEmail, { signal, portalUrl });
+    if (signal?.aborted) throw new Error('Portal call check cancelled (shift stopped).');
+
+    // 1. Navigate to Incident Viewer & apply date range
+    if (!page.url().includes('/incident-viewer')) {
+      const incidentTab = page.locator('a[href*="incident-viewer"], button:has(img[src*="Threat"])').first();
+      if (await incidentTab.isVisible({ timeout: 2000 }).catch(() => false)) {
+        await incidentTab.click();
+        await page.waitForTimeout(2500);
+      }
+      if (!page.url().includes('/incident-viewer')) {
+        await page.goto(getIncidentViewerUrl(incidentViewerUrl), { waitUntil: 'domcontentloaded', timeout: 30000 });
+        await page.waitForTimeout(2500);
+      }
+    }
+
+    const ivDateBtn = page.locator('button:has-text("Select date range")').first();
+    await ivDateBtn.waitFor({ state: 'visible', timeout: 15000 });
+    await ivDateBtn.click();
+    await page.waitForTimeout(800);
+    await selectPortalDateRange(page, now, spanYesterday, targetEmail);
+    await waitForPortalApiResponse(page, 'getactiveSecurityIncidents', () => page.locator('button:has-text("Submit")').first().click());
+
+    // 2. Confirm Event ID exists in Incident Viewer
+    const existsOnPortal = await findEventIdInIncidentViewer(page, cleanEventId);
+    if (!existsOnPortal) {
+      logger.warn(`[${targetEmail}] Event ID ${cleanEventId} NOT found in Portal Incident Viewer.`);
+      return {
+        portalEmail: targetEmail,
+        status: 'NOT_FOUND_ON_PORTAL',
+        eventId: cleanEventId,
+        extension: cleanEmailExt,
+        callsMade: null,
+        calledNumbers: [],
+        startTimeIst: filterWindow.startLocal,
+        endTimeIst: filterWindow.endLocal,
+      };
+    }
+    logger.success(`[${targetEmail}] Confirmed Event ID ${cleanEventId} exists in Incident Viewer.`);
+
+    // 3. If email Extension is blank, click (i) button & confirm Extension is blank there too
+    let effectiveExt = cleanEmailExt;
+    if (!effectiveExt) {
+      const modalRes = await readIncidentExtensionFromInfoModal(page, cleanEventId);
+      if (!modalRes.extension) {
+        logger.info(`[${targetEmail}] Confirmed via (i) modal that Extension is blank for ${cleanEventId} — 0 calls made.`);
+        const shot = typeof page.screenshot === 'function' ? await page.screenshot({ type: 'jpeg', quality: 70 }).catch(() => null) : null;
+        if (shot) {
+          try { require('./server/broadcaster').broadcastFrame(`portal:${targetEmail}`, `Portal (${targetEmail})`, shot); } catch (_) {}
+        }
+        return {
+          portalEmail: targetEmail,
+          status: 'NO_EXTENSION',
+          eventId: cleanEventId,
+          extension: '',
+          callsMade: 0,
+          calledNumbers: [],
+          startTimeIst: filterWindow.startLocal,
+          endTimeIst: filterWindow.endLocal,
+        };
+      }
+      effectiveExt = modalRes.extension;
+      logger.info(`[${targetEmail}] Email Extension was blank, but Portal (i) modal showed Extension=${effectiveExt}; proceeding.`);
+    }
+
+    // 4. Go back to Dashboard (/summary-report)
+    const dashLink = page.locator('a[href="/summary-report"], a[href*="summary-report"]').first();
+    if (await dashLink.isVisible({ timeout: 2500 }).catch(() => false)) {
+      await dashLink.click();
+      await page.waitForURL((u) => u.href.includes('/summary-report'), { timeout: 15000 }).catch(() => {});
+      await page.waitForTimeout(2000);
+    }
+    if (!page.url().includes('/summary-report')) {
+      const dashUrl = new URL('/summary-report', getPortalUrl(portalUrl)).toString();
+      await page.goto(dashUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await page.waitForTimeout(2500);
+    }
+
+    // 5. Click inside the circle under Call Screened
+    const callsCircleLink = page.locator('a[href*="/calls-screened"]').first();
+    await callsCircleLink.waitFor({ state: 'visible', timeout: 15000 });
+    await callsCircleLink.click();
+    await page.waitForURL((u) => u.href.includes('/calls-screened'), { timeout: 15000 });
+    await page.waitForTimeout(2000);
+
+    // 6. Click OUTBOUND at top middle (default is INBOUND)
+    const outboundTab = page.locator('button[role="tab"]:has-text("OUTBOUND"), button:has-text("OUTBOUND")').first();
+    await outboundTab.waitFor({ state: 'visible', timeout: 15000 });
+    await waitForPortalApiResponse(page, 'callScreenedTableStats', () => outboundTab.click());
+
+    // 7. Ensure date range includes Yesterday->Today if Incident Created At - 1m crossed midnight
+    if (spanYesterday) {
+      const csDateBtn = page.locator('button:has-text("Select date range"), button:has-text("Select Date Range")').first();
+      if (await csDateBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
+        await csDateBtn.click();
+        await page.waitForTimeout(800);
+        await selectPortalDateRange(page, now, true, targetEmail);
+        await waitForPortalApiResponse(page, 'callScreenedTableStats', () => page.locator('button:has-text("Submit"):visible').first().click());
+      }
+    }
+
+    // 8. Click Filter -> enter Extension in Calling number, Start time (IST - 1m), End time (EOD) -> Apply filter
+    const filterBtn = page.locator('button:has-text("Filter")').first();
+    await filterBtn.waitFor({ state: 'visible', timeout: 10000 });
+    await filterBtn.click();
+    await page.waitForTimeout(800);
+
+    const callingInput = page.locator('form p:text-is("Calling number")').locator('..').locator('input[type="text"]').first();
+    if (await callingInput.isVisible({ timeout: 2000 }).catch(() => false)) {
+      await callingInput.fill(effectiveExt);
+    } else {
+      await page.locator('form input[type="text"], [role="dialog"] input[type="text"]').first().fill(effectiveExt);
+    }
+
+    const dtInputs = page.locator('form input[type="datetime-local"], [role="dialog"] input[type="datetime-local"]');
+    const dtCount = await dtInputs.count();
+    if (dtCount >= 1) {
+      await dtInputs.nth(0).fill(filterWindow.startLocal);
+    }
+    if (dtCount >= 2) {
+      await dtInputs.nth(1).fill(filterWindow.endLocal);
+    }
+
+    const applyBtn = page.locator('button[type="submit"]:has-text("Apply filter"), button:has-text("Apply filter")').first();
+    await waitForPortalApiResponse(page, 'callScreenedTableStats', () => applyBtn.click());
+
+    // 9. Collect all Called number entries across all pages and apply international-call rule
+    const rawCalledNumbers = await collectAllOutboundCalledNumbers(page, { signal });
+    const { callsMade, calledNumbers } = countInternationalCalls(rawCalledNumbers);
+
+    const shotBuffer = typeof page.screenshot === 'function'
+      ? await page.screenshot({ type: 'jpeg', quality: 70 }).catch(() => null)
+      : null;
+    if (shotBuffer) {
+      try {
+        require('./server/broadcaster').broadcastFrame(`portal:${targetEmail}`, `Portal (${targetEmail})`, shotBuffer);
+      } catch (_) {}
+    }
+
+    logger.info(
+      `[${targetEmail}] Outbound call check complete for Event ${cleanEventId} (Ext: ${effectiveExt}, ` +
+      `Start: ${filterWindow.startLocal} IST): ${callsMade} international call(s)` +
+      (calledNumbers.length ? ` -> ${calledNumbers.join(', ')}` : '')
+    );
+
+    return {
+      portalEmail: targetEmail,
+      status: 'COMPLETED',
+      eventId: cleanEventId,
+      extension: effectiveExt,
+      callsMade,
+      calledNumbers,
+      startTimeIst: filterWindow.startLocal,
+      endTimeIst: filterWindow.endLocal,
+    };
+  } catch (err) {
+    if (!signal?.aborted) {
+      logger.error(`Portal call verification [${targetEmail}] error: ${err.message}`);
+    }
+    throw err;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    if (isolatedCtx) {
+      await isolatedCtx.close().catch(() => {});
+    }
+  }
+}
+
 module.exports = {
   checkPortalIncidents,
   checkMultiplePortalIncidents,
+  verifyIncidentAndCountOutboundCalls,
   parsePortalIncidents,
   selectPortalDateRange,
   parseGmtTimestamp,
   parseIstTimestamp,
+  formatIstDatetimeLocal,
+  getIstEodDatetimeLocal,
+  computeOutboundFilterWindow,
+  isCountableInternationalNumber,
+  countInternationalCalls,
 };

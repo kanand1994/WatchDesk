@@ -193,12 +193,12 @@ async function readInboxEmails(page) {
         const parentRow = r.parentElement ? r.parentElement.closest('[role="option"], [role="listitem"], [data-convid]') : null;
         return !parentRow;
       })
-      .map((r) => {
+      .map((r, rowIndex) => {
         const convId = r.getAttribute('data-convid') || r.getAttribute('data-item-id') ||
                        r.closest('[data-convid]')?.getAttribute('data-convid') || '';
         const ariaLabel = r.getAttribute('aria-label') || '';
         const rawText = r.innerText || '';
-        return { convId, ariaLabel, rawText };
+        return { rowIndex, convId, ariaLabel, rawText };
       });
   });
 
@@ -243,6 +243,7 @@ async function readInboxEmails(page) {
     const fullText = `${sender} ${subject} ${timeText} ${bodySnippet} ${row.ariaLabel}`.trim();
 
     parsed.push({
+      rowIndex: row.rowIndex,
       convId: row.convId || '',
       sender,
       subject,
@@ -340,10 +341,125 @@ function parseRelativeTime(timeStr, fullText = '') {
   return emailDate.getTime();
 }
 
+function parseEmailIncidentCreatedAtMs(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  const normalized = s.replace(/\s+/g, ' ');
+  const parsed = Date.parse(normalized);
+  if (Number.isFinite(parsed)) return parsed;
+  // Fallback for "GMT+0000" or "UTC" variants without weekday
+  const cleaned = normalized.replace(/GMT\s*([+-]\d{4})/i, 'GMT$1');
+  const retry = Date.parse(cleaned);
+  return Number.isFinite(retry) ? retry : null;
+}
+
+/**
+ * Extracts incident rows from reading-pane HTML tables matching the Assertion
+ * "Security incident report" columns (Event ID, Incident Created At, Extension).
+ */
+function extractIncidentReportRowsFromTables(tables = []) {
+  const out = [];
+  for (const trs of tables || []) {
+    if (!Array.isArray(trs) || trs.length < 2) continue;
+    const headerCells = trs[0].map((c) => String(c || '').replace(/\s+/g, ' ').trim().toLowerCase());
+    const eventIdx = headerCells.findIndex((h) => h === 'event id' || h.includes('event id'));
+    const createdIdx = headerCells.findIndex((h) => h.includes('incident created at'));
+    if (eventIdx === -1 || createdIdx === -1) continue;
+
+    const nameIdx = headerCells.findIndex((h) => h.includes('incident name'));
+    const sbcIdx = headerCells.findIndex((h) => h.includes('sbc'));
+    const attackerIdx = headerCells.findIndex((h) => h.includes('attacker'));
+    const extIdx = headerCells.findIndex((h) => h === 'extension');
+
+    for (let r = 1; r < trs.length; r++) {
+      const cells = trs[r];
+      if (!Array.isArray(cells)) continue;
+      const eventId = String(cells[eventIdx] || '').replace(/\s+/g, '').trim();
+      if (!eventId) continue;
+      const incidentCreatedAtRaw = String(cells[createdIdx] || '').replace(/\s+/g, ' ').trim();
+      const extension = extIdx !== -1 ? String(cells[extIdx] || '').trim() : '';
+      out.push({
+        eventId,
+        incidentName: nameIdx !== -1 ? String(cells[nameIdx] || '').trim() : '',
+        sbcTargeted: sbcIdx !== -1 ? String(cells[sbcIdx] || '').trim() : '',
+        incidentCreatedAtRaw,
+        incidentCreatedAtMs: parseEmailIncidentCreatedAtMs(incidentCreatedAtRaw),
+        attackerSource: attackerIdx !== -1 ? String(cells[attackerIdx] || '').trim() : '',
+        extension,
+      });
+    }
+  }
+  return out;
+}
+
+async function readOpenedIncidentEmailTable(page, emailObj, { signal = null } = {}) {
+  if (!page || typeof page.evaluate !== 'function' || typeof page.locator !== 'function') {
+    return [];
+  }
+  if (signal?.aborted) return [];
+
+  const marked = await page.evaluate(({ rowIndex, convId }) => {
+    document.querySelectorAll('[data-wd-inc-row]').forEach((el) => el.removeAttribute('data-wd-inc-row'));
+    const rows = Array.from(document.querySelectorAll('[role="option"], [role="listitem"], [data-convid]'))
+      .filter((r) => !r.parentElement?.closest('[role="option"], [role="listitem"], [data-convid]'));
+    let target = convId
+      ? rows.find((r) => (r.getAttribute('data-convid') || r.getAttribute('data-item-id') || '') === convId)
+      : null;
+    if (!target && Number.isInteger(rowIndex) && rows[rowIndex]) {
+      target = rows[rowIndex];
+    }
+    if (!target) return false;
+    target.setAttribute('data-wd-inc-row', '1');
+    return true;
+  }, { rowIndex: emailObj?.rowIndex, convId: emailObj?.convId || '' }).catch(() => false);
+
+  if (!marked) return [];
+
+  await page.locator('[data-wd-inc-row="1"]').first().click({ timeout: 5000 }).catch(() => {});
+  await page.evaluate(() => {
+    document.querySelectorAll('[data-wd-inc-row]').forEach((el) => el.removeAttribute('data-wd-inc-row'));
+  }).catch(() => {});
+
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) return [];
+    const tables = await page.evaluate(() => {
+      const collectTables = (root) => {
+        const list = [];
+        for (const tbl of root.querySelectorAll('table')) {
+          const trs = Array.from(tbl.querySelectorAll('tr')).map((tr) =>
+            Array.from(tr.querySelectorAll('th, td')).map((c) => (c.innerText || '').trim())
+          );
+          if (trs.length >= 2) list.push(trs);
+        }
+        return list;
+      };
+      const results = [];
+      const bodies = Array.from(document.querySelectorAll('[aria-label*="Message body" i], div[role="document"]'));
+      const containers = bodies.length > 0
+        ? bodies
+        : [document.querySelector('.ReadingPane, [aria-label*="Reading Pane" i], [role="main"]') || document.body];
+      for (const c of containers) results.push(...collectTables(c));
+      for (const iframe of document.querySelectorAll('iframe')) {
+        try {
+          const doc = iframe.contentDocument || iframe.contentWindow.document;
+          if (doc && doc.body) results.push(...collectTables(doc.body));
+        } catch (_) {}
+      }
+      return results;
+    }).catch(() => []);
+
+    const parsedRows = extractIncidentReportRowsFromTables(tables);
+    if (parsedRows.length > 0) return parsedRows;
+    await sleep(600, signal);
+  }
+  return [];
+}
+
 /**
  * Internal single check for incident emails in the status-monitor shared mailbox.
  */
-async function _executeCheckIncidentEmails(windowMinutes = 15, mailboxOverride = null) {
+async function _executeCheckIncidentEmails(windowMinutes = 15, mailboxOverride = null, { signal = null } = {}) {
   const mailbox = String(mailboxOverride || getDefaultMonitoredMailbox()).trim().toLowerCase();
   const now = Date.now();
   const cutoffMs = now - windowMinutes * 60 * 1000;
@@ -438,6 +554,29 @@ async function _executeCheckIncidentEmails(windowMinutes = 15, mailboxOverride =
     }
     const coverage = { start: coverageStart, end: now };
     if (activeIncidentEmails.length > 0) {
+      for (const incEmail of activeIncidentEmails) {
+        if (signal?.aborted) break;
+        const reportRows = await readOpenedIncidentEmailTable(page, incEmail, { signal }).catch(() => []);
+        incEmail.reportRows = reportRows;
+        if (reportRows.length > 0) {
+          incEmail.eventId = reportRows[0].eventId;
+          incEmail.extension = reportRows[0].extension;
+          incEmail.incidentCreatedAtRaw = reportRows[0].incidentCreatedAtRaw;
+          incEmail.incidentCreatedAtMs = reportRows[0].incidentCreatedAtMs;
+          logger.info(
+            `Parsed incident email table [${mailbox}]: Event ID=${reportRows[0].eventId}, ` +
+            `Extension=${reportRows[0].extension || '(blank)'}, CreatedAt=${reportRows[0].incidentCreatedAtRaw}`
+          );
+        }
+      }
+      const openedShotBuffer = typeof page.screenshot === 'function'
+        ? await page.screenshot({ type: 'jpeg', quality: 70 }).catch(() => null)
+        : null;
+      if (openedShotBuffer) {
+        try {
+          require('./server/broadcaster').broadcastFrame(`outlook:${mailbox}`, `Outlook (${mailbox})`, openedShotBuffer);
+        } catch (_) {}
+      }
       return { mailbox, found: true, emails: activeIncidentEmails, coverage };
     }
 
@@ -466,7 +605,7 @@ async function checkIncidentEmails(windowMinutes = 15, maxRetries = 2, mailbox =
           throw new Error('Email check cancelled (shift stopped).');
         }
       }
-      return await _executeCheckIncidentEmails(windowMinutes, targetMailbox);
+      return await _executeCheckIncidentEmails(windowMinutes, targetMailbox, { signal });
     } catch (err) {
       lastErr = err;
       if (signal?.aborted) throw err;
@@ -626,11 +765,6 @@ function markOtpUsed(mailbox, code) {
     list.push({ code: clean, usedAt: Date.now() });
     usedOtpCodesByMailbox.set(key, list.slice(-30));
   }
-}
-
-function clearUsedOtpCache(mailbox = null) {
-  if (mailbox) usedOtpCodesByMailbox.delete(String(mailbox).trim().toLowerCase());
-  else usedOtpCodesByMailbox.clear();
 }
 
 function cancelPendingOtpPolls() {
@@ -909,9 +1043,10 @@ module.exports = {
   navigateToSharedMailboxInbox,
   extractOtpFromEmailText,
   extractAllOtpsFromEmailText,
+  extractIncidentReportRowsFromTables,
+  parseEmailIncidentCreatedAtMs,
   isOtpRowRecentEnough,
   markOtpUsed,
-  clearUsedOtpCache,
   isTimeOrDateString,
   parseRelativeTime,
 };
