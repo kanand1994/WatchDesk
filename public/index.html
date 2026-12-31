@@ -4,7 +4,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Watch Desk — Control Center</title>
+  <title>Watch Desk — 24/7 Incident &amp; Tickets Monitoring</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 
@@ -16,13 +16,13 @@
   <div id="loginModal" class="modal-overlay">
     <div class="modal login-box">
       <div class="modal-header" style="text-align: center;">
-        <div class="logo-badge">
+        <div id="loginLogoBadge" class="logo-badge">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
           </svg>
           <span>Watch Desk</span>
         </div>
-        <h2>Incident Monitoring</h2>
+        <h2>24/7 Incident &amp; Tickets Monitoring</h2>
         <p class="subtitle">Safety-Critical Continuous Monitoring & Response System</p>
       </div>
 
@@ -117,6 +117,29 @@
           </svg>
           <span>Schedule</span>
         </button>
+
+        <!-- Shared: Ticket Monitoring -->
+        <button class="rail-btn tab-btn" data-tab="ticketsTab" title="Zoho Ticket Monitoring">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z"></path>
+            <path d="M13 5v2"></path>
+            <path d="M13 17v2"></path>
+            <path d="M13 11v2"></path>
+          </svg>
+          <span>Tickets</span>
+        </button>
+
+        <!-- Shared: Standard Operating Procedure (SOP) -->
+        <button class="rail-btn tab-btn" data-tab="sopTab" title="Standard Operating Procedure (SOP)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+            <polyline points="14 2 14 8 20 8"></polyline>
+            <line x1="16" y1="13" x2="8" y2="13"></line>
+            <line x1="16" y1="17" x2="8" y2="17"></line>
+            <polyline points="10 9 9 9 8 9"></polyline>
+          </svg>
+          <span>SOP</span>
+        </button>
       </nav>
 
       <div class="rail-bottom">
@@ -156,7 +179,7 @@
       <header class="telemetry-strip">
         <div class="telemetry-brand">
           <strong>WATCH DESK</strong>
-          <span>24/7 Incident Monitoring</span>
+          <span>24/7 Incident &amp; Tickets Monitoring</span>
         </div>
 
         <div class="telemetry-chips">
@@ -199,6 +222,28 @@
             <span class="status-label">Time</span>
             <span id="istClock" class="clock-value">--:--:-- IST</span>
           </div>
+
+          <div class="status-divider engineer-only"></div>
+
+          <div id="ticketNotifBellWrap" class="ticket-bell-wrap engineer-only">
+            <button id="ticketNotifBellBtn" type="button" class="ticket-bell-btn" title="Assigned Ticket Notifications"
+              aria-label="Ticket Notifications" aria-expanded="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
+                <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+              </svg>
+              <span id="ticketNotifCount" class="ticket-bell-badge hidden">0</span>
+            </button>
+            <div id="ticketNotifDropdown" class="ticket-bell-dropdown hidden">
+              <div class="ticket-bell-header">
+                <strong>New Assigned Tickets</strong>
+                <span id="ticketNotifSummaryTag" class="tag">0 New</span>
+              </div>
+              <div id="ticketNotifList" class="ticket-bell-list">
+                <div class="ticket-bell-empty">No new ticket notifications.</div>
+              </div>
+            </div>
+          </div>
         </div>
       </header>
 
@@ -222,8 +267,10 @@
           </div>
           <button id="cancelHandoverBtn" class="btn btn-outline btn-sm hidden">Cancel Request</button>
           <button id="declineHandoverBtn" class="btn btn-outline btn-sm hidden">Decline</button>
-          <button id="acceptHandoverBtn" class="btn btn-success btn-sm hidden">Accept Handover &amp; Start Automation</button>
-          <button id="claimHandoverBtn" class="btn btn-success btn-sm hidden">Accept Handover &amp; Assume Duty Now</button>
+          <button id="acceptHandoverBtn" class="btn btn-success btn-sm hidden">Accept Handover &amp; Start
+            Automation</button>
+          <button id="claimHandoverBtn" class="btn btn-success btn-sm hidden">Accept Handover &amp; Assume Duty
+            Now</button>
         </div>
       </div>
 
@@ -258,7 +305,8 @@
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:0.65rem;flex-wrap:wrap;">
-          <button id="alarmAudioUnlockBtn" type="button" class="btn btn-outline btn-sm hidden" style="background:#ffffff;color:var(--rose-text);border-color:#ffffff;">Click to Sound Alarm</button>
+          <button id="alarmAudioUnlockBtn" type="button" class="btn btn-outline btn-sm hidden"
+            style="background:#ffffff;color:var(--rose-text);border-color:#ffffff;">Click to Sound Alarm</button>
           <button id="silenceAlarmBtn" class="btn btn-danger btn-lg">Silence Alarm & Acknowledge</button>
         </div>
       </div>
@@ -270,196 +318,199 @@
         <div class="page-heading-center">
           <h2>Dashboard</h2>
         </div>
-      <!-- High-Precision Metric Cards -->
-      <section class="metrics-grid">
-        <!-- Metric 1: Email Scans -->
-        <div class="metric-card card-blue">
-          <div class="metric-top">
-            <div class="metric-label-group">
-              <div class="metric-icon blue">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path>
-                  <polyline points="22,6 12,13 2,6"></polyline>
-                </svg>
+        <!-- High-Precision Metric Cards -->
+        <section class="metrics-grid">
+          <!-- Metric 1: Email Scans -->
+          <div class="metric-card card-blue">
+            <div class="metric-top">
+              <div class="metric-label-group">
+                <div class="metric-icon blue">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path>
+                    <polyline points="22,6 12,13 2,6"></polyline>
+                  </svg>
+                </div>
+                <span class="metric-header">Email Scans</span>
               </div>
-              <span class="metric-header">Email Scans</span>
+              <span class="tag">2m Cycle</span>
             </div>
-            <span class="tag">2m Cycle</span>
+            <div id="metricEmailCount" class="metric-number">0</div>
+            <div id="metricEmailLast" class="metric-sub">Last: Standby</div>
           </div>
-          <div id="metricEmailCount" class="metric-number">0</div>
-          <div id="metricEmailLast" class="metric-sub">Last: Standby</div>
-        </div>
 
-        <!-- Metric 2: Portal Checks -->
-        <div class="metric-card card-emerald">
-          <div class="metric-top">
-            <div class="metric-label-group">
-              <div class="metric-icon emerald">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
-                  <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
-                </svg>
+          <!-- Metric 2: Portal Checks -->
+          <div class="metric-card card-emerald">
+            <div class="metric-top">
+              <div class="metric-label-group">
+                <div class="metric-icon emerald">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                  </svg>
+                </div>
+                <span class="metric-header">Portal Checks</span>
               </div>
-              <span class="metric-header">Portal Checks</span>
+              <span class="tag">5m Cycle</span>
             </div>
-            <span class="tag">5m Cycle</span>
+            <div id="metricPortalCount" class="metric-number">0</div>
+            <div id="metricPortalLast" class="metric-sub">Last: Standby</div>
           </div>
-          <div id="metricPortalCount" class="metric-number">0</div>
-          <div id="metricPortalLast" class="metric-sub">Last: Standby</div>
-        </div>
 
-        <!-- Metric 3: Teams All-Clears -->
-        <div class="metric-card card-indigo">
-          <div class="metric-top">
-            <div class="metric-label-group">
-              <div class="metric-icon indigo">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
-                </svg>
+          <!-- Metric 3: Teams All-Clears -->
+          <div class="metric-card card-indigo">
+            <div class="metric-top">
+              <div class="metric-label-group">
+                <div class="metric-icon indigo">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+                  </svg>
+                </div>
+                <span class="metric-header">Hourly Teams Reports</span>
               </div>
-              <span class="metric-header">Hourly Teams Reports</span>
+              <span class="tag">:00 Wall Clock</span>
             </div>
-            <span class="tag">:00 Wall Clock</span>
+            <div id="metricTeamsCount" class="metric-number">0</div>
+            <div id="metricTeamsLast" class="metric-sub">Next pulse at :00 boundary</div>
           </div>
-          <div id="metricTeamsCount" class="metric-number">0</div>
-          <div id="metricTeamsLast" class="metric-sub">Next pulse at :00 boundary</div>
-        </div>
 
-        <!-- Metric 4: Alarms Detonated -->
-        <div class="metric-card card-rose">
-          <div class="metric-top">
-            <div class="metric-label-group">
-              <div class="metric-icon rose">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
-                  <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
-                </svg>
+          <!-- Metric 4: Alarms Detonated -->
+          <div class="metric-card card-rose">
+            <div class="metric-top">
+              <div class="metric-label-group">
+                <div class="metric-icon rose">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
+                    <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+                  </svg>
+                </div>
+                <span class="metric-header">Alarms Detonated</span>
               </div>
-              <span class="metric-header">Alarms Detonated</span>
+              <span id="metricBuzzerTag" class="tag">Buzzer 45%</span>
             </div>
-            <span id="metricBuzzerTag" class="tag">Buzzer 45%</span>
+            <div id="metricAlarmCount" class="metric-number">0</div>
+            <div id="metricBuzzerSub" class="metric-sub">Calibrated at 45% personal volume</div>
           </div>
-          <div id="metricAlarmCount" class="metric-number">0</div>
-          <div id="metricBuzzerSub" class="metric-sub">Calibrated at 45% personal volume</div>
-        </div>
-      </section>
+        </section>
 
-      <!-- Mandatory Readiness Checklist Banner (Duty Engineers Only) -->
-      <section id="engineerReadinessBanner" class="readiness-banner hidden engineer-only">
-        <div class="readiness-banner-info">
-          <strong>Shift Prerequisites Required</strong>
-          <span id="engineerReadinessSummary">Complete both Microsoft Authenticator (2FA) and Microsoft Outlook/Teams login before starting or accepting a shift.</span>
-          <div class="readiness-pills">
-            <span id="readiness2faBadge" class="tag">2FA: Pending</span>
-            <span id="readinessMsBadge" class="tag">Microsoft: Not Connected</span>
-          </div>
-        </div>
-        <div class="readiness-banner-actions">
-          <button type="button" id="readinessOpen2faBtn" class="btn btn-outline btn-sm">Setup 2FA</button>
-          <button type="button" id="readinessOpenMsBtn" class="btn btn-primary btn-sm">Connect Microsoft</button>
-        </div>
-      </section>
-
-      <!-- Shift Action Toolbar -->
-      <section class="action-panel">
-        <div class="action-left">
-          <span class="panel-label">Shift Control:</span>
-          <div id="shiftTargetSelectors" class="target-selectors-bar">
-            <div class="target-select-group">
-              <span class="target-select-label">Client(s)</span>
-              <div id="shiftClientDropdown" class="multiselect-dropdown"></div>
+        <!-- Mandatory Readiness Checklist Banner (Duty Engineers Only) -->
+        <section id="engineerReadinessBanner" class="readiness-banner hidden engineer-only">
+          <div class="readiness-banner-info">
+            <strong>Shift Prerequisites Required</strong>
+            <span id="engineerReadinessSummary">Complete both Microsoft Authenticator (2FA) and Microsoft Outlook/Teams
+              login before starting or accepting a shift.</span>
+            <div class="readiness-pills">
+              <span id="readiness2faBadge" class="tag">2FA: Pending</span>
+              <span id="readinessMsBadge" class="tag">Microsoft: Not Connected</span>
             </div>
-            <span id="shiftSelectionLockNote" class="tag hidden">Locked during shift</span>
           </div>
-          <div id="idleControls" class="control-group">
-            <button id="startShiftBtn" class="btn btn-primary">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <polygon points="5 3 19 12 5 21 5 3"></polygon>
-              </svg>
-              <span id="startShiftBtnText">Start Shift</span>
-            </button>
-            <span id="startShiftRosterNotice" class="tag hidden"></span>
+          <div class="readiness-banner-actions">
+            <button type="button" id="readinessOpen2faBtn" class="btn btn-outline btn-sm">Setup 2FA</button>
+            <button type="button" id="readinessOpenMsBtn" class="btn btn-primary btn-sm">Connect Microsoft</button>
           </div>
-          <div id="runningControls" class="control-group hidden">
-            <button id="stopShiftBtn" class="btn btn-outline-danger">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <rect x="4" y="4" width="16" height="16" rx="2"></rect>
-              </svg>
-              <span>Emergency Stop Shift</span>
-            </button>
-            <button id="openHandoverModalBtn" class="btn btn-warning">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <polyline points="23 4 23 10 17 10"></polyline>
-                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
-              </svg>
-              <span>Shift Handover</span>
-            </button>
-          </div>
-          <div id="otherEngineerRunningNotice" class="other-engineer-notice hidden">
-            <span class="status-dot green-pulse"></span>
-            <span id="otherEngineerRunningText">Monitoring is currently active under another Duty Engineer.</span>
-          </div>
-        </div>
-        <div class="action-right">
-          <div class="countdown-ticker-box">
-            <div class="ticker-title">Monitoring Countdown</div>
-            <div id="liveTickerText" class="ticker-text">Standby — Automation idle.</div>
-          </div>
-        </div>
-      </section>
+        </section>
 
-      <!-- Incident Outbound Call Analysis (Displayed to Duty Engineer when incidents occur) -->
-      <section id="incidentCallAnalysisSection" class="settings-card settings-card-wide hidden" style="margin-bottom: 1rem;">
-        <div class="panel-header" style="margin-bottom: 0.65rem;">
-          <div>
-            <h3>Incident Outbound Call Analysis</h3>
-            <p class="subtitle">International outbound calls (&ge; 10 digits, excluding +230 / 020230 / &le; 8-digit local numbers) checked from Incident Created At &minus; 1m.</p>
-          </div>
-          <span id="incidentCallReportCount" class="tag">0 Reports</span>
-        </div>
-        <div class="table-responsive">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Checked (IST)</th>
-                <th>Event ID</th>
-                <th>Extension</th>
-                <th>Calls Made</th>
-                <th>Called Numbers</th>
-                <th>Details</th>
-              </tr>
-            </thead>
-            <tbody id="incidentCallReportsBody"></tbody>
-          </table>
-        </div>
-      </section>
-
-      <!-- Live Terminal Console -->
-      <section class="terminal-section">
-        <div class="terminal-header">
-          <div class="terminal-title">
-            <div class="traffic-dots">
-              <span class="traffic-dot red"></span>
-              <span class="traffic-dot yellow"></span>
-              <span class="traffic-dot green"></span>
+        <!-- Shift Action Toolbar -->
+        <section class="action-panel">
+          <div class="action-left">
+            <span class="panel-label">Shift Control:</span>
+            <div id="shiftTargetSelectors" class="target-selectors-bar">
+              <div class="target-select-group">
+                <span class="target-select-label">Client(s)</span>
+                <div id="shiftClientDropdown" class="multiselect-dropdown"></div>
+              </div>
+              <span id="shiftSelectionLockNote" class="tag hidden">Locked during shift</span>
             </div>
-            <span>Live Activity Stream</span>
+            <div id="idleControls" class="control-group">
+              <button id="startShiftBtn" class="btn btn-primary">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <polygon points="5 3 19 12 5 21 5 3"></polygon>
+                </svg>
+                <span id="startShiftBtnText">Start Shift</span>
+              </button>
+              <span id="startShiftRosterNotice" class="tag hidden"></span>
+            </div>
+            <div id="runningControls" class="control-group hidden">
+              <button id="stopShiftBtn" class="btn btn-outline-danger">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <rect x="4" y="4" width="16" height="16" rx="2"></rect>
+                </svg>
+                <span>Emergency Stop Shift</span>
+              </button>
+              <button id="openHandoverModalBtn" class="btn btn-warning">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <polyline points="23 4 23 10 17 10"></polyline>
+                  <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+                </svg>
+                <span>Shift Handover</span>
+              </button>
+            </div>
+            <div id="otherEngineerRunningNotice" class="other-engineer-notice hidden">
+              <span class="status-dot green-pulse"></span>
+              <span id="otherEngineerRunningText">Monitoring is currently active under another Duty Engineer.</span>
+            </div>
           </div>
-          <div class="terminal-actions">
-            <label class="auto-scroll-label">
-              <input type="checkbox" id="autoScrollCheck" checked>
-              <span>Auto-scroll</span>
-            </label>
-            <button id="clearLogsBtn" class="btn btn-xs btn-outline">Clear View</button>
+          <div class="action-right">
+            <div class="countdown-ticker-box">
+              <div class="ticker-title">Monitoring Countdown</div>
+              <div id="liveTickerText" class="ticker-text">Standby — Automation idle.</div>
+            </div>
           </div>
-        </div>
-        <div id="terminalBody" class="terminal-body">
-          <div class="log-entry log-info">[System] Connected to Watch Desk telemetry stream.</div>
-        </div>
-      </section>
-    </main>
+        </section>
 
-    <!-- ──────────────────────────────────────────────────────────────────────────
+        <!-- Incident Outbound Call Analysis (Displayed to Duty Engineer when incidents occur) -->
+        <section id="incidentCallAnalysisSection" class="settings-card settings-card-wide hidden"
+          style="margin-bottom: 1rem;">
+          <div class="panel-header" style="margin-bottom: 0.65rem;">
+            <div>
+              <h3>Incident Outbound Call Analysis</h3>
+              <p class="subtitle">Past 24 hours of international outbound calls (&ge; 10 digits, excluding +230 / 020230 / &le; 8-digit
+                local numbers) checked from Incident Created At &minus; 1m.</p>
+            </div>
+            <span id="incidentCallReportCount" class="tag">0 Reports</span>
+          </div>
+          <div class="table-responsive">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Created At (IST)</th>
+                  <th>Event ID</th>
+                  <th>Extension</th>
+                  <th>Calls Made</th>
+                  <th>Called Numbers</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody id="incidentCallReportsBody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Live Terminal Console -->
+        <section class="terminal-section">
+          <div class="terminal-header">
+            <div class="terminal-title">
+              <div class="traffic-dots">
+                <span class="traffic-dot red"></span>
+                <span class="traffic-dot yellow"></span>
+                <span class="traffic-dot green"></span>
+              </div>
+              <span>Live Activity Stream</span>
+            </div>
+            <div class="terminal-actions">
+              <label class="auto-scroll-label">
+                <input type="checkbox" id="autoScrollCheck" checked>
+                <span>Auto-scroll</span>
+              </label>
+              <button id="clearLogsBtn" class="btn btn-xs btn-outline">Clear View</button>
+            </div>
+          </div>
+          <div id="terminalBody" class="terminal-body">
+            <div class="log-entry log-info">[System] Connected to Watch Desk telemetry stream.</div>
+          </div>
+        </section>
+      </main>
+
+      <!-- ──────────────────────────────────────────────────────────────────────────
          TAB 2: Live VM Browser Stream
          ────────────────────────────────────────────────────────────────────────── -->
       <main id="screencastTab" class="tab-content engineer-only">
@@ -467,56 +518,58 @@
           <h2>Live Browser View</h2>
         </div>
         <div class="screencast-container">
-        <div class="screencast-header">
-          <div>
-            <h3>Cloud VM Live Multi-Browser Stream</h3>
-            <p id="screencastMeta" class="subtitle">Simultaneous live captures across all active Outlook mailboxes,
-              Assertion Portals, and Personal Teams</p>
+          <div class="screencast-header">
+            <div>
+              <h3>Cloud VM Live Multi-Browser Stream</h3>
+              <p id="screencastMeta" class="subtitle">Simultaneous live captures across all active Outlook mailboxes,
+                Assertion Portals, and Personal Teams</p>
+            </div>
+            <div id="screencastBadge" class="badge badge-idle">Waiting for check execution...</div>
           </div>
-          <div id="screencastBadge" class="badge badge-idle">Waiting for check execution...</div>
+
+          <div id="screencastGrid" class="screencast-grid hidden"></div>
+
+          <div id="screencastPlaceholder" class="browser-mockup">
+            <div class="browser-bar">
+              <div class="traffic-dots">
+                <span class="traffic-dot red"></span>
+                <span class="traffic-dot yellow"></span>
+                <span class="traffic-dot green"></span>
+              </div>
+              <div class="browser-address">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                  <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                </svg>
+                <span>Multi-target live screencast standby</span>
+              </div>
+              <div class="tag" style="font-size: 0.65rem;">SSL / TLS 1.3</div>
+            </div>
+
+            <div class="screencast-viewer">
+              <div class="screencast-placeholder">
+                <svg class="placeholder-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+                  <line x1="8" y1="21" x2="16" y2="21"></line>
+                  <line x1="12" y1="17" x2="12" y2="21"></line>
+                </svg>
+                <h4>No Live Browser Frames Yet</h4>
+                <p class="subtitle" style="max-width: 440px; margin: 0.4rem auto 0;">Each active monitored mailbox,
+                  portal
+                  login account, and personal Teams delivery will appear as its own labeled live panel once checks run.
+                </p>
+              </div>
+            </div>
+          </div>
         </div>
-
-        <div id="screencastGrid" class="screencast-grid hidden"></div>
-
-        <div id="screencastPlaceholder" class="browser-mockup">
-          <div class="browser-bar">
-            <div class="traffic-dots">
-              <span class="traffic-dot red"></span>
-              <span class="traffic-dot yellow"></span>
-              <span class="traffic-dot green"></span>
-            </div>
-            <div class="browser-address">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
-                <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
-              </svg>
-              <span>Multi-target live screencast standby</span>
-            </div>
-            <div class="tag" style="font-size: 0.65rem;">SSL / TLS 1.3</div>
-          </div>
-
-          <div class="screencast-viewer">
-            <div class="screencast-placeholder">
-              <svg class="placeholder-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
-                <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
-                <line x1="8" y1="21" x2="16" y2="21"></line>
-                <line x1="12" y1="17" x2="12" y2="21"></line>
-              </svg>
-              <h4>No Live Browser Frames Yet</h4>
-              <p class="subtitle" style="max-width: 440px; margin: 0.4rem auto 0;">Each active monitored mailbox, portal
-                login account, and personal Teams delivery will appear as its own labeled live panel once checks run.
-              </p>
-            </div>
-          </div>
-        </div>
-      </div>
-    </main>
+      </main>
 
       <!-- ──────────────────────────────────────────────────────────────────────────
            ADMIN LANDING: Dashboard
            ────────────────────────────────────────────────────────────────────────── -->
       <main id="adminDashboardTab" class="tab-content admin-only">
-        <div class="page-heading-center" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.75rem;text-align:left;">
+        <div class="page-heading-center"
+          style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.75rem;text-align:left;">
           <h2>Dashboard</h2>
           <div id="adminRefreshPill" class="admin-refresh-pill" aria-live="polite">
             <span class="admin-refresh-dot"></span>
@@ -609,8 +662,10 @@
               <p class="subtitle">Latest system events across authentication, shift handovers, and settings.</p>
             </div>
             <div style="display: flex; gap: 0.5rem;">
-              <button type="button" class="btn btn-outline btn-sm" id="adminDashOpenClientsBtn">Configure Clients</button>
-              <button type="button" class="btn btn-primary btn-sm" id="adminDashOpenAuditsBtn">View Full Audit Trail</button>
+              <button type="button" class="btn btn-outline btn-sm" id="adminDashOpenClientsBtn">Configure
+                Clients</button>
+              <button type="button" class="btn btn-primary btn-sm" id="adminDashOpenAuditsBtn">View Full Audit
+                Trail</button>
             </div>
           </div>
           <div class="table-responsive">
@@ -624,7 +679,9 @@
                 </tr>
               </thead>
               <tbody id="adminDashAuditsBody">
-                <tr><td colspan="4" style="text-align:center;color:var(--text-tertiary);">Loading recent events...</td></tr>
+                <tr>
+                  <td colspan="4" style="text-align:center;color:var(--text-tertiary);">Loading recent events...</td>
+                </tr>
               </tbody>
             </table>
           </div>
@@ -655,10 +712,13 @@
                 ▶</button>
             </div>
             <div class="admin-only" style="display: inline-flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+              <button type="button" id="schedCreateAiBtn" class="btn btn-outline btn-xs" disabled
+                title="Configure AI API key in Settings → AI Roster Configuration to enable">✨ Create with AI</button>
               <button type="button" id="schedEditModeBtn" class="btn btn-primary btn-xs"
                 title="Edit roster and reassign unavailable engineers">✎ Edit Roster</button>
               <button type="button" id="schedAutoRotateBtn" class="btn btn-outline btn-xs hidden"
-                title="Auto-assign active duty engineers in round-robin rotation for this week">⚡ Auto-Rotate Week</button>
+                title="Auto-assign active duty engineers in round-robin rotation for this week">⚡ Auto-Rotate
+                Week</button>
               <button type="button" id="schedClearAllBtn" class="btn btn-outline-danger btn-xs hidden"
                 title="Clear all shift assignments for this week">✕ Clear Week</button>
               <span id="scheduleSaveToast" class="schedule-toast hidden">✓ Saved</span>
@@ -686,6 +746,118 @@
               </tr>
             </tbody>
           </table>
+        </div>
+      </main>
+
+      <!-- ──────────────────────────────────────────────────────────────────────────
+           TAB 3B: Ticket Monitoring (Zoho Tickets — Admin & Duty Engineers)
+           ────────────────────────────────────────────────────────────────────────── -->
+      <main id="ticketsTab" class="tab-content">
+        <div class="page-heading-center">
+          <h2>Ticket Monitoring</h2>
+        </div>
+
+        <div class="panel-header" style="flex-wrap: wrap; gap: 0.75rem;">
+          <div>
+            <p id="ticketsTabSubtitle" class="subtitle">Track Zoho Desk tickets assigned to Duty Engineers and manage ticket closure.</p>
+          </div>
+          <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+            <span id="ticketsOpenCountBadge" class="badge badge-handover">0 Open</span>
+            <span id="ticketsClosedCountBadge" class="badge badge-ok">0 Closed</span>
+            <button type="button" id="syncTicketsNowBtn" class="btn btn-primary btn-sm hidden">↻ Sync Zoho</button>
+            <button type="button" id="refreshTicketsBtn" class="btn btn-outline btn-sm">Refresh</button>
+          </div>
+        </div>
+
+        <div class="tickets-filter-bar">
+          <div class="form-group" style="margin:0; flex: 1 1 240px;">
+            <label for="ticketSearchInput">Search</label>
+            <input type="text" id="ticketSearchInput" placeholder="Ticket #, subject, or assignee email...">
+          </div>
+          <div class="form-group" style="margin:0; min-width: 170px;">
+            <label for="ticketStatusFilter">Status</label>
+            <select id="ticketStatusFilter" class="select-control" style="width:100%;">
+              <option value="all">All Statuses</option>
+              <option value="Open">Open</option>
+              <option value="In Progress">In Progress</option>
+              <option value="On Hold">On Hold</option>
+              <option value="Escalated">Escalated</option>
+              <option value="Closed">Closed</option>
+            </select>
+          </div>
+          <div class="form-group admin-only" style="margin:0; min-width: 210px;">
+            <label for="ticketEngineerFilter">Duty Engineer</label>
+            <select id="ticketEngineerFilter" class="select-control" style="width:100%;">
+              <option value="">All Duty Engineers</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="ticketsAlertError" class="alert-error hidden"></div>
+        <div id="ticketsAlertSuccess" class="alert-success hidden" style="margin-bottom: 0.9rem;"></div>
+
+        <div class="table-responsive">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Ticket #</th>
+                <th>Subject</th>
+                <th>Assigned Engineer</th>
+                <th>Priority</th>
+                <th>State</th>
+                <th>Updated (IST)</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="ticketsTableBody">
+              <tr>
+                <td colspan="7" style="text-align:center; padding: 2rem; color: var(--text-tertiary);">Loading tickets...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </main>
+
+      <!-- ──────────────────────────────────────────────────────────────────────────
+           TAB 3C: Standard Operating Procedure (SOP) — All Users View, Admin Upload/Edit
+           ────────────────────────────────────────────────────────────────────────── -->
+      <main id="sopTab" class="tab-content">
+        <div class="page-heading-center">
+          <h2>Standard Operating Procedure (SOP)</h2>
+        </div>
+
+        <div class="settings-card settings-card-wide" style="max-width: 1120px; margin: 0 auto;">
+          <div class="panel-header" style="margin-bottom: 0.35rem; flex-wrap: wrap; gap: 0.75rem;">
+            <div>
+              <h3 id="sopDocTitle">No SOP Uploaded Yet</h3>
+              <p id="sopDocDescription" class="subtitle">The System Administrator can upload a PDF or DOCX SOP document (up to 2 MB).</p>
+              <div id="sopDocMeta" class="sop-meta-row hidden">
+                <span id="sopFileTypeBadge" class="badge badge-role">PDF</span>
+                <span id="sopFileNameLabel" class="tag"></span>
+                <span id="sopUpdatedLabel" class="subtitle" style="margin:0;"></span>
+              </div>
+            </div>
+            <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+              <button type="button" id="sopDownloadBtn" class="btn btn-outline btn-sm hidden">⬇ Download SOP</button>
+              <button type="button" id="sopUploadModalBtn" class="btn btn-primary btn-sm admin-only">Upload / Replace SOP</button>
+              <button type="button" id="sopEditModalBtn" class="btn btn-outline btn-sm admin-only hidden">✎ Edit SOP</button>
+              <button type="button" id="sopDeleteBtn" class="btn btn-outline-danger btn-sm admin-only hidden">Delete</button>
+            </div>
+          </div>
+
+          <div id="sopAlertError" class="alert-error hidden"></div>
+          <div id="sopAlertSuccess" class="alert-success hidden"></div>
+
+          <div id="sopEmptyState" class="client-coming-soon">
+            <h4>No SOP Document Available</h4>
+            <p class="coming-soon-text">Once the System Administrator uploads an SOP (PDF or DOCX, max 2 MB), Duty Engineers will be able to open and view it directly here.</p>
+          </div>
+
+          <div id="sopPdfContainer" class="sop-pdf-container hidden">
+            <iframe id="sopPdfFrame" title="SOP PDF Viewer" class="sop-pdf-frame"></iframe>
+          </div>
+
+          <div id="sopHtmlViewer" class="sop-doc-viewer hidden"></div>
         </div>
       </main>
 
@@ -722,7 +894,8 @@
                 <h3>Client Monitoring</h3>
                 <p>Configure MT portal &amp; email monitoring or create new clients</p>
               </div>
-              <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="clients">View</button>
+              <button type="button" class="btn btn-view open-settings-view-btn"
+                data-settings-view="clients">View</button>
             </div>
 
             <div class="settings-menu-card">
@@ -738,7 +911,8 @@
                 <h3>Shift Defaults</h3>
                 <p>Configure default shift duration across Watch Desk</p>
               </div>
-              <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="shiftDefaults">View</button>
+              <button type="button" class="btn btn-view open-settings-view-btn"
+                data-settings-view="shiftDefaults">View</button>
             </div>
 
             <div class="settings-menu-card">
@@ -746,7 +920,32 @@
                 <h3>Email Configuration</h3>
                 <p>Configure primary SMTP server and Microsoft Graph API fallback</p>
               </div>
-              <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="emailConfig">View</button>
+              <button type="button" class="btn btn-view open-settings-view-btn"
+                data-settings-view="emailConfig">View</button>
+            </div>
+
+            <div class="settings-menu-card">
+              <div class="settings-menu-info">
+                <h3>AI Roster Configuration</h3>
+                <p>Provide an OpenRouter API key to enable AI roster scheduling</p>
+              </div>
+              <div class="settings-menu-actions">
+                <span id="adminSettingAiBadge" class="badge badge-idle">Not Set</span>
+                <button type="button" class="btn btn-view open-settings-view-btn"
+                  data-settings-view="aiConfig">View</button>
+              </div>
+            </div>
+
+            <div class="settings-menu-card">
+              <div class="settings-menu-info">
+                <h3>Zoho Tickets Configuration</h3>
+                <p>Connect Zoho Desk API &amp; webhook endpoint for Duty Engineer ticket monitoring</p>
+              </div>
+              <div class="settings-menu-actions">
+                <span id="adminSettingZohoBadge" class="badge badge-idle">Not Set</span>
+                <button type="button" class="btn btn-view open-settings-view-btn"
+                  data-settings-view="zohoConfig">View</button>
+              </div>
             </div>
 
             <div class="settings-menu-card">
@@ -756,7 +955,8 @@
               </div>
               <div class="settings-menu-actions">
                 <span id="adminSetting2faBadge" class="badge badge-idle">Not Setup</span>
-                <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="security2fa">View</button>
+                <button type="button" class="btn btn-view open-settings-view-btn"
+                  data-settings-view="security2fa">View</button>
               </div>
             </div>
 
@@ -765,7 +965,8 @@
                 <h3>Audit Trail</h3>
                 <p>Inspect security and operational audit logs</p>
               </div>
-              <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="audits">View</button>
+              <button type="button" class="btn btn-view open-settings-view-btn"
+                data-settings-view="audits">View</button>
             </div>
           </div>
 
@@ -778,7 +979,8 @@
               </div>
               <div class="settings-menu-actions">
                 <span id="engSettingMsBadge" class="badge badge-warning">Connection Required</span>
-                <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="engMicrosoft">View</button>
+                <button type="button" class="btn btn-view open-settings-view-btn"
+                  data-settings-view="engMicrosoft">View</button>
               </div>
             </div>
 
@@ -789,7 +991,8 @@
               </div>
               <div class="settings-menu-actions">
                 <span id="engSettingOncallBadge" class="badge badge-warning">Not Set</span>
-                <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="engOncall">View</button>
+                <button type="button" class="btn btn-view open-settings-view-btn"
+                  data-settings-view="engOncall">View</button>
               </div>
             </div>
 
@@ -800,7 +1003,8 @@
               </div>
               <div class="settings-menu-actions">
                 <span id="engSetting2faBadge" class="badge badge-warning">Pending</span>
-                <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="security2fa">View</button>
+                <button type="button" class="btn btn-view open-settings-view-btn"
+                  data-settings-view="security2fa">View</button>
               </div>
             </div>
 
@@ -811,7 +1015,8 @@
               </div>
               <div class="settings-menu-actions">
                 <span id="engSettingAudioBadge" class="badge badge-idle">45% • Standby</span>
-                <button type="button" class="btn btn-view open-settings-view-btn" data-settings-view="engAudio">View</button>
+                <button type="button" class="btn btn-view open-settings-view-btn"
+                  data-settings-view="engAudio">View</button>
               </div>
             </div>
           </div>
@@ -833,7 +1038,8 @@
                   </div>
                   <div>
                     <h3>Client Monitoring Configuration</h3>
-                    <span class="settings-card-desc">Select an existing client to edit its settings, or create a new client.</span>
+                    <span class="settings-card-desc">Select an existing client to edit its settings, or create a new
+                      client.</span>
                   </div>
                 </div>
 
@@ -851,7 +1057,8 @@
                     <strong>MT</strong>
                     <span class="badge badge-ok"><span class="status-dot green"></span>Active Client</span>
                   </div>
-                  <span class="settings-card-desc">Default monitored client — Assertion Portal check and shared mailbox monitoring.</span>
+                  <span class="settings-card-desc">Default monitored client — Assertion Portal check and shared mailbox
+                    monitoring.</span>
                 </div>
 
                 <div class="settings-grid">
@@ -880,7 +1087,8 @@
                     <div class="form-group">
                       <label for="mtPortalLoginEmail">Portal Login &amp; OTP Email</label>
                       <input type="email" id="mtPortalLoginEmail" required placeholder="poc_mt@assertion.cloud">
-                      <small class="field-hint">Used to log into the Assertion Portal and checked in Outlook Web for login OTPs.</small>
+                      <small class="field-hint">Used to log into the Assertion Portal and checked in Outlook Web for
+                        login OTPs.</small>
                     </div>
 
                     <div class="form-row-2">
@@ -916,7 +1124,8 @@
                     <div class="form-group">
                       <label for="mtMonitoredEmail">Monitored Email</label>
                       <input type="email" id="mtMonitoredEmail" required placeholder="status-monitor@assertion.cloud">
-                      <small class="field-hint">Shared Outlook mailbox scanned for "Active Security Incident Detected" alerts.</small>
+                      <small class="field-hint">Shared Outlook mailbox scanned for "Active Security Incident Detected"
+                        alerts.</small>
                     </div>
 
                     <div class="form-group">
@@ -935,9 +1144,11 @@
                 </div>
                 <p class="coming-soon-text">
                   Configuration for this client is <strong>Coming Soon</strong>. Different clients require dedicated
-                  monitoring workflows inside the Assertion Portal, so custom email and portal rules cannot be configured yet.
+                  monitoring workflows inside the Assertion Portal, so custom email and portal rules cannot be
+                  configured yet.
                 </p>
-                <button type="button" id="deleteSelectedClientBtn" class="btn btn-outline-danger btn-sm">Remove Client</button>
+                <button type="button" id="deleteSelectedClientBtn" class="btn btn-outline-danger btn-sm">Remove
+                  Client</button>
               </div>
             </div>
 
@@ -953,7 +1164,8 @@
           <div class="panel-header" style="flex-wrap:wrap;gap:0.75rem;">
             <div>
               <h3>User &amp; Duty Engineer Management</h3>
-              <p class="subtitle">Create and assign operators with Admin or Duty Engineer privileges, 2FA status, and password enforcement.</p>
+              <p class="subtitle">Create and assign operators with Admin or Duty Engineer privileges, 2FA status, and
+                password enforcement.</p>
             </div>
             <div style="display:flex;align-items:center;gap:0.65rem;flex-wrap:wrap;">
               <button type="button" id="createUserModalBtn" class="btn btn-primary">+ Create New User</button>
@@ -1025,7 +1237,8 @@
                 </div>
                 <div>
                   <h3>Email Configuration</h3>
-                  <span class="settings-card-desc">System credential delivery for user onboarding and password resets (Primary SMTP with Microsoft Graph API fallback).</span>
+                  <span class="settings-card-desc">System credential delivery for user onboarding and password resets
+                    (Primary SMTP with Microsoft Graph API fallback).</span>
                 </div>
               </div>
 
@@ -1049,7 +1262,8 @@
                     </div>
                     <div class="form-group">
                       <label for="settingSmtpPass">SMTP Password / App Password</label>
-                      <input type="password" id="settingSmtpPass" autocomplete="new-password" placeholder="Enter password to set/update">
+                      <input type="password" id="settingSmtpPass" autocomplete="new-password"
+                        placeholder="Enter password to set/update">
                       <small id="settingSmtpPassHint" class="field-hint">Not configured</small>
                     </div>
                   </div>
@@ -1082,7 +1296,8 @@
                   <div class="form-row-2">
                     <div class="form-group">
                       <label for="settingGraphClientSecret">Client Secret</label>
-                      <input type="password" id="settingGraphClientSecret" autocomplete="new-password" placeholder="Enter client secret to set/update">
+                      <input type="password" id="settingGraphClientSecret" autocomplete="new-password"
+                        placeholder="Enter client secret to set/update">
                       <small id="settingGraphSecretHint" class="field-hint">Not configured</small>
                     </div>
                     <div class="form-group">
@@ -1092,7 +1307,8 @@
                   </div>
                   <div class="mail-test-row">
                     <input type="email" id="testSystemEmailAddress" placeholder="Recipient email for test">
-                    <button type="button" id="testSystemEmailBtn" class="btn btn-outline btn-sm">Send Test Email</button>
+                    <button type="button" id="testSystemEmailBtn" class="btn btn-outline btn-sm">Send Test
+                      Email</button>
                   </div>
                   <div id="testSystemEmailStatus" class="hidden" style="margin-top: 0.5rem;"></div>
                 </div>
@@ -1106,12 +1322,150 @@
           </form>
         </section>
 
+        <!-- SUB-PAGE 4B (Admin): AI Roster Configuration -->
+        <section id="settingsViewAiConfig" class="settings-subpage hidden">
+          <form id="aiConfigForm">
+            <div class="settings-card settings-card-wide" style="max-width: 760px; margin: 0 auto;">
+              <div class="settings-card-header">
+                <div class="settings-card-icon indigo">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M12 2L14.5 9.5L22 12L14.5 14.5L12 22L9.5 14.5L2 12L9.5 9.5L12 2z"></path>
+                  </svg>
+                </div>
+                <div>
+                  <h3>AI Roster Configuration</h3>
+                  <span class="settings-card-desc">Provide an OpenRouter API key to unlock "Create with AI" on the
+                    Weekly Shift Roster.</span>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label for="settingAiApiKey">OpenRouter API Key</label>
+                <input type="password" id="settingAiApiKey" autocomplete="new-password"
+                  placeholder="Enter OpenRouter API key (e.g. sk-or-v1-...)">
+                <small id="settingAiKeyHint" class="field-hint">Not configured — add an OpenRouter API key to enable
+                  "Create with AI" on the Roster</small>
+              </div>
+
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;">
+                <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+                  <button type="button" id="testAiConfigBtn" class="btn btn-outline btn-sm">Test AI Connection</button>
+                  <button type="button" id="clearAiApiKeyBtn" class="btn btn-outline-danger btn-sm hidden">Remove API
+                    Key</button>
+                </div>
+              </div>
+              <div id="testAiConfigStatus" class="hidden" style="margin-top: 0.35rem;"></div>
+            </div>
+
+            <div class="settings-save-footer" style="max-width: 760px; margin: 1.15rem auto 0;">
+              <button type="button" class="btn btn-outline reset-settings-btn">Discard Changes</button>
+              <button type="submit" id="saveAiConfigBtn" class="btn btn-primary">Save AI Configuration</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- SUB-PAGE 4C (Admin): Zoho Tickets Configuration -->
+        <section id="settingsViewZoho" class="settings-subpage hidden">
+          <form id="zohoConfigForm">
+            <div class="settings-card settings-card-wide" style="max-width: 860px; margin: 0 auto;">
+              <div class="settings-card-header">
+                <div class="settings-card-icon indigo">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z"></path>
+                    <path d="M13 5v2"></path>
+                    <path d="M13 17v2"></path>
+                  </svg>
+                </div>
+                <div>
+                  <h3>Zoho Tickets (Zoho Desk) Integration</h3>
+                  <span class="settings-card-desc">Configure Zoho Desk OAuth credentials for ticket sync &amp; closure, plus your inbound webhook endpoint.</span>
+                </div>
+              </div>
+
+              <div class="handover-summary-card" style="margin:0;">
+                <div class="handover-summary-row">
+                  <span class="summary-label">Inbound Zoho Webhook Endpoint</span>
+                  <strong id="zohoWebhookUrlDisplay" class="summary-value" style="user-select:all;">/api/tickets/zoho-webhook</strong>
+                </div>
+                <p class="handover-summary-note">
+                  Point Zoho Desk Workflow / Webhook rules to this URL (send secret via header <code>x-zoho-webhook-secret</code> or <code>?secret=...</code>). Zoho ticket assignee emails are matched directly to Watch Desk user emails.
+                </p>
+              </div>
+
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="settingZohoDomain">Zoho Data Center / Domain</label>
+                  <select id="settingZohoDomain" class="select-control" style="width:100%;">
+                    <option value="zoho.com">zoho.com (US / Global)</option>
+                    <option value="zoho.in">zoho.in (India)</option>
+                    <option value="zoho.eu">zoho.eu (Europe)</option>
+                    <option value="zoho.com.au">zoho.com.au (Australia)</option>
+                    <option value="zoho.jp">zoho.jp (Japan)</option>
+                    <option value="zoho.com.cn">zoho.com.cn (China)</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="settingZohoOrgId">Zoho Desk Organization ID (orgId)</label>
+                  <input type="text" id="settingZohoOrgId" placeholder="e.g. 60012345678">
+                </div>
+              </div>
+
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="settingZohoClientId">OAuth Client ID</label>
+                  <input type="text" id="settingZohoClientId" placeholder="1000.XXXXXXXXXXXXXXXXXXXX">
+                </div>
+                <div class="form-group">
+                  <label for="settingZohoClientSecret">OAuth Client Secret</label>
+                  <input type="password" id="settingZohoClientSecret" autocomplete="new-password"
+                    placeholder="Enter Client Secret to set/update">
+                  <small id="settingZohoSecretHint" class="field-hint">Not configured</small>
+                </div>
+              </div>
+
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="settingZohoRefreshToken">OAuth Refresh Token</label>
+                  <input type="password" id="settingZohoRefreshToken" autocomplete="new-password"
+                    placeholder="Enter Refresh Token to set/update">
+                  <small id="settingZohoRefreshHint" class="field-hint">Not configured</small>
+                </div>
+                <div class="form-group">
+                  <label for="settingZohoWebhookSecret">Webhook Shared Secret (Optional)</label>
+                  <input type="password" id="settingZohoWebhookSecret" autocomplete="new-password"
+                    placeholder="Enter Webhook Secret to set/update">
+                  <small id="settingZohoWebhookHint" class="field-hint">Not configured (open if blank)</small>
+                </div>
+              </div>
+
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="settingZohoPollInterval">Background Sync Interval (Minutes)</label>
+                  <input type="number" id="settingZohoPollInterval" min="1" max="60" value="2">
+                </div>
+                <div class="form-group" style="display:flex; align-items:flex-end; gap:0.5rem; padding-bottom:0.2rem;">
+                  <button type="button" id="testZohoConfigBtn" class="btn btn-outline btn-sm">Test Zoho Connection</button>
+                  <button type="button" id="syncZohoFromSettingsBtn" class="btn btn-outline btn-sm">Sync Tickets Now</button>
+                </div>
+              </div>
+
+              <div id="testZohoConfigStatus" class="hidden" style="margin-top:0.25rem;"></div>
+            </div>
+
+            <div class="settings-save-footer" style="max-width: 860px; margin: 1.15rem auto 0;">
+              <button type="button" class="btn btn-outline reset-settings-btn">Discard Changes</button>
+              <button type="submit" id="saveZohoConfigBtn" class="btn btn-primary">Save Zoho Configuration</button>
+            </div>
+          </form>
+        </section>
+
         <!-- SUB-PAGE 5 (Admin): Audit Trail -->
         <section id="settingsViewAudits" class="settings-subpage hidden">
           <div class="panel-header" style="flex-wrap:wrap;gap:0.75rem;">
             <div>
               <h3>Security &amp; Operational Audit Trail</h3>
-              <p class="subtitle">Immutable record of logins, shift handovers, safety halts, and alarm acknowledgments.</p>
+              <p class="subtitle">Immutable record of logins, shift handovers, safety halts, and alarm acknowledgments.
+              </p>
             </div>
           </div>
 
@@ -1146,7 +1500,8 @@
               </div>
               <div>
                 <h3>Personal Microsoft Outlook &amp; Teams Session</h3>
-                <span class="settings-card-desc">Your email checks, portal OTP retrieval, and hourly Teams messages run under your isolated Microsoft browser profile.</span>
+                <span class="settings-card-desc">Your email checks, portal OTP retrieval, and hourly Teams messages run
+                  under your isolated Microsoft browser profile.</span>
               </div>
             </div>
 
@@ -1182,16 +1537,21 @@
               </div>
               <div>
                 <h3>My Grafana Cloud OnCall</h3>
-                <span class="settings-card-desc">Connect your personal Grafana Cloud OnCall Formatted Webhook so incidents during your shift ring your phone.</span>
+                <span class="settings-card-desc">Connect your personal Grafana Cloud OnCall Formatted Webhook so
+                  incidents during your shift ring your phone.</span>
               </div>
             </div>
 
-            <div class="handover-summary-card" style="font-size: 0.78rem; color: var(--text-secondary); line-height: 1.5; margin: 0;">
-              <strong style="color: var(--text-primary); display: block; margin-bottom: 4px;">Quick Setup in Grafana Cloud OnCall:</strong>
+            <div class="handover-summary-card"
+              style="font-size: 0.78rem; color: var(--text-secondary); line-height: 1.5; margin: 0;">
+              <strong style="color: var(--text-primary); display: block; margin-bottom: 4px;">Quick Setup in Grafana
+                Cloud OnCall:</strong>
               1. Open Grafana Cloud &rarr; <strong>Alerts &amp; IRM</strong> &rarr; <strong>OnCall</strong> &rarr;
               <strong>Integrations</strong> &rarr; <strong>+ New integration</strong>.<br>
-              2. Choose <strong>Formatted Webhook</strong> and point its Escalation Chain directly to <strong>you</strong>.<br>
-              3. Enable <strong>Critical Alerts (Bypass Do Not Disturb)</strong>, repeating escalations, or automated Phone Call / SMS in the Grafana IRM mobile app.
+              2. Choose <strong>Formatted Webhook</strong> and point its Escalation Chain directly to
+              <strong>you</strong>.<br>
+              3. Enable <strong>Critical Alerts (Bypass Do Not Disturb)</strong>, repeating escalations, or automated
+              Phone Call / SMS in the Grafana IRM mobile app.
             </div>
 
             <form id="myOncallForm">
@@ -1222,13 +1582,15 @@
               </div>
               <div>
                 <h3 id="totpModalTitle">Enroll Microsoft Authenticator</h3>
-                <span id="totpModalSubtitle" class="settings-card-desc">Scan the QR code or enter the key manually into Microsoft Authenticator.</span>
+                <span id="totpModalSubtitle" class="settings-card-desc">Scan the QR code or enter the key manually into
+                  Microsoft Authenticator.</span>
               </div>
             </div>
 
             <div id="totpActivePanel" class="hidden">
               <div class="alert-success" style="margin-bottom: 1rem;">
-                Microsoft Authenticator is currently active and protecting your account. Your existing key remains untouched
+                Microsoft Authenticator is currently active and protecting your account. Your existing key remains
+                untouched
                 unless you replace or disable it below.
               </div>
               <form id="disableTotpForm">
@@ -1240,7 +1602,8 @@
                 <div id="totpDisableError" class="alert-error hidden"></div>
                 <div class="modal-footer" style="justify-content: space-between;">
                   <button type="submit" class="btn btn-outline-danger btn-sm">Disable 2FA</button>
-                  <button type="button" id="startTotpRotateBtn" class="btn btn-warning">Replace Authenticator Key</button>
+                  <button type="button" id="startTotpRotateBtn" class="btn btn-warning">Replace Authenticator
+                    Key</button>
                 </div>
               </form>
             </div>
@@ -1253,7 +1616,8 @@
                 <div style="margin-top: 0.85rem;">
                   <div class="key-display" id="totpManualKey"></div>
                   <small class="subtitle" style="display:block; margin-top: 6px;">In Microsoft Authenticator: Tap
-                    <strong>+</strong> &rarr; <strong>Other account</strong> &rarr; Scan QR or Enter Key. Remove any older
+                    <strong>+</strong> &rarr; <strong>Other account</strong> &rarr; Scan QR or Enter Key. Remove any
+                    older
                     duplicate entry for this username.</small>
                 </div>
               </div>
@@ -1287,7 +1651,8 @@
               </div>
               <div>
                 <h3>Buzzer &amp; Audio Calibration</h3>
-                <span class="settings-card-desc">Set your personal laptop buzzer volume (15%–100%) and arm browser audio playback.</span>
+                <span class="settings-card-desc">Set your personal laptop buzzer volume (15%–100%) and arm browser audio
+                  playback.</span>
               </div>
             </div>
 
@@ -1344,17 +1709,73 @@
           <label>Role</label>
           <select id="newRole" class="select-control" style="width: 100%;">
             <option value="DUTY_ENGINEER">Duty Engineer</option>
+            <option value="BACKUP_ENGINEER">Backup Engineer</option>
             <option value="ADMIN">System Administrator</option>
           </select>
         </div>
+        <div id="newIsBackupGroup" class="form-group">
+          <label style="display:flex; align-items:center; gap:0.5rem; cursor:pointer; margin:0;">
+            <input type="checkbox" id="newIsBackup">
+            <span>Also assign as Backup Engineer</span>
+          </label>
+          <small class="field-hint">Allows this Duty Engineer to also cover shifts as a Backup Engineer when others are
+            unavailable.</small>
+        </div>
         <div class="form-group">
           <label>Initial Temporary Password</label>
-          <input type="password" id="newPassword" required minlength="8" maxlength="20" placeholder="8 to 20 characters (temporary)">
-          <small class="field-hint">Any 8–20 character temporary password. Login credentials are automatically emailed to the user.</small>
+          <input type="password" id="newPassword" required minlength="8" maxlength="20"
+            placeholder="8 to 20 characters (temporary)">
+          <small class="field-hint">Any 8–20 character temporary password. Login credentials are automatically emailed
+            to the user.</small>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline closeModalBtn">Cancel</button>
           <button type="submit" class="btn btn-primary">Create User</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Edit User Role & Backup Status -->
+  <div id="editUserModal" class="modal-overlay hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Edit Operator Role &amp; Backup Assignment</h3>
+        <p class="subtitle">Update role privileges or toggle Backup Engineer status for this user.</p>
+      </div>
+      <form id="editUserForm">
+        <div class="form-group">
+          <label>Username</label>
+          <input type="text" id="editUserUsername" disabled>
+        </div>
+        <div class="form-group">
+          <label for="editUserName">Full Name</label>
+          <input type="text" id="editUserName" required>
+        </div>
+        <div class="form-group">
+          <label for="editUserEmail">Email Address</label>
+          <input type="email" id="editUserEmail" required>
+        </div>
+        <div class="form-group">
+          <label for="editUserRole">Role</label>
+          <select id="editUserRole" class="select-control" style="width: 100%;">
+            <option value="DUTY_ENGINEER">Duty Engineer</option>
+            <option value="BACKUP_ENGINEER">Backup Engineer</option>
+            <option value="ADMIN">System Administrator</option>
+          </select>
+        </div>
+        <div id="editUserIsBackupGroup" class="form-group">
+          <label style="display:flex; align-items:center; gap:0.5rem; cursor:pointer; margin:0;">
+            <input type="checkbox" id="editUserIsBackup">
+            <span>Also assign as Backup Engineer</span>
+          </label>
+          <small class="field-hint">Duty Engineers marked as Backup appear at the top of replacement lists when
+            another engineer is unavailable.</small>
+        </div>
+        <div id="editUserError" class="alert-error hidden"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline closeModalBtn">Cancel</button>
+          <button type="submit" id="saveEditUserBtn" class="btn btn-primary">Save Changes</button>
         </div>
       </form>
     </div>
@@ -1365,7 +1786,8 @@
     <div class="modal">
       <div class="modal-header">
         <h3>Edit Shift Assignment</h3>
-        <p class="subtitle">Reassign this shift to another Duty Engineer if the scheduled engineer is unavailable, or update the recurring weekly template.</p>
+        <p class="subtitle">Replace an unavailable engineer with a Backup Engineer and record the reason, or update the
+          recurring weekly template.</p>
       </div>
       <div class="handover-summary-card" style="margin-bottom: 1rem;">
         <div class="handover-summary-row">
@@ -1383,7 +1805,7 @@
       </div>
       <form id="editShiftForm">
         <div class="form-group">
-          <label for="editShiftEngineerSelect">Assign Duty Engineer</label>
+          <label for="editShiftEngineerSelect">Assign Replacement / Engineer</label>
           <select id="editShiftEngineerSelect" class="select-control" style="width: 100%;"></select>
         </div>
         <div class="form-group">
@@ -1392,15 +1814,18 @@
             <option value="date" id="editShiftScopeDateOpt">This shift date only</option>
             <option value="template" id="editShiftScopeTemplateOpt">Weekly recurring template</option>
           </select>
-          <small class="field-hint">Use "This shift date only" when a duty engineer is unavailable on a specific date.</small>
+          <small class="field-hint">Use "This shift date only" when a duty engineer is unavailable on a specific
+            date.</small>
         </div>
         <div id="editShiftReasonGroup" class="form-group">
-          <label for="editShiftReasonInput">Reason / Note (optional)</label>
-          <input type="text" id="editShiftReasonInput" maxlength="140" placeholder="e.g. Engineer unavailable / on leave">
+          <label for="editShiftReasonInput" id="editShiftReasonLabel">Reason</label>
+          <input type="text" id="editShiftReasonInput" maxlength="140"
+            placeholder="e.g. Duty engineer unavailable / on leave">
         </div>
         <div id="editShiftError" class="alert-error hidden"></div>
         <div class="modal-footer" style="justify-content: space-between;">
-          <button type="button" id="revertShiftOverrideBtn" class="btn btn-outline btn-sm hidden">Revert to Template</button>
+          <button type="button" id="revertShiftOverrideBtn" class="btn btn-outline btn-sm hidden">Revert to
+            Template</button>
           <div style="display: flex; gap: 0.6rem; margin-left: auto;">
             <button type="button" class="btn btn-outline closeModalBtn">Cancel</button>
             <button type="submit" id="saveEditShiftBtn" class="btn btn-primary">Save Assignment</button>
@@ -1410,11 +1835,116 @@
     </div>
   </div>
 
+  <!-- Modal: Create Roster with AI (Current Week + Next Week) -->
+  <div id="aiRosterModal" class="modal-overlay hidden">
+    <div class="modal modal-wide">
+      <div class="modal-header">
+        <div class="logo-badge">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+            <path d="M12 2L14.5 9.5L22 12L14.5 14.5L12 22L9.5 14.5L2 12L9.5 9.5L12 2z"></path>
+          </svg>
+          <span>AI Roster Planner</span>
+        </div>
+        <h3>Create Weekly Roster with AI</h3>
+        <p class="subtitle">Generates a fair, overlap-free schedule across both <strong>Current Week</strong> and
+          <strong>Next Week</strong> for your active Duty Engineers.</p>
+      </div>
+
+      <div class="ai-pool-box">
+        <div class="ai-pool-title">Active Duty Engineers in Pool:</div>
+        <div id="aiRosterEngineersList" class="ai-pool-chips"></div>
+      </div>
+
+      <div id="aiStepPrompt">
+        <form id="aiRosterForm">
+          <div class="form-group">
+            <label for="aiRosterPromptInput">Scheduling Prompt &amp; Constraints</label>
+            <textarea id="aiRosterPromptInput" class="ai-textarea" rows="4"
+              placeholder="Example: Priya is unavailable on Wednesday and Thursday. Alex can only do 12 noon - 8 PM shifts this week. Distribute shifts fairly across everyone with no consecutive back-to-back shifts."></textarea>
+            <small class="field-hint">Tip: Mention who is unavailable and when, any shift-time restrictions, and fairness
+              preferences. If availability isn't specified, AI will list your Duty Engineers and ask first.</small>
+          </div>
+
+          <div id="aiClarificationBox" class="ai-clarification-box hidden">
+            <strong style="display:block; margin-bottom:0.35rem; color:var(--accent-primary);">Availability Check Before
+              Generating</strong>
+            <p id="aiClarificationMessage" style="white-space:pre-line; font-size:0.83rem; margin-bottom:0.65rem;"></p>
+            <div class="form-group" style="margin-bottom:0.6rem;">
+              <label for="aiClarificationAnswerInput">Who is unavailable and when? (or shift constraints)</label>
+              <textarea id="aiClarificationAnswerInput" class="ai-textarea" rows="2"
+                placeholder="e.g. Everyone is available, OR Alex is off Friday 8 PM"></textarea>
+            </div>
+            <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+              <button type="button" id="aiSkipClarifyBtn" class="btn btn-outline btn-sm">Everyone is Available — Generate
+                Now</button>
+            </div>
+          </div>
+
+          <div id="aiRosterError" class="alert-error hidden"></div>
+
+          <div id="aiSavedPromptsBox" class="ai-pool-box" style="margin-top:0.2rem;">
+            <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:0.45rem;">
+              <div class="ai-pool-title" style="margin:0;">Stored Prompts (<span id="aiSavedPromptsCount">0</span>)</div>
+            </div>
+            <div id="aiSavedPromptsList" class="ai-saved-prompts-list">
+              <div class="ai-saved-prompts-empty">No stored prompts yet. Prompts you submit will appear here for easy review and reuse.</div>
+            </div>
+          </div>
+
+          <div class="modal-footer">
+            <button type="button" class="btn btn-outline closeModalBtn">Cancel</button>
+            <button type="submit" id="aiGenerateSubmitBtn" class="btn btn-primary">Generate 2-Week Preview</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="aiStepPreview" class="hidden">
+        <div id="aiPreviewSummary" class="alert-success" style="margin-bottom: 0.75rem;"></div>
+        <div id="aiPreviewWarnings" class="alert-error hidden" style="margin-bottom: 0.75rem;"></div>
+
+        <div class="ai-fairness-section">
+          <div class="ai-pool-title">Fairness &amp; Shift Count Distribution (14 Days)</div>
+          <div id="aiPreviewFairness" class="ai-fairness-grid"></div>
+        </div>
+
+        <div class="ai-preview-tabs">
+          <button type="button" id="aiPreviewTabCurrent" class="btn btn-sm btn-primary">Current Week</button>
+          <button type="button" id="aiPreviewTabNext" class="btn btn-sm btn-outline">Next Week</button>
+        </div>
+
+        <div class="shift-matrix-container" style="max-height: 330px; overflow-y: auto; margin-top: 0.5rem;">
+          <table class="shift-matrix-table">
+            <thead>
+              <tr>
+                <th class="period-col">Monitoring period</th>
+                <th class="slot-col">12 noon – 8 PM</th>
+                <th class="slot-col">8 PM – 4 AM</th>
+                <th class="slot-col">4 AM – 12 noon</th>
+              </tr>
+            </thead>
+            <tbody id="aiPreviewTableBody"></tbody>
+          </table>
+        </div>
+
+        <div id="aiPreviewApplyError" class="alert-error hidden" style="margin-top: 0.75rem;"></div>
+
+        <div class="modal-footer" style="justify-content: space-between;">
+          <button type="button" id="aiBackToPromptBtn" class="btn btn-outline">← Edit Prompt / Regenerate</button>
+          <div style="display:flex; gap:0.6rem;">
+            <button type="button" class="btn btn-outline closeModalBtn">Cancel</button>
+            <button type="button" id="aiApplyRosterBtn" class="btn btn-success">Apply Both Weeks to Roster</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal: Request Shift Handover (Engineer A -> Engineer B) -->
   <div id="handoverModal" class="modal-overlay hidden">
     <div class="modal">
       <div class="modal-header">
-        <div class="logo-badge" style="background: var(--amber-subtle); color: var(--amber-text); border-color: var(--amber-border);">
+        <div class="logo-badge"
+          style="background: var(--amber-subtle); color: var(--amber-text); border-color: var(--amber-border);">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
             <polyline points="23 4 23 10 17 10"></polyline>
             <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
@@ -1464,7 +1994,8 @@
   <div id="incomingHandoverModal" class="modal-overlay hidden">
     <div class="modal">
       <div class="modal-header">
-        <div class="logo-badge" style="background: var(--emerald-subtle); color: var(--emerald-text); border-color: var(--emerald-border);">
+        <div class="logo-badge"
+          style="background: var(--emerald-subtle); color: var(--emerald-text); border-color: var(--emerald-border);">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
             <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
             <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
@@ -1485,7 +2016,8 @@
           <strong id="incomingShiftDuration" class="summary-value">8 Hours</strong>
         </div>
         <p class="handover-summary-note">
-          Select the client(s) you want to monitor during your shift. Accepting will automatically <strong>stop automation
+          Select the client(s) you want to monitor during your shift. Accepting will automatically <strong>stop
+            automation
             on the outgoing engineer's side</strong> and immediately <strong>start automation under your
             control</strong>.
         </p>
@@ -1537,8 +2069,10 @@
       <form id="firstLoginForm">
         <div class="form-group">
           <label>New Permanent Password</label>
-          <input type="password" id="firstNewPassword" required minlength="8" placeholder="Min 8 chars: A-Z, a-z, 0-9, symbol">
-          <small class="field-hint">Must be at least 8 characters and include 1 uppercase, 1 lowercase, 1 number, and 1 special symbol.</small>
+          <input type="password" id="firstNewPassword" required minlength="8"
+            placeholder="Min 8 chars: A-Z, a-z, 0-9, symbol">
+          <small class="field-hint">Must be at least 8 characters and include 1 uppercase, 1 lowercase, 1 number, and 1
+            special symbol.</small>
         </div>
         <div class="form-group">
           <label>Confirm New Password</label>
@@ -1573,8 +2107,10 @@
         </div>
         <div class="form-group">
           <label>New Password</label>
-          <input type="password" id="forgotNewPassword" required minlength="8" placeholder="Min 8 chars: A-Z, a-z, 0-9, symbol">
-          <small class="field-hint">Must be at least 8 characters and include 1 uppercase, 1 lowercase, 1 number, and 1 special symbol.</small>
+          <input type="password" id="forgotNewPassword" required minlength="8"
+            placeholder="Min 8 chars: A-Z, a-z, 0-9, symbol">
+          <small class="field-hint">Must be at least 8 characters and include 1 uppercase, 1 lowercase, 1 number, and 1
+            special symbol.</small>
         </div>
         <div id="forgotPasswordError" class="alert-error hidden"></div>
         <div class="modal-footer">
@@ -1599,24 +2135,28 @@
           <span>Personal Microsoft Session Setup</span>
         </div>
         <h3>Connect Your Microsoft Outlook &amp; Teams</h3>
-        <p class="subtitle">Sign in to your own Microsoft account below. Your email checks, portal OTP lookups, and hourly Teams messages will run strictly under your session.</p>
+        <p class="subtitle">Sign in to your own Microsoft account below. Your email checks, portal OTP lookups, and
+          hourly Teams messages will run strictly under your session.</p>
       </div>
 
       <div class="ms-connect-toolbar">
         <div class="ms-connect-tabs">
           <button type="button" id="msTabOutlookBtn" class="btn btn-sm btn-primary">1. Outlook Web</button>
           <button type="button" id="msTabTeamsBtn" class="btn btn-sm btn-outline">2. Microsoft Teams</button>
-          <button type="button" id="msReloadTabBtn" class="btn btn-sm btn-outline" title="Reload current tab">Reload</button>
+          <button type="button" id="msReloadTabBtn" class="btn btn-sm btn-outline"
+            title="Reload current tab">Reload</button>
         </div>
         <span id="msCurrentUrlLabel" class="ms-url-pill">Loading browser...</span>
       </div>
 
-      <div id="msViewportWrapper" class="ms-viewport-wrapper" tabindex="0" title="Click anywhere inside to interact with the Microsoft login window">
+      <div id="msViewportWrapper" class="ms-viewport-wrapper" tabindex="0"
+        title="Click anywhere inside to interact with the Microsoft login window">
         <img id="msViewportImg" alt="Microsoft interactive login window" draggable="false">
       </div>
 
       <div class="ms-input-bar">
-        <input type="text" id="msTypeInput" autocomplete="off" placeholder="Type or paste email, password, or OTP here then press Send...">
+        <input type="text" id="msTypeInput" autocomplete="off"
+          placeholder="Type or paste email, password, or OTP here then press Send...">
         <button type="button" id="msSendTextBtn" class="btn btn-outline btn-sm">Send Text</button>
         <button type="button" id="msSendEnterBtn" class="btn btn-outline btn-sm">Enter</button>
         <button type="button" id="msSendBackspaceBtn" class="btn btn-outline btn-sm">Backspace</button>
@@ -1633,6 +2173,123 @@
     </div>
   </div>
 
+  <!-- Modal: Upload / Replace SOP (Admin Only) -->
+  <div id="sopUploadModal" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>Upload / Replace SOP Document</h3>
+        <p class="subtitle">Upload a <strong>.pdf</strong> or <strong>.docx</strong> file (maximum 2 MB). Uploading replaces the current SOP.</p>
+      </div>
+      <form id="sopUploadForm">
+        <div class="form-group">
+          <label for="sopUploadTitleInput">SOP Title</label>
+          <input type="text" id="sopUploadTitleInput" maxlength="120" required
+            placeholder="e.g. Watch Desk 24/7 Incident & Ticket SOP">
+        </div>
+        <div class="form-group">
+          <label for="sopUploadDescInput">Description / Summary (Optional)</label>
+          <input type="text" id="sopUploadDescInput" maxlength="240"
+            placeholder="Brief note about this SOP version">
+        </div>
+        <div class="form-group">
+          <label for="sopFileInput">SOP File (.pdf or .docx, max 2 MB)</label>
+          <input type="file" id="sopFileInput" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" required>
+        </div>
+        <div id="sopUploadError" class="alert-error hidden"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline closeModalBtn">Cancel</button>
+          <button type="submit" id="sopUploadSubmitBtn" class="btn btn-primary">Upload SOP</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Edit SOP Metadata & Content (Admin Only) -->
+  <div id="sopEditModal" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div class="modal modal-wide">
+      <div class="modal-header">
+        <h3>Edit SOP Details &amp; Content</h3>
+        <p class="subtitle">Update the SOP title, description, or rendered document content.</p>
+      </div>
+      <form id="sopEditForm">
+        <div class="form-group">
+          <label for="sopEditTitleInput">SOP Title</label>
+          <input type="text" id="sopEditTitleInput" maxlength="120" required>
+        </div>
+        <div class="form-group">
+          <label for="sopEditDescInput">Description / Summary</label>
+          <input type="text" id="sopEditDescInput" maxlength="240">
+        </div>
+        <div id="sopEditContentGroup" class="form-group">
+          <label for="sopEditHtmlInput">Document Content (HTML / Text)</label>
+          <textarea id="sopEditHtmlInput" class="ai-textarea" rows="10"
+            placeholder="Edit rendered SOP content (for DOCX or supplementary notes)"></textarea>
+          <small class="field-hint">Allowed formatting tags: &lt;h1&gt;-&lt;h4&gt;, &lt;p&gt;, &lt;ul&gt;/&lt;li&gt;, &lt;strong&gt;, &lt;em&gt;, &lt;table&gt;, &lt;br&gt;.</small>
+        </div>
+        <div id="sopEditError" class="alert-error hidden"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline closeModalBtn">Cancel</button>
+          <button type="submit" id="sopEditSubmitBtn" class="btn btn-primary">Save SOP Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Ticket Detail & Closure Window -->
+  <div id="ticketDetailModal" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div class="modal modal-wide" style="max-width: 680px;">
+      <div class="modal-header">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:0.75rem; flex-wrap:wrap;">
+          <span id="ticketDetailNumberBadge" class="badge badge-role">Ticket #—</span>
+          <span id="ticketDetailStatusBadge" class="badge badge-idle">Open</span>
+        </div>
+        <h3 id="ticketDetailSubject" style="margin-top:0.55rem;">Ticket Subject</h3>
+      </div>
+
+      <div class="handover-summary-card" style="margin-top:0;">
+        <div class="handover-summary-row">
+          <span class="summary-label">Assigned To</span>
+          <strong id="ticketDetailAssignee" class="summary-value">—</strong>
+        </div>
+        <div class="handover-summary-row">
+          <span class="summary-label">Priority / Channel</span>
+          <strong id="ticketDetailPriority" class="summary-value">—</strong>
+        </div>
+        <div class="handover-summary-row">
+          <span class="summary-label">Last Updated (IST)</span>
+          <strong id="ticketDetailUpdatedAt" class="summary-value">—</strong>
+        </div>
+        <div id="ticketDetailZohoLinkRow" class="handover-summary-row hidden">
+          <span class="summary-label">Zoho Desk Link</span>
+          <a id="ticketDetailZohoLink" href="#" target="_blank" rel="noopener noreferrer"
+            style="font-size:0.82rem; color:var(--accent-primary); font-weight:600;">Open in Zoho Desk ↗</a>
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label>Ticket Description</label>
+        <div id="ticketDetailDescription" class="ticket-detail-desc">—</div>
+      </div>
+
+      <div id="ticketDetailClosedInfo" class="alert-success hidden" style="margin-bottom:0.9rem;"></div>
+
+      <div id="ticketCloseActionBox" class="hidden">
+        <div class="form-group">
+          <label for="ticketResolutionNoteInput">Resolution Note (Optional)</label>
+          <textarea id="ticketResolutionNoteInput" class="ai-textarea" rows="3"
+            placeholder="Summarize what was checked or resolved before closing..."></textarea>
+        </div>
+      </div>
+
+      <div id="ticketDetailError" class="alert-error hidden"></div>
+
+      <div class="modal-footer" style="justify-content: space-between;">
+        <button type="button" class="btn btn-outline closeModalBtn">Close Window</button>
+        <button type="button" id="ticketMarkClosedBtn" class="btn btn-success hidden">✓ Mark as Closed</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal: Application Info / Version -->
   <div id="appInfoModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="appInfoName">
     <div class="modal app-info-modal">
@@ -1644,7 +2301,8 @@
         </svg>
       </div>
       <h3 id="appInfoName" class="app-info-title">Watch Desk</h3>
-      <div id="appInfoVersion" class="app-info-version">v2.0</div>
+      <p class="subtitle" style="margin-top:0.25rem;">24/7 Incident &amp; Tickets Monitoring</p>
+      <div id="appInfoVersion" class="app-info-version">v2.4</div>
       <div class="modal-footer" style="justify-content: center; margin-top: 1.35rem;">
         <button type="button" class="btn btn-primary btn-sm closeModalBtn">Close</button>
       </div>

@@ -21,9 +21,9 @@ function checkDesktop() {
   let oncallConfigured = Boolean(process.env.GRAFANA_ONCALL_WEBHOOK_URL);
   if (!oncallConfigured) {
     try {
-      const { getDb } = require('./db/database');
+      const { getDb, isOperationalEngineerRole } = require('./db/database');
       const db = getDb();
-      oncallConfigured = db.listUsers().some((u) => u.active && u.role === 'DUTY_ENGINEER' && u.oncall_webhook_url);
+      oncallConfigured = db.listUsers().some((u) => u.active && isOperationalEngineerRole(u.role) && u.oncall_webhook_url);
     } catch (_) {}
   }
   if (!oncallConfigured) console.warn('Grafana Cloud OnCall phone alerts are not configured.');

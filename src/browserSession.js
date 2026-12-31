@@ -108,8 +108,9 @@ let _contextSessionDir = null;
 let _activeUsername = null;
 let _portalPage = null;
 let _outlookPage = null;
-const _monitorPages = new Map();
+let _monitorPages = new Map();
 let _otpPage = null;
+let _teamsPage = null;
 let _portalBrowser = null;
 
 function setActiveSessionUser(username) {
@@ -267,6 +268,7 @@ async function getBrowserContext(headless = HEADLESS, usernameOverride = null) {
     _portalPage = null;
     _outlookPage = null;
     _otpPage = null;
+    _teamsPage = null;
     _monitorPages.clear();
   });
 
@@ -331,6 +333,22 @@ async function getOtpOutlookPage() {
     _otpPage = null;
   });
   return _otpPage;
+}
+
+/**
+ * Returns a single persistent Microsoft Teams page so WebSocket/IndexedDB sends
+ * are never aborted by closing the tab right after clicking Send.
+ */
+async function getTeamsPage() {
+  if (_teamsPage && !_teamsPage.isClosed()) {
+    return _teamsPage;
+  }
+  const ctx = await getBrowserContext();
+  _teamsPage = await ctx.newPage();
+  _teamsPage.on('close', () => {
+    _teamsPage = null;
+  });
+  return _teamsPage;
 }
 
 async function getPortalBrowser() {
@@ -423,6 +441,10 @@ async function closeBrowser() {
     await _otpPage.close().catch(() => {});
   }
   _otpPage = null;
+  if (_teamsPage && !_teamsPage.isClosed()) {
+    await _teamsPage.close().catch(() => {});
+  }
+  _teamsPage = null;
 
   if (_portalBrowser) {
     await _portalBrowser.close().catch(() => {});
@@ -451,6 +473,7 @@ module.exports = {
   getOutlookPage,
   getOutlookMonitorPage,
   getOtpOutlookPage,
+  getTeamsPage,
   getPortalPage,
   createIsolatedPortalContext,
   newPage,

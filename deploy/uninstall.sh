@@ -14,6 +14,8 @@ NGINX_CONF="/etc/nginx/conf.d/${APP_NAME}.conf"
 NGINX_BAK="/etc/nginx/nginx.conf.watchdesk.bak"
 STATE_FILE="${INSTALL_DIR}/.install-state"
 KEEP_DATA="false"
+PURGE_BACKUPS="false"
+IN_UNIT="false"
 
 [[ "${EUID}" -eq 0 ]] || { echo "Run as root: sudo ./uninstall.sh" >&2; exit 1; }
 
@@ -21,17 +23,28 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --keep-data) KEEP_DATA="true"; shift ;;
     --purge) KEEP_DATA="false"; shift ;;
+    --purge-backups) PURGE_BACKUPS="true"; shift ;;
+    --in-unit) IN_UNIT="true"; shift ;;
     -h|--help)
       cat <<EOF
 Usage: sudo ./uninstall.sh [options]
-  (default)     Completely remove Watch Desk files, systemd service, Nginx config, TLS cert, firewall/SELinux rules, and watchdesk user
-  --keep-data   Uninstall services & code while keeping /opt/watch-desk/{data,browser-sessions,Logs,.env}
+  (default)        Completely remove Watch Desk files, systemd service, Nginx config, TLS cert, firewall/SELinux rules, and watchdesk user
+  --keep-data      Uninstall services & code while keeping /opt/watch-desk/{data,browser-sessions,Logs,.env}
+  --purge-backups  Also remove /opt/watch-desk-backup snapshots
 EOF
       exit 0
       ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
+
+if [[ "${PURGE_BACKUPS}" == "true" && "${IN_UNIT}" != "true" ]] && command -v systemd-run >/dev/null 2>&1 && systemctl is-active --quiet systemd-journald >/dev/null 2>&1; then
+  EXTRA_ARGS=(--purge-backups --in-unit)
+  [[ "${KEEP_DATA}" == "true" ]] && EXTRA_ARGS+=(--keep-data)
+  systemd-run --quiet --no-block --unit="watch-desk-uninstall-$(date +%s)" /bin/bash "${BASH_SOURCE[0]}" "${EXTRA_ARGS[@]}" && exit 0
+fi
+trap '' HUP TERM
+[[ "${IN_UNIT}" == "true" ]] && sleep 1
 
 INSTALL_DOMAIN=""
 NGINX_WAS_ENABLED=""
@@ -115,8 +128,8 @@ if [[ "${SET_SEBOOL_HTTPD}" == "true" ]] && command -v setsebool >/dev/null 2>&1
   setsebool -P httpd_can_network_connect 0 >/dev/null 2>&1 || true
 fi
 
-# 5. Remove installed files, logs, and system user
-rm -f "/tmp/${APP_NAME}-install.log"
+# 5. Remove installed files, logs, sudoers rule, and system user
+rm -f "/tmp/${APP_NAME}-install.log" "/etc/sudoers.d/${APP_NAME}-uninstall"
 if [[ "${KEEP_DATA}" == "true" ]]; then
   for item in VERSION COMMIT index.js package.json package-lock.json .env.example README.md CHANGELOG.md \
               install.sh uninstall.sh patch.sh watch-desk.service nginx-watch-desk.conf.template \
@@ -127,6 +140,9 @@ if [[ "${KEEP_DATA}" == "true" ]]; then
   echo "Uninstalled ${APP_NAME} services and code. Data, sessions, Logs, and .env kept in ${INSTALL_DIR}."
 else
   rm -rf "${INSTALL_DIR}"
+  if [[ "${PURGE_BACKUPS}" == "true" ]]; then
+    rm -rf "/opt/${APP_NAME}-backup"
+  fi
   if id -u "${SERVICE_USER}" >/dev/null 2>&1; then
     userdel "${SERVICE_USER}" >/dev/null 2>&1 || true
   fi

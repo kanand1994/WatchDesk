@@ -344,10 +344,14 @@ function parseRelativeTime(timeStr, fullText = '') {
 function parseEmailIncidentCreatedAtMs(raw) {
   const s = String(raw || '').trim();
   if (!s) return null;
-  const normalized = s.replace(/\s+/g, ' ');
+  const normalized = s
+    .replace(/\s+/g, ' ')
+    .replace(/\(India Standard Time\)/gi, '')
+    .replace(/\bIST\b/gi, 'GMT+0530')
+    .trim();
   const parsed = Date.parse(normalized);
   if (Number.isFinite(parsed)) return parsed;
-  // Fallback for "GMT+0000" or "UTC" variants without weekday
+  // Fallback for "GMT +0000" or "UTC" variants without weekday
   const cleaned = normalized.replace(/GMT\s*([+-]\d{4})/i, 'GMT$1');
   const retry = Date.parse(cleaned);
   return Number.isFinite(retry) ? retry : null;

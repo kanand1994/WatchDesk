@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const logger = require('./logger');
+const { isOperationalEngineerRole } = require('./db/database');
 
 const DEFAULT_LOGS_DIR = path.join(__dirname, '..', 'Logs');
 const RETENTION_DAYS = 30;
@@ -110,7 +111,7 @@ class ShiftLogStore {
   }
 
   ensureEngineerFolder(user) {
-    if (!user || (user.role && user.role !== 'DUTY_ENGINEER')) return null;
+    if (!user || (user.role && !isOperationalEngineerRole(user.role))) return null;
     const root = this.ensureBaseDir();
     const folderPath = path.join(root, getEngineerFolderName(user));
     if (!fs.existsSync(folderPath)) {
@@ -121,7 +122,7 @@ class ShiftLogStore {
 
   ensureAllEngineerFolders(users = []) {
     for (const u of users) {
-      if (u && u.active && u.role === 'DUTY_ENGINEER') {
+      if (u && u.active && isOperationalEngineerRole(u.role)) {
         this.ensureEngineerFolder(u);
       }
     }
@@ -174,6 +175,71 @@ class ShiftLogStore {
       executionId,
       dutyEngineer,
       folderPath,
+      filePath,
+      startedAt,
+      plannedEndAt: plannedEnd,
+    };
+    this._ensureSubscribed();
+    this.pruneOldLogs(RETENTION_DAYS);
+    return filePath;
+  }
+
+  pauseShiftLogForPatch(pausedAt = Date.now(), targetVersion = '') {
+    if (!this.activeShift) return null;
+    const current = this.activeShift;
+    this.activeShift = null;
+    const versionNote = targetVersion ? ` (${targetVersion})` : '';
+    const block = [
+      '',
+      '------------------------------------------------------------------------',
+      `[PATCH] Watch Desk stopping for in-place update${versionNote} at ${formatIstReadable(pausedAt)}`,
+      '[PATCH] Shift monitoring will resume automatically after restart.',
+      '------------------------------------------------------------------------',
+      '',
+    ].join('\n');
+    try {
+      if (fs.existsSync(current.filePath)) {
+        fs.appendFileSync(current.filePath, block, 'utf8');
+      }
+    } catch (_) {}
+    return current.filePath;
+  }
+
+  resumeShiftLog({ filePath, dutyEngineer, startedAt = Date.now(), plannedEndAt, executionId = null, selectedClients = [], monitoredEmails = [], portalEmails = [], patchVersion = '' }) {
+    if (!dutyEngineer) return null;
+    if (!filePath || !fs.existsSync(filePath)) {
+      return this.openShiftLog({
+        dutyEngineer,
+        startedAt,
+        plannedEndAt,
+        executionId,
+        selectedClients,
+        monitoredEmails,
+        portalEmails,
+      });
+    }
+
+    const plannedEnd = plannedEndAt || (startedAt + 8 * 3600000);
+    const versionNote = patchVersion ? ` to ${patchVersion}` : '';
+    const clientsLabel = Array.isArray(selectedClients) && selectedClients.length
+      ? selectedClients.map((c) => (typeof c === 'string' ? c : c.name || c.id)).join(', ')
+      : 'None';
+    const block = [
+      '',
+      '------------------------------------------------------------------------',
+      `[PATCH] Watch Desk updated${versionNote} — Shift auto-resumed at ${formatIstReadable(Date.now())}`,
+      `Duty Engineer    : ${dutyEngineer.name} (@${dutyEngineer.username})`,
+      `Execution ID     : ${executionId ?? 'N/A'}`,
+      `Clients          : ${clientsLabel}`,
+      '------------------------------------------------------------------------',
+      '',
+    ].join('\n');
+
+    fs.appendFileSync(filePath, block, 'utf8');
+    this.activeShift = {
+      executionId,
+      dutyEngineer,
+      folderPath: path.dirname(filePath),
       filePath,
       startedAt,
       plannedEndAt: plannedEnd,

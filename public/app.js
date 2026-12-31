@@ -17,7 +17,19 @@ let isRosterEditMode = false;
 let currentRosterData = null;
 let activeEditingSlot = null;
 let cachedActiveEngineers = [];
+let cachedBackupEngineers = [];
 const cachedUsersById = new Map();
+let aiRosterPreview = null;
+let aiPreviewActiveWeek = 'current';
+let activeEditingUserId = null;
+
+function isOperationalEngineerRole(role) {
+  return role === 'DUTY_ENGINEER' || role === 'BACKUP_ENGINEER';
+}
+
+function isBackupCapableUser(u) {
+  return Boolean(u && u.active && (u.role === 'BACKUP_ENGINEER' || (u.role === 'DUTY_ENGINEER' && u.is_backup)));
+}
 const framesByTarget = new Map();
 let shiftTargetPicker = null;
 let handoverTargetPicker = null;
@@ -25,7 +37,7 @@ let adminAutoRefreshTimer = null;
 let adminAutoRefreshInFlight = false;
 let adminNextRefreshAt = 0;
 let adminLastUpdatedAt = null;
-let currentVersionLabel = 'v2.0';
+let currentVersionLabel = 'v2.4';
 const ADMIN_REFRESH_INTERVAL_MS = 5000;
 
 function updateAppVersionInfo(versionInfo) {
@@ -56,7 +68,7 @@ function syncBuzzerVolumeUi(vol) {
   const gainVal = v / 100;
   if (alarmAudio) alarmAudio.volume = gainVal;
   if (alarmGainNode && audioCtx) {
-    try { alarmGainNode.gain.setValueAtTime(gainVal, audioCtx.currentTime); } catch (_) {}
+    try { alarmGainNode.gain.setValueAtTime(gainVal, audioCtx.currentTime); } catch (_) { }
   }
   const slider = document.getElementById('engineerVolumeSlider');
   const readout = document.getElementById('engineerVolumeReadout');
@@ -88,15 +100,28 @@ setInterval(updateClock, 1000);
 updateClock();
 
 // ── API Fetch Helper ─────────────────────────────────────────────────────────
-async function apiRequest(endpoint, method = 'GET', body = null) {
+async function apiRequest(endpoint, method = 'GET', body = null, { timeoutMs = 0 } = {}) {
   const headers = { 'Content-Type': 'application/json' };
   if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
 
-  const res = await fetch(endpoint, {
-    method,
-    headers,
-    body: body ? JSON.stringify(body) : null,
-  });
+  const controller = timeoutMs > 0 ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  let res;
+  try {
+    res = await fetch(endpoint, {
+      method,
+      headers,
+      body: body ? JSON.stringify(body) : null,
+      signal: controller ? controller.signal : undefined,
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error('Request timed out waiting for server response. Please try again.');
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 
   const data = await res.json().catch(() => ({}));
   const isCredentialEndpoint =
@@ -222,6 +247,7 @@ function onAuthenticated() {
       eventSource.close();
       eventSource = null;
     }
+    loadSystemSettings();
     switchTab('adminDashboardTab');
     startAdminAutoRefresh();
   } else {
@@ -239,11 +265,13 @@ function onAuthenticated() {
 
   loadUsersForSelects();
   loadWeeklyShifts();
+  loadTickets({ silent: true });
+  startTicketNotificationPolling();
 }
 
 function updateReadinessUI() {
   const banner = document.getElementById('engineerReadinessBanner');
-  if (!currentUser || currentUser.role !== 'DUTY_ENGINEER') {
+  if (!currentUser || !isOperationalEngineerRole(currentUser.role)) {
     banner?.classList.add('hidden');
     return;
   }
@@ -310,7 +338,7 @@ function updateReadinessUI() {
 }
 
 function updateOncallHeaderButton() {
-  if (!currentUser || currentUser.role !== 'DUTY_ENGINEER') return;
+  if (!currentUser || !isOperationalEngineerRole(currentUser.role)) return;
   const armed = Boolean(currentUser.oncallConfigured || currentUser.oncallWebhookUrl);
   const badge = document.getElementById('engSettingOncallBadge');
   if (badge) {
@@ -321,6 +349,7 @@ function updateOncallHeaderButton() {
 
 function handleLogout() {
   stopAdminAutoRefresh();
+  stopTicketNotificationPolling();
   stopMicrosoftConnectPolling(true);
   localStorage.removeItem('incident_auth_token');
   authToken = null;
@@ -338,6 +367,9 @@ function handleLogout() {
   lastAcknowledgedAlarmSequence = 0;
   currentPlayingAlarmType = null;
   cachedActiveEngineers = [];
+  cachedBackupEngineers = [];
+  aiRosterPreview = null;
+  activeEditingUserId = null;
   cachedUsersById.clear();
   framesByTarget.clear();
   if (eventSource) {
@@ -721,7 +753,7 @@ function ensureAudioGraph() {
           startBufferLoopPlayback();
         }
       })
-      .catch(() => {})
+      .catch(() => { })
       .finally(() => { alarmBufferLoading = false; });
   }
   return true;
@@ -735,7 +767,7 @@ function playSilentUnlockPulse() {
     src.buffer = buf;
     src.connect(audioCtx.destination);
     src.start(0);
-  } catch (_) {}
+  } catch (_) { }
 }
 
 function playOscillatorTone(vol, durationMs = 600) {
@@ -769,8 +801,8 @@ function stopFallbackSiren() {
     activeAudioWatchdog = null;
   }
   if (alarmBufferSource) {
-    try { alarmBufferSource.stop(); } catch (_) {}
-    try { alarmBufferSource.disconnect(); } catch (_) {}
+    try { alarmBufferSource.stop(); } catch (_) { }
+    try { alarmBufferSource.disconnect(); } catch (_) { }
     alarmBufferSource = null;
   }
 }
@@ -781,7 +813,7 @@ function startBufferLoopPlayback() {
   stopFallbackSiren();
   if (alarmAudio) {
     alarmAudio.pause();
-    try { alarmAudio.currentTime = 0; } catch (_) {}
+    try { alarmAudio.currentTime = 0; } catch (_) { }
   }
   const src = audioCtx.createBufferSource();
   src.buffer = decodedAlarmBuffer;
@@ -835,7 +867,7 @@ function startGentleLoop(alarmType, freqs, toneOpts, intervalMs) {
   stopFallbackSiren();
   if (alarmAudio) {
     alarmAudio.pause();
-    try { alarmAudio.currentTime = 0; } catch (_) {}
+    try { alarmAudio.currentTime = 0; } catch (_) { }
   }
   const running = playToneSequence(freqs, toneOpts, getMyAlarmVolume());
   const unlockBtn = document.getElementById('alarmAudioUnlockBtn');
@@ -910,7 +942,7 @@ function primeAudioFromGesture({ preview = false } = {}) {
   }
 
   if (audioCtx) {
-    const resumePromise = audioCtx.state !== 'running' ? audioCtx.resume().catch(() => {}) : Promise.resolve();
+    const resumePromise = audioCtx.state !== 'running' ? audioCtx.resume().catch(() => { }) : Promise.resolve();
     playSilentUnlockPulse();
     resumePromise.then(() => {
       if (audioCtx && audioCtx.state === 'running') {
@@ -926,7 +958,7 @@ function primeAudioFromGesture({ preview = false } = {}) {
     if (alarmAudio) {
       alarmAudio.muted = false;
       alarmAudio.volume = vol / 100;
-      try { alarmAudio.currentTime = 0; } catch (_) {}
+      try { alarmAudio.currentTime = 0; } catch (_) { }
       const p = alarmAudio.play();
       if (p && typeof p.then === 'function') {
         p.then(() => {
@@ -937,7 +969,7 @@ function primeAudioFromGesture({ preview = false } = {}) {
             audioPreviewTimer = null;
             if (!isAudioPlaying && myGen === primeGeneration) {
               alarmAudio.pause();
-              try { alarmAudio.currentTime = 0; } catch (_) {}
+              try { alarmAudio.currentTime = 0; } catch (_) { }
             }
           }, 1200);
         }).catch(() => {
@@ -970,7 +1002,7 @@ function primeAudioFromGesture({ preview = false } = {}) {
         setAudioButtonUI(true, vol);
         if (!isAudioPlaying && myGen === primeGeneration) {
           alarmAudio.pause();
-          try { alarmAudio.currentTime = 0; } catch (_) {}
+          try { alarmAudio.currentTime = 0; } catch (_) { }
         }
         alarmAudio.muted = false;
       }).catch(() => {
@@ -982,7 +1014,7 @@ function primeAudioFromGesture({ preview = false } = {}) {
 
 ['pointerdown', 'keydown'].forEach((evtName) => {
   document.addEventListener(evtName, () => {
-    if (currentUser && currentUser.role !== 'DUTY_ENGINEER') return;
+    if (currentUser && !isOperationalEngineerRole(currentUser.role)) return;
     if (!isAudioUnlocked || !audioCtx || audioCtx.state !== 'running') {
       primeAudioFromGesture({ preview: false });
     }
@@ -991,12 +1023,12 @@ function primeAudioFromGesture({ preview = false } = {}) {
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
-  if (currentUser?.role !== 'DUTY_ENGINEER') return;
+  if (!isOperationalEngineerRole(currentUser?.role)) return;
   if (isAudioPlaying && audioCtx && audioCtx.state !== 'running') {
     audioCtx.resume().then(() => {
       if (!isAudioPlaying || audioCtx?.state !== 'running') return;
       resumeActiveAlarmAudio();
-    }).catch(() => {});
+    }).catch(() => { });
   }
 });
 
@@ -1035,7 +1067,7 @@ function isAssignedDutyEngineer() {
 }
 
 function isAlarmTargetEngineer() {
-  if (!currentUser || currentUser.role !== 'DUTY_ENGINEER' || !latestStatus) return false;
+  if (!currentUser || !isOperationalEngineerRole(currentUser.role) || !latestStatus) return false;
   if (latestStatus.activeEngineer?.id) {
     return currentUser.id === latestStatus.activeEngineer.id;
   }
@@ -1055,7 +1087,7 @@ function playBuzzer(alarmType = 'incident') {
     if (currentPlayingAlarmType === targetType) {
       if (alarmAudio) alarmAudio.volume = vol / 100;
       if (alarmGainNode && audioCtx) {
-        try { alarmGainNode.gain.setValueAtTime(vol / 100, audioCtx.currentTime); } catch (_) {}
+        try { alarmGainNode.gain.setValueAtTime(vol / 100, audioCtx.currentTime); } catch (_) { }
       }
       return;
     }
@@ -1068,7 +1100,7 @@ function playBuzzer(alarmType = 'incident') {
     audioCtx.resume().then(() => {
       if (!isAudioPlaying || audioCtx?.state !== 'running') return;
       resumeActiveAlarmAudio();
-    }).catch(() => {});
+    }).catch(() => { });
   }
 
   if (targetType === 'resolved') {
@@ -1133,7 +1165,7 @@ function stopBuzzer() {
   stopFallbackSiren();
   if (alarmAudio) {
     alarmAudio.pause();
-    try { alarmAudio.currentTime = 0; } catch (_) {}
+    try { alarmAudio.currentTime = 0; } catch (_) { }
   }
   document.getElementById('alarmAudioUnlockBtn')?.classList.add('hidden');
   isAudioPlaying = false;
@@ -1209,7 +1241,7 @@ window.addEventListener('offline', () => {
 });
 
 window.addEventListener('online', () => {
-  if (authToken && currentUser?.role === 'DUTY_ENGINEER' && (!eventSource || eventSource.readyState === EventSource.CLOSED)) {
+  if (authToken && isOperationalEngineerRole(currentUser?.role) && (!eventSource || eventSource.readyState === EventSource.CLOSED)) {
     initEventStream();
   }
 });
@@ -1283,6 +1315,20 @@ function initEventStream() {
       shiftTargetPicker?.setSettings(updated);
       handoverTargetPicker?.setSettings(updated);
     } catch (_) { }
+  });
+
+  eventSource.addEventListener('tickets_updated', () => {
+    loadTickets({ silent: true });
+  });
+
+  eventSource.addEventListener('ticket_assigned', () => {
+    loadTickets({ silent: true });
+  });
+
+  eventSource.addEventListener('sop_updated', () => {
+    if (document.getElementById('sopTab')?.classList.contains('active')) {
+      loadSopDocument();
+    }
   });
 
   eventSource.addEventListener('handover_window_opened', (e) => {
@@ -1956,13 +2002,25 @@ function applyStatus(status) {
   }
 }
 
+function getIncidentReportCreatedMs(r) {
+  if (r && Number.isFinite(Number(r.incidentCreatedAtMs))) return Number(r.incidentCreatedAtMs);
+  const parsed = r?.checkedAt ? Date.parse(r.checkedAt) : NaN;
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
 function renderIncidentCallReports(reports = []) {
   const section = document.getElementById('incidentCallAnalysisSection');
   const tbody = document.getElementById('incidentCallReportsBody');
   const countEl = document.getElementById('incidentCallReportCount');
   if (!section || !tbody) return;
 
-  if (!Array.isArray(reports) || reports.length === 0) {
+  const cutoffMs = Date.now() - 24 * 3600000;
+  const visibleReports = (Array.isArray(reports) ? reports : []).filter((r) => {
+    const ts = getIncidentReportCreatedMs(r);
+    return ts >= cutoffMs;
+  });
+
+  if (visibleReports.length === 0) {
     section.classList.add('hidden');
     tbody.innerHTML = '';
     if (countEl) countEl.textContent = '0 Reports';
@@ -1970,13 +2028,23 @@ function renderIncidentCallReports(reports = []) {
   }
 
   section.classList.remove('hidden');
-  if (countEl) countEl.textContent = `${reports.length} Report${reports.length === 1 ? '' : 's'}`;
+  if (countEl) countEl.textContent = `${visibleReports.length} Report${visibleReports.length === 1 ? '' : 's'}`;
   tbody.innerHTML = '';
 
-  for (const r of reports) {
+  for (const r of visibleReports) {
     const tr = document.createElement('tr');
-    const timeStr = r.checkedAt
-      ? new Date(r.checkedAt).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true })
+    const createdMs = getIncidentReportCreatedMs(r);
+    const timeStr = createdMs
+      ? new Date(createdMs).toLocaleString('en-IN', {
+          timeZone: 'Asia/Kolkata',
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: true,
+        })
       : '—';
     const extLabel = r.extension ? escapeHtml(r.extension) : '<span style="color:var(--text-tertiary);">Blank (None)</span>';
 
@@ -2002,6 +2070,12 @@ function renderIncidentCallReports(reports = []) {
     tbody.appendChild(tr);
   }
 }
+
+setInterval(() => {
+  if (latestStatus && Array.isArray(latestStatus.incidentCallReports) && latestStatus.incidentCallReports.length > 0) {
+    renderIncidentCallReports(latestStatus.incidentCallReports);
+  }
+}, 60 * 1000);
 
 // ── Handover Notification Helpers ────────────────────────────────────────────
 function formatShiftDuration(hours) {
@@ -2146,7 +2220,7 @@ async function openHandoverModal() {
     const data = await apiRequest('/api/users');
     const nextRosterId = latestStatus?.nextRosterEngineerId || null;
     const eligible = data.users.filter((u) => {
-      if (!u.active || u.role !== 'DUTY_ENGINEER') return false;
+      if (!u.active || !isOperationalEngineerRole(u.role)) return false;
       if (activeEng && u.id === activeEng.id) return false;
       return nextRosterId ? u.id === nextRosterId : false;
     });
@@ -2359,6 +2433,8 @@ const SETTINGS_VIEW_MAP = {
   users: { id: 'settingsViewUsers', label: 'User Management' },
   shiftDefaults: { id: 'settingsViewShiftDefaults', label: 'Shift Defaults' },
   emailConfig: { id: 'settingsViewEmailConfig', label: 'Email Configuration' },
+  aiConfig: { id: 'settingsViewAiConfig', label: 'AI Roster Configuration' },
+  zohoConfig: { id: 'settingsViewZoho', label: 'Zoho Tickets Configuration' },
   audits: { id: 'settingsViewAudits', label: 'Audit Trail' },
   engMicrosoft: { id: 'settingsViewEngMicrosoft', label: 'Microsoft Account' },
   engOncall: { id: 'settingsViewEngOncall', label: 'OnCall Phone Setup' },
@@ -2393,7 +2469,7 @@ function openSettingsSubpage(viewName = 'main') {
   if (crumbCurrent) crumbCurrent.textContent = entry.label;
   document.getElementById(entry.id)?.classList.remove('hidden');
 
-  if (viewName === 'clients' || viewName === 'shiftDefaults' || viewName === 'emailConfig') {
+  if (viewName === 'clients' || viewName === 'shiftDefaults' || viewName === 'emailConfig' || viewName === 'aiConfig' || viewName === 'zohoConfig') {
     loadSystemSettings();
   } else if (viewName === 'users') {
     loadUsersTable();
@@ -2487,13 +2563,14 @@ async function loadAdminDashboard() {
     if (statusRes?.status) applyStatus(statusRes.status);
 
     if (usersRes?.users) {
-      const engineers = usersRes.users.filter((u) => u.role === 'DUTY_ENGINEER' && u.active);
-      const ready2fa = engineers.filter((u) => u.totp_enabled).length;
-      const readyOncall = engineers.filter((u) => u.oncall_configured).length;
+      const dutyEngineers = usersRes.users.filter((u) => u.role === 'DUTY_ENGINEER' && u.active);
+      const backupCapable = usersRes.users.filter((u) => isBackupCapableUser(u));
+      const ready2fa = dutyEngineers.filter((u) => u.totp_enabled).length;
+      const readyOncall = dutyEngineers.filter((u) => u.oncall_configured).length;
       const countEl = document.getElementById('adminDashEngCount');
       const subEl = document.getElementById('adminDashEngSub');
-      if (countEl) countEl.textContent = String(engineers.length);
-      if (subEl) subEl.textContent = `${ready2fa} 2FA ready · ${readyOncall} OnCall set`;
+      if (countEl) countEl.textContent = String(dutyEngineers.length);
+      if (subEl) subEl.textContent = `${ready2fa} 2FA ready · ${readyOncall} OnCall set · ${backupCapable.length} Backup`;
     }
 
     if (settingsRes?.settings?.clients) {
@@ -2578,6 +2655,8 @@ function switchTab(tabId) {
 
   if (tabId === 'adminDashboardTab') loadAdminDashboard();
   if (tabId === 'scheduleTab') loadWeeklyShifts();
+  if (tabId === 'ticketsTab') loadTickets();
+  if (tabId === 'sopTab') loadSopDocument();
   if (tabId === 'settingsTab') openSettingsSubpage('main');
 }
 
@@ -2600,7 +2679,7 @@ async function loadUsersForSelects() {
     const nextRosterId = latestStatus?.nextRosterEngineerId || null;
 
     const eligible = data.users.filter((u) => {
-      if (!u.active || u.role !== 'DUTY_ENGINEER' || u.id === activeId) return false;
+      if (!u.active || !isOperationalEngineerRole(u.role) || u.id === activeId) return false;
       return nextRosterId ? u.id === nextRosterId : false;
     });
     for (const [sel, placeholder] of [
@@ -2620,6 +2699,20 @@ async function loadUsersForSelects() {
         });
         sel.value = eligible[0].id;
       }
+    }
+    const ticketEngSel = document.getElementById('ticketEngineerFilter');
+    if (ticketEngSel && currentUser?.role === 'ADMIN') {
+      const prevVal = ticketEngSel.value;
+      ticketEngSel.innerHTML = '<option value="">All Duty Engineers</option>';
+      (data.users || [])
+        .filter((u) => u.active && isOperationalEngineerRole(u.role))
+        .forEach((u) => {
+          const opt = document.createElement('option');
+          opt.value = String(u.id);
+          opt.textContent = `${u.name} (${u.email})`;
+          ticketEngSel.appendChild(opt);
+        });
+      if (prevVal) ticketEngSel.value = prevVal;
     }
     if (latestStatus) applyStatus(latestStatus);
   } catch (_) { }
@@ -2645,12 +2738,16 @@ async function loadUsersTable() {
     tbody.innerHTML = '';
     data.users.forEach((u, index) => {
       cachedUsersById.set(u.id, u);
-      const isEngineer = u.role === 'DUTY_ENGINEER';
+      const isEngineer = isOperationalEngineerRole(u.role);
       const oncallBadge = !isEngineer
         ? '<span style="color:var(--text-tertiary);font-size:0.78rem;">N/A</span>'
         : u.oncall_configured
           ? '<span class="badge badge-ok"><span class="status-dot green"></span>Configured</span>'
           : `<span class="badge ${u.active ? 'badge-warning' : 'badge-idle'}"><span class="status-dot ${u.active ? 'amber' : 'gray'}"></span>Not Set</span>`;
+      const roleClass = u.role === 'ADMIN' ? 'badge-role' : (u.role === 'BACKUP_ENGINEER' ? 'badge-warning' : 'badge-ok');
+      const backupPill = u.role === 'DUTY_ENGINEER' && u.is_backup
+        ? '<span class="roster-backup-pill" title="Also assigned as Backup Engineer">+ Backup</span>'
+        : '';
       const tr = document.createElement('tr');
       tr.innerHTML = `
         <td style="font-family:var(--font-mono);font-size:0.78rem;color:var(--text-tertiary);">${index + 1}</td>
@@ -2660,7 +2757,7 @@ async function loadUsersTable() {
         </td>
         <td>${escapeHtml(u.name)}</td>
         <td style="color:var(--text-secondary);">${escapeHtml(u.email)}</td>
-        <td><span class="badge ${u.role === 'ADMIN' ? 'badge-role' : 'badge-ok'}">${escapeHtml(u.role)}</span></td>
+        <td><span class="badge ${roleClass}">${escapeHtml(u.role)}</span>${backupPill}</td>
         <td>
           <span class="badge ${u.totp_enabled ? 'badge-ok' : 'badge-idle'}">
             <span class="status-dot ${u.totp_enabled ? 'green' : 'gray'}"></span>
@@ -2676,6 +2773,9 @@ async function loadUsersTable() {
         </td>
         <td>
           <div style="display:flex;gap:0.35rem;align-items:center;flex-wrap:wrap;">
+            <button type="button" class="btn btn-xs btn-outline" data-user-action="edit" data-user-id="${u.id}" title="Edit role or backup assignment">
+              Edit
+            </button>
             <button type="button" class="btn btn-xs btn-outline" data-user-action="reset-pwd" data-user-id="${u.id}" title="Reset temporary password">
               Reset Pwd
             </button>
@@ -2709,7 +2809,9 @@ document.getElementById('usersTableBody')?.addEventListener('click', (e) => {
   const u = cachedUsersById.get(userId);
   if (!u) return;
   const action = btn.getAttribute('data-user-action');
-  if (action === 'reset-pwd') {
+  if (action === 'edit') {
+    window.openEditUserModal(u);
+  } else if (action === 'reset-pwd') {
     window.adminResetPassword(u.id, u.username);
   } else if (action === 'reset-2fa') {
     window.adminReset2fa(u.id, u.username);
@@ -2787,8 +2889,80 @@ window.toggleUserStatus = async function (userId, newStatus) {
   }
 };
 
+function syncBackupCheckboxVisibility(roleVal, groupId, checkboxId) {
+  const group = document.getElementById(groupId);
+  const cb = document.getElementById(checkboxId);
+  const isDuty = roleVal === 'DUTY_ENGINEER';
+  if (group) group.classList.toggle('hidden', !isDuty);
+  if (cb && !isDuty) cb.checked = roleVal === 'BACKUP_ENGINEER';
+}
+
+document.getElementById('newRole')?.addEventListener('change', (e) => {
+  syncBackupCheckboxVisibility(e.target.value, 'newIsBackupGroup', 'newIsBackup');
+});
+
+document.getElementById('editUserRole')?.addEventListener('change', (e) => {
+  syncBackupCheckboxVisibility(e.target.value, 'editUserIsBackupGroup', 'editUserIsBackup');
+});
+
+window.openEditUserModal = function (u) {
+  if (!u) return;
+  activeEditingUserId = u.id;
+  document.getElementById('editUserUsername').value = u.username || '';
+  document.getElementById('editUserName').value = u.name || '';
+  document.getElementById('editUserEmail').value = u.email || '';
+  const roleSel = document.getElementById('editUserRole');
+  roleSel.value = u.role || 'DUTY_ENGINEER';
+  roleSel.disabled = Boolean(currentUser && u.id === currentUser.id);
+  const cb = document.getElementById('editUserIsBackup');
+  if (cb) cb.checked = Boolean(u.is_backup);
+  syncBackupCheckboxVisibility(roleSel.value, 'editUserIsBackupGroup', 'editUserIsBackup');
+  document.getElementById('editUserError')?.classList.add('hidden');
+  document.getElementById('editUserModal')?.classList.remove('hidden');
+};
+
+document.getElementById('editUserForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!activeEditingUserId) return;
+  const errEl = document.getElementById('editUserError');
+  const saveBtn = document.getElementById('saveEditUserBtn');
+  errEl?.classList.add('hidden');
+
+  const name = document.getElementById('editUserName').value.trim();
+  const email = document.getElementById('editUserEmail').value.trim();
+  const role = document.getElementById('editUserRole').value;
+  const isBackup = role === 'DUTY_ENGINEER'
+    ? Boolean(document.getElementById('editUserIsBackup')?.checked)
+    : (role === 'BACKUP_ENGINEER');
+
+  try {
+    if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Saving...'; }
+    await apiRequest(`/api/users/${activeEditingUserId}`, 'PUT', { name, email, role, isBackup });
+    document.getElementById('editUserModal')?.classList.add('hidden');
+    activeEditingUserId = null;
+    cachedActiveEngineers = [];
+    cachedBackupEngineers = [];
+    await loadUsersTable();
+    loadUsersForSelects();
+    loadWeeklyShifts();
+    loadAdminDashboard();
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  } finally {
+    if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Save Changes'; }
+  }
+});
+
 // Create User Modal
 document.getElementById('createUserModalBtn')?.addEventListener('click', () => {
+  const roleSel = document.getElementById('newRole');
+  if (roleSel) roleSel.value = 'DUTY_ENGINEER';
+  const cb = document.getElementById('newIsBackup');
+  if (cb) cb.checked = false;
+  syncBackupCheckboxVisibility('DUTY_ENGINEER', 'newIsBackupGroup', 'newIsBackup');
   document.getElementById('createUserModal').classList.remove('hidden');
 });
 
@@ -2798,6 +2972,9 @@ document.getElementById('createUserForm')?.addEventListener('submit', async (e) 
   const name = document.getElementById('newName').value.trim();
   const email = document.getElementById('newEmail').value.trim();
   const role = document.getElementById('newRole').value;
+  const isBackup = role === 'DUTY_ENGINEER'
+    ? Boolean(document.getElementById('newIsBackup')?.checked)
+    : (role === 'BACKUP_ENGINEER');
   const password = document.getElementById('newPassword').value;
   const submitBtn = e.target.querySelector('button[type="submit"]');
 
@@ -2809,10 +2986,11 @@ document.getElementById('createUserForm')?.addEventListener('submit', async (e) 
 
   try {
     if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Creating & Sending Email...'; }
-    const res = await apiRequest('/api/users', 'POST', { username, name, email, role, password });
+    const res = await apiRequest('/api/users', 'POST', { username, name, email, role, isBackup, password });
     document.getElementById('createUserModal').classList.add('hidden');
     document.getElementById('createUserForm').reset();
     cachedActiveEngineers = [];
+    cachedBackupEngineers = [];
     loadUsersTable();
     loadUsersForSelects();
     alert(res.message || 'User created successfully.');
@@ -2898,7 +3076,9 @@ function showScheduleToast(msg) {
 async function loadActiveDutyEngineers(force = false) {
   if (force || !cachedActiveEngineers || cachedActiveEngineers.length === 0) {
     const uData = await apiRequest('/api/users');
-    cachedActiveEngineers = (uData.users || []).filter((u) => u.active && u.role === 'DUTY_ENGINEER');
+    const allUsers = uData.users || [];
+    cachedActiveEngineers = allUsers.filter((u) => u.active && u.role === 'DUTY_ENGINEER');
+    cachedBackupEngineers = allUsers.filter((u) => isBackupCapableUser(u));
   }
   return cachedActiveEngineers;
 }
@@ -2988,6 +3168,12 @@ function renderRosterTable(roster, flashKey = null) {
       if (slot.userName) {
         assigneeSpan.className = `roster-assignee${isSelf ? ' is-self' : ''}`;
         assigneeSpan.textContent = slot.userName;
+        if (slot.isBackupAssignment || slot.userRole === 'BACKUP_ENGINEER') {
+          const bPill = document.createElement('span');
+          bPill.className = 'roster-backup-pill';
+          bPill.textContent = 'Backup';
+          assigneeSpan.appendChild(bPill);
+        }
       } else {
         assigneeSpan.className = 'roster-assignee is-unassigned';
         assigneeSpan.textContent = '— Unassigned —';
@@ -2997,15 +3183,10 @@ function renderRosterTable(roster, flashKey = null) {
       if (slot.isOverride) {
         const note = document.createElement('span');
         note.className = 'roster-override-note';
-        if (slot.originalUserName && slot.originalUserName !== slot.userName) {
-          note.textContent = slot.userName
-            ? `Reassigned (was ${slot.originalUserName})`
-            : `Unassigned (was ${slot.originalUserName})`;
-        } else if (slot.reason) {
-          note.textContent = slot.reason;
-        } else {
-          note.textContent = 'Reassigned';
-        }
+        const baseNote = (slot.originalUserName && slot.originalUserName !== slot.userName)
+          ? (slot.userName ? `Reassigned (was ${slot.originalUserName})` : `Unassigned (was ${slot.originalUserName})`)
+          : 'Reassigned';
+        note.textContent = slot.reason ? `${baseNote} · Reason: ${slot.reason}` : baseNote;
         main.appendChild(note);
 
         const tooltipParts = [];
@@ -3041,6 +3222,72 @@ function renderRosterTable(roster, flashKey = null) {
   });
 }
 
+function populateEditShiftEngineerSelect(scope, currentSlotUserId) {
+  const engSelect = document.getElementById('editShiftEngineerSelect');
+  if (!engSelect) return;
+  engSelect.innerHTML = '<option value="">— Unassigned —</option>';
+
+  if (scope === 'template') {
+    cachedActiveEngineers.forEach((eng) => {
+      const opt = document.createElement('option');
+      opt.value = eng.id;
+      opt.textContent = `${eng.name} (@${eng.username})`;
+      if (currentSlotUserId === eng.id) opt.selected = true;
+      engSelect.appendChild(opt);
+    });
+    return;
+  }
+
+  const backupIds = new Set(cachedBackupEngineers.map((b) => b.id));
+  if (cachedBackupEngineers.length > 0) {
+    const backupGroup = document.createElement('optgroup');
+    backupGroup.label = 'Backup Engineers';
+    cachedBackupEngineers.forEach((b) => {
+      const opt = document.createElement('option');
+      opt.value = b.id;
+      opt.textContent = `${b.name} (@${b.username}) — ${b.role === 'BACKUP_ENGINEER' ? 'Backup' : 'Duty + Backup'}`;
+      if (currentSlotUserId === b.id) opt.selected = true;
+      backupGroup.appendChild(opt);
+    });
+    engSelect.appendChild(backupGroup);
+  }
+
+  const otherDuty = cachedActiveEngineers.filter((e) => !backupIds.has(e.id));
+  if (otherDuty.length > 0) {
+    const dutyGroup = document.createElement('optgroup');
+    dutyGroup.label = cachedBackupEngineers.length > 0 ? 'Other Duty Engineers' : 'Duty Engineers';
+    otherDuty.forEach((eng) => {
+      const opt = document.createElement('option');
+      opt.value = eng.id;
+      opt.textContent = `${eng.name} (@${eng.username})`;
+      if (currentSlotUserId === eng.id) opt.selected = true;
+      dutyGroup.appendChild(opt);
+    });
+    engSelect.appendChild(dutyGroup);
+  }
+}
+
+function syncEditShiftReasonState() {
+  if (!activeEditingSlot) return;
+  const scope = document.getElementById('editShiftScopeSelect')?.value || 'date';
+  const rawUserId = document.getElementById('editShiftEngineerSelect')?.value;
+  const selectedId = rawUserId ? parseInt(rawUserId, 10) : null;
+  const prevId = activeEditingSlot.slot?.userId || null;
+  const replacing = Boolean(scope === 'date' && prevId && selectedId && prevId !== selectedId);
+
+  const reasonGroup = document.getElementById('editShiftReasonGroup');
+  const reasonLabel = document.getElementById('editShiftReasonLabel');
+  const reasonInput = document.getElementById('editShiftReasonInput');
+  if (reasonGroup) reasonGroup.classList.toggle('hidden', scope !== 'date');
+  if (reasonLabel) reasonLabel.textContent = replacing ? 'Reason (Required)' : 'Reason (Optional)';
+  if (reasonInput) {
+    reasonInput.required = replacing;
+    reasonInput.placeholder = replacing
+      ? 'Required: explain why the scheduled engineer is unavailable'
+      : 'e.g. Engineer unavailable / on leave';
+  }
+}
+
 async function openEditShiftModal(day, slot, slotDef) {
   const modal = document.getElementById('editShiftModal');
   if (!modal) return;
@@ -3055,16 +3302,6 @@ async function openEditShiftModal(day, slot, slotDef) {
     ? `${slot.userName}${slot.isOverride ? ' (Reassigned)' : ''}`
     : 'Unassigned';
 
-  const engSelect = document.getElementById('editShiftEngineerSelect');
-  engSelect.innerHTML = '<option value="">— Unassigned —</option>';
-  cachedActiveEngineers.forEach((eng) => {
-    const opt = document.createElement('option');
-    opt.value = eng.id;
-    opt.textContent = `${eng.name} (@${eng.username})`;
-    if (slot.userId === eng.id) opt.selected = true;
-    engSelect.appendChild(opt);
-  });
-
   const scopeSelect = document.getElementById('editShiftScopeSelect');
   const dateOpt = document.getElementById('editShiftScopeDateOpt');
   const templateOpt = document.getElementById('editShiftScopeTemplateOpt');
@@ -3072,10 +3309,11 @@ async function openEditShiftModal(day, slot, slotDef) {
   if (templateOpt) templateOpt.textContent = `Weekly recurring template (All ${day.dayName}s)`;
   if (scopeSelect) scopeSelect.value = 'date';
 
-  const reasonGroup = document.getElementById('editShiftReasonGroup');
+  populateEditShiftEngineerSelect('date', slot.userId);
+
   const reasonInput = document.getElementById('editShiftReasonInput');
   if (reasonInput) reasonInput.value = slot.reason || '';
-  if (reasonGroup) reasonGroup.classList.remove('hidden');
+  syncEditShiftReasonState();
 
   const revertBtn = document.getElementById('revertShiftOverrideBtn');
   revertBtn?.classList.toggle('hidden', !slot.isOverride);
@@ -3085,16 +3323,18 @@ async function openEditShiftModal(day, slot, slotDef) {
 }
 
 document.getElementById('editShiftScopeSelect')?.addEventListener('change', (e) => {
-  const reasonGroup = document.getElementById('editShiftReasonGroup');
-  if (reasonGroup) {
-    reasonGroup.classList.toggle('hidden', e.target.value !== 'date');
-  }
+  const scope = e.target.value;
+  const currentVal = document.getElementById('editShiftEngineerSelect')?.value;
+  populateEditShiftEngineerSelect(scope, currentVal ? parseInt(currentVal, 10) : (activeEditingSlot?.slot?.userId || null));
+  syncEditShiftReasonState();
 });
+
+document.getElementById('editShiftEngineerSelect')?.addEventListener('change', syncEditShiftReasonState);
 
 document.getElementById('editShiftForm')?.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!activeEditingSlot) return;
-  const { day, slotDef } = activeEditingSlot;
+  const { day, slot, slotDef } = activeEditingSlot;
   const errEl = document.getElementById('editShiftError');
   const saveBtn = document.getElementById('saveEditShiftBtn');
   errEl?.classList.add('hidden');
@@ -3103,6 +3343,14 @@ document.getElementById('editShiftForm')?.addEventListener('submit', async (e) =
   const userId = rawUserId ? parseInt(rawUserId, 10) : null;
   const scope = document.getElementById('editShiftScopeSelect')?.value || 'date';
   const reason = scope === 'date' ? (document.getElementById('editShiftReasonInput')?.value.trim() || '') : '';
+
+  if (scope === 'date' && slot?.userId && userId && slot.userId !== userId && !reason) {
+    if (errEl) {
+      errEl.textContent = 'Please enter a reason when replacing a scheduled engineer.';
+      errEl.classList.remove('hidden');
+    }
+    return;
+  }
 
   try {
     if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Saving...'; }
@@ -3183,6 +3431,11 @@ async function loadWeeklyShifts() {
     const targetWeekStart = getTargetWeekStart(currentWeekOffset);
     if (isAdmin) {
       await loadActiveDutyEngineers();
+      if (!originalSettings) {
+        loadSystemSettings();
+      } else {
+        syncAiButtonAvailability(originalSettings);
+      }
     }
     const data = await apiRequest(`/api/roster?weekStart=${encodeURIComponent(targetWeekStart)}`);
     renderRosterTable(data.roster);
@@ -3324,7 +3577,7 @@ async function loadAuditsTable() {
 document.getElementById('appInfoBtn')?.addEventListener('click', () => {
   const modal = document.getElementById('appInfoModal');
   const verEl = document.getElementById('appInfoVersion');
-  if (verEl) verEl.textContent = currentVersionLabel || 'v2.0';
+  if (verEl) verEl.textContent = currentVersionLabel || 'v2.4';
   modal?.classList.remove('hidden');
 });
 
@@ -3493,6 +3746,58 @@ function populateSettingsForm(s) {
   setVal('settingGraphSenderEmail', s.graphSenderEmail || '');
   const graphHint = document.getElementById('settingGraphSecretHint');
   if (graphHint) graphHint.textContent = s.graphClientSecretConfigured ? 'Client secret saved (leave blank to keep)' : 'Not configured';
+
+  const aiKeyEl = document.getElementById('settingAiApiKey');
+  const aiKeyHint = document.getElementById('settingAiKeyHint');
+  const clearAiBtn = document.getElementById('clearAiApiKeyBtn');
+  if (aiKeyEl) aiKeyEl.value = '';
+  if (aiKeyHint) {
+    aiKeyHint.textContent = s.aiApiKeyConfigured
+      ? 'OpenRouter API key saved (leave blank to keep)'
+      : 'Not configured — add an OpenRouter API key to enable "Create with AI" on the Roster';
+  }
+  clearAiBtn?.classList.toggle('hidden', !s.aiApiKeyConfigured);
+  syncAiButtonAvailability(s);
+
+  setVal('settingZohoDomain', s.zohoDomain || 'zoho.com');
+  setVal('settingZohoOrgId', s.zohoOrgId || '');
+  setVal('settingZohoClientId', s.zohoClientId || '');
+  setVal('settingZohoClientSecret', '');
+  setVal('settingZohoRefreshToken', '');
+  setVal('settingZohoWebhookSecret', '');
+  setVal('settingZohoPollInterval', s.zohoPollIntervalMinutes || 2);
+  const zohoSecretHint = document.getElementById('settingZohoSecretHint');
+  if (zohoSecretHint) zohoSecretHint.textContent = s.zohoClientSecretConfigured ? 'Client secret saved (leave blank to keep)' : 'Not configured';
+  const zohoRefreshHint = document.getElementById('settingZohoRefreshHint');
+  if (zohoRefreshHint) zohoRefreshHint.textContent = s.zohoRefreshTokenConfigured ? 'Refresh token saved (leave blank to keep)' : 'Not configured';
+  const zohoWebhookHint = document.getElementById('settingZohoWebhookHint');
+  if (zohoWebhookHint) zohoWebhookHint.textContent = s.zohoWebhookSecretConfigured ? 'Webhook secret saved (leave blank to keep)' : 'Not configured (open if blank)';
+  const zohoWebhookDisp = document.getElementById('zohoWebhookUrlDisplay');
+  if (zohoWebhookDisp) zohoWebhookDisp.textContent = `${window.location.origin}/api/tickets/zoho-webhook`;
+  const zohoBadge = document.getElementById('adminSettingZohoBadge');
+  if (zohoBadge) {
+    const zohoReady = Boolean(s.zohoApiConfigured);
+    zohoBadge.textContent = zohoReady ? 'Configured' : 'Not Set';
+    zohoBadge.className = `badge ${zohoReady ? 'badge-ok' : 'badge-idle'}`;
+  }
+}
+
+function syncAiButtonAvailability(s) {
+  const configured = Boolean(s?.aiApiKeyConfigured);
+  const aiBadge = document.getElementById('adminSettingAiBadge');
+  if (aiBadge) {
+    aiBadge.textContent = configured ? 'Configured' : 'Not Set';
+    aiBadge.className = `badge ${configured ? 'badge-ok' : 'badge-idle'}`;
+  }
+  const createAiBtn = document.getElementById('schedCreateAiBtn');
+  if (createAiBtn) {
+    createAiBtn.disabled = !configured;
+    createAiBtn.classList.toggle('btn-primary', configured);
+    createAiBtn.classList.toggle('btn-outline', !configured);
+    createAiBtn.title = configured
+      ? 'Generate Current & Next Week roster using OpenRouter AI'
+      : 'Configure OpenRouter API key in Settings → AI Roster Configuration to enable';
+  }
 }
 
 document.getElementById('createClientBtn')?.addEventListener('click', () => {
@@ -3573,8 +3878,349 @@ document.getElementById('clientConfigForm')?.addEventListener('submit', async (e
   await saveAdminSettingsPatch(
     { clients: draftClients },
     document.getElementById('saveClientsBtn'),
-    'Save Client Monitoring',
+    'Save Client Configuration',
   );
+});
+
+document.getElementById('aiConfigForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const keyVal = document.getElementById('settingAiApiKey')?.value.trim() || '';
+  if (!keyVal) {
+    const errorAlert = document.getElementById('settingsAlertError');
+    const successAlert = document.getElementById('settingsAlertSuccess');
+    if (originalSettings?.aiApiKeyConfigured) {
+      if (errorAlert) errorAlert.classList.add('hidden');
+      if (successAlert) {
+        successAlert.textContent = 'OpenRouter API key is already saved and active.';
+        successAlert.classList.remove('hidden');
+      }
+    } else if (errorAlert) {
+      if (successAlert) successAlert.classList.add('hidden');
+      errorAlert.textContent = 'Please enter an OpenRouter API key to save.';
+      errorAlert.classList.remove('hidden');
+    }
+    return;
+  }
+  await saveAdminSettingsPatch(
+    { aiApiKey: keyVal },
+    document.getElementById('saveAiConfigBtn'),
+    'Save AI Configuration',
+  );
+});
+
+document.getElementById('clearAiApiKeyBtn')?.addEventListener('click', async () => {
+  if (!confirm('Remove the saved OpenRouter API key? This will disable "Create with AI" on the Roster until a new key is saved.')) return;
+  await saveAdminSettingsPatch(
+    { clearAiApiKey: true },
+    document.getElementById('clearAiApiKeyBtn'),
+    'Remove API Key',
+  );
+});
+
+document.getElementById('testAiConfigBtn')?.addEventListener('click', async () => {
+  const btn = document.getElementById('testAiConfigBtn');
+  const statusEl = document.getElementById('testAiConfigStatus');
+  if (statusEl) {
+    statusEl.className = 'hidden';
+    statusEl.textContent = '';
+  }
+  const payload = {
+    aiApiKey: document.getElementById('settingAiApiKey')?.value.trim() || '',
+  };
+  try {
+    if (btn) { btn.disabled = true; btn.textContent = 'Testing AI...'; }
+    const res = await apiRequest('/api/settings/test-ai', 'POST', payload);
+    if (statusEl) {
+      statusEl.className = 'alert-success';
+      statusEl.textContent = res.message || 'AI connection verified!';
+    }
+  } catch (err) {
+    if (statusEl) {
+      statusEl.className = 'alert-error';
+      statusEl.textContent = err.message;
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Test AI Connection'; }
+  }
+});
+
+// ── Create Roster with AI Modal ─────────────────────────────────────────────
+function renderAiPreviewTable(weekKey = 'current') {
+  aiPreviewActiveWeek = weekKey === 'next' ? 'next' : 'current';
+  const curBtn = document.getElementById('aiPreviewTabCurrent');
+  const nextBtn = document.getElementById('aiPreviewTabNext');
+  if (curBtn) {
+    curBtn.classList.toggle('btn-primary', aiPreviewActiveWeek === 'current');
+    curBtn.classList.toggle('btn-outline', aiPreviewActiveWeek !== 'current');
+  }
+  if (nextBtn) {
+    nextBtn.classList.toggle('btn-primary', aiPreviewActiveWeek === 'next');
+    nextBtn.classList.toggle('btn-outline', aiPreviewActiveWeek !== 'next');
+  }
+
+  const tbody = document.getElementById('aiPreviewTableBody');
+  if (!tbody || !aiRosterPreview) return;
+  const weekObj = aiPreviewActiveWeek === 'next' ? aiRosterPreview.nextWeek : aiRosterPreview.currentWeek;
+  tbody.innerHTML = '';
+
+  (weekObj?.days || []).forEach((day) => {
+    const tr = document.createElement('tr');
+    const tdPeriod = document.createElement('td');
+    tdPeriod.className = 'period-cell';
+    tdPeriod.innerHTML = `
+      <div class="period-dates">${formatMonthDayShort(day.shiftDate)} – ${formatMonthDayShort(day.nextDate)}</div>
+      <div class="period-day">(${escapeHtml(day.dayName)})</div>
+    `;
+    tr.appendChild(tdPeriod);
+
+    SHIFT_SLOTS.forEach((slotDef) => {
+      const slot = (day.slots || []).find((s) => s.startTime === slotDef.startTime);
+      const td = document.createElement('td');
+      td.className = 'roster-cell';
+      if (slot?.userName) {
+        td.innerHTML = `<span class="roster-assignee">${escapeHtml(slot.userName)}</span>`;
+      } else {
+        td.innerHTML = '<span class="roster-assignee is-unassigned">— Unassigned —</span>';
+      }
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  });
+}
+
+function renderAiPreview(preview) {
+  aiRosterPreview = preview;
+  document.getElementById('aiStepPrompt')?.classList.add('hidden');
+  document.getElementById('aiStepPreview')?.classList.remove('hidden');
+
+  const summaryEl = document.getElementById('aiPreviewSummary');
+  if (summaryEl) summaryEl.textContent = preview.summary || '2-week roster ready to review.';
+
+  const warningsEl = document.getElementById('aiPreviewWarnings');
+  if (warningsEl) {
+    if (Array.isArray(preview.warnings) && preview.warnings.length > 0) {
+      warningsEl.textContent = `Notes: ${preview.warnings.join(' | ')}`;
+      warningsEl.classList.remove('hidden');
+    } else {
+      warningsEl.classList.add('hidden');
+    }
+  }
+
+  const fairnessEl = document.getElementById('aiPreviewFairness');
+  if (fairnessEl) {
+    fairnessEl.innerHTML = '';
+    (preview.fairness || []).forEach((f) => {
+      const chip = document.createElement('div');
+      chip.className = 'ai-fairness-chip';
+      chip.innerHTML = `<strong>${escapeHtml(f.name)}</strong> <span class="tag">This Wk: ${f.currentWeekCount}</span> <span class="tag">Next Wk: ${f.nextWeekCount}</span> <span class="badge badge-ok">Total: ${f.totalCount}</span>`;
+      fairnessEl.appendChild(chip);
+    });
+  }
+
+  const curBtn = document.getElementById('aiPreviewTabCurrent');
+  const nextBtn = document.getElementById('aiPreviewTabNext');
+  if (curBtn) curBtn.textContent = `Current Week (${formatMonthDayShort(preview.currentWeekStart)})`;
+  if (nextBtn) nextBtn.textContent = `Next Week (${formatMonthDayShort(preview.nextWeekStart)})`;
+  renderAiPreviewTable('current');
+}
+
+function renderSavedAiPrompts(prompts = []) {
+  const countEl = document.getElementById('aiSavedPromptsCount');
+  const listEl = document.getElementById('aiSavedPromptsList');
+  const rows = Array.isArray(prompts) ? prompts : [];
+  if (countEl) countEl.textContent = String(rows.length);
+  if (!listEl) return;
+
+  listEl.innerHTML = '';
+  if (rows.length === 0) {
+    listEl.innerHTML = '<div class="ai-saved-prompts-empty">No stored prompts yet. Prompts you submit will appear here for easy review and reuse.</div>';
+    return;
+  }
+
+  rows.forEach((item) => {
+    const card = document.createElement('div');
+    card.className = 'ai-saved-prompt-item';
+
+    const header = document.createElement('div');
+    header.className = 'ai-saved-prompt-header';
+
+    const meta = document.createElement('span');
+    meta.className = 'ai-saved-prompt-meta';
+    const who = item.createdByName ? `${item.createdByName} · ` : '';
+    const when = item.createdAt ? new Date(item.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) : '';
+    const wk = item.weekStart ? ` · Week ${item.weekStart}` : '';
+    meta.textContent = `${who}${when}${wk}`;
+
+    const useBtn = document.createElement('button');
+    useBtn.type = 'button';
+    useBtn.className = 'btn btn-outline btn-sm';
+    useBtn.style.padding = '0.18rem 0.55rem';
+    useBtn.style.fontSize = '0.73rem';
+    useBtn.textContent = 'Load Prompt';
+    useBtn.addEventListener('click', () => {
+      const promptInput = document.getElementById('aiRosterPromptInput');
+      const ansInput = document.getElementById('aiClarificationAnswerInput');
+      const clarBox = document.getElementById('aiClarificationBox');
+      if (promptInput) promptInput.value = item.prompt || '';
+      if (ansInput) ansInput.value = item.answers || '';
+      if (item.answers && clarBox) {
+        clarBox.classList.remove('hidden');
+      }
+      promptInput?.focus();
+    });
+
+    header.appendChild(meta);
+    header.appendChild(useBtn);
+    card.appendChild(header);
+
+    const textEl = document.createElement('div');
+    textEl.className = 'ai-saved-prompt-text';
+    textEl.textContent = item.prompt || '(No prompt text)';
+    card.appendChild(textEl);
+
+    if (item.answers) {
+      const ansEl = document.createElement('div');
+      ansEl.className = 'ai-saved-prompt-answers';
+      ansEl.textContent = `Availability / Follow-up: ${item.answers}`;
+      card.appendChild(ansEl);
+    }
+
+    listEl.appendChild(card);
+  });
+}
+
+async function loadSavedAiPrompts() {
+  try {
+    const res = await apiRequest('/api/roster/ai-prompts');
+    renderSavedAiPrompts(res.prompts || []);
+  } catch (_) {
+    renderSavedAiPrompts([]);
+  }
+}
+
+document.getElementById('schedCreateAiBtn')?.addEventListener('click', async () => {
+  if (!originalSettings?.aiApiKeyConfigured) return;
+  await Promise.all([loadActiveDutyEngineers(true), loadSavedAiPrompts()]);
+
+  const poolEl = document.getElementById('aiRosterEngineersList');
+  if (poolEl) {
+    poolEl.innerHTML = '';
+    if (cachedActiveEngineers.length === 0) {
+      poolEl.innerHTML = '<span class="alert-error" style="margin:0;">No active Duty Engineers available.</span>';
+    } else {
+      cachedActiveEngineers.forEach((eng) => {
+        const chip = document.createElement('span');
+        chip.className = 'tag tag-ok';
+        chip.textContent = `${eng.name} (@${eng.username})`;
+        poolEl.appendChild(chip);
+      });
+    }
+  }
+
+  aiRosterPreview = null;
+  document.getElementById('aiStepPrompt')?.classList.remove('hidden');
+  document.getElementById('aiStepPreview')?.classList.add('hidden');
+  document.getElementById('aiClarificationBox')?.classList.add('hidden');
+  document.getElementById('aiClarificationAnswerInput').value = '';
+  document.getElementById('aiRosterError')?.classList.add('hidden');
+  document.getElementById('aiPreviewApplyError')?.classList.add('hidden');
+  document.getElementById('aiRosterModal')?.classList.remove('hidden');
+  document.getElementById('aiRosterPromptInput')?.focus();
+});
+
+async function runAiRosterGeneration({ skipClarification = false } = {}) {
+  const prompt = document.getElementById('aiRosterPromptInput')?.value.trim() || '';
+  const answers = document.getElementById('aiClarificationAnswerInput')?.value.trim() || '';
+  const errEl = document.getElementById('aiRosterError');
+  const submitBtn = document.getElementById('aiGenerateSubmitBtn');
+  const skipBtn = document.getElementById('aiSkipClarifyBtn');
+  errEl?.classList.add('hidden');
+
+  try {
+    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Generating Roster...'; }
+    if (skipBtn) skipBtn.disabled = true;
+    const res = await apiRequest('/api/roster/ai-generate', 'POST', {
+      prompt,
+      answers,
+      skipClarification,
+      weekStart: getTargetWeekStart(0),
+    }, { timeoutMs: 50000 });
+    if (Array.isArray(res.prompts)) {
+      renderSavedAiPrompts(res.prompts);
+    }
+    if (res.status === 'needs_clarification') {
+      const box = document.getElementById('aiClarificationBox');
+      const msgEl = document.getElementById('aiClarificationMessage');
+      if (msgEl) msgEl.textContent = res.message || '';
+      if (skipBtn) {
+        skipBtn.textContent = prompt
+          ? 'Ignore Questions — Generate Using Prompt Above'
+          : 'Everyone is Available — Generate Now';
+      }
+      box?.classList.remove('hidden');
+      document.getElementById('aiClarificationAnswerInput')?.focus();
+      return;
+    }
+    renderAiPreview(res);
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  } finally {
+    if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = 'Generate 2-Week Preview'; }
+    if (skipBtn) skipBtn.disabled = false;
+  }
+}
+
+document.getElementById('aiRosterForm')?.addEventListener('submit', (e) => {
+  e.preventDefault();
+  runAiRosterGeneration({ skipClarification: false });
+});
+
+document.getElementById('aiSkipClarifyBtn')?.addEventListener('click', () => {
+  runAiRosterGeneration({ skipClarification: true });
+});
+
+document.getElementById('aiPreviewTabCurrent')?.addEventListener('click', () => renderAiPreviewTable('current'));
+document.getElementById('aiPreviewTabNext')?.addEventListener('click', () => renderAiPreviewTable('next'));
+
+document.getElementById('aiBackToPromptBtn')?.addEventListener('click', () => {
+  document.getElementById('aiStepPreview')?.classList.add('hidden');
+  document.getElementById('aiStepPrompt')?.classList.remove('hidden');
+});
+
+document.getElementById('aiApplyRosterBtn')?.addEventListener('click', async () => {
+  if (!aiRosterPreview || !Array.isArray(aiRosterPreview.assignments)) return;
+  const applyBtn = document.getElementById('aiApplyRosterBtn');
+  const errEl = document.getElementById('aiPreviewApplyError');
+  errEl?.classList.add('hidden');
+  try {
+    if (applyBtn) { applyBtn.disabled = true; applyBtn.textContent = 'Applying Roster...'; }
+    await apiRequest('/api/roster/batch', 'POST', {
+      weekStart: aiRosterPreview.currentWeekStart,
+      scope: 'week',
+      isReassignment: false,
+      assignments: aiRosterPreview.assignments.map((a) => ({
+        shiftDate: a.shiftDate,
+        startTime: a.startTime,
+        endTime: a.endTime,
+        userId: a.userId,
+      })),
+    });
+    document.getElementById('aiRosterModal')?.classList.add('hidden');
+    currentWeekOffset = 0;
+    await loadWeeklyShifts();
+    loadAdminDashboard();
+    showScheduleToast('✓ AI 2-week roster applied');
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  } finally {
+    if (applyBtn) { applyBtn.disabled = false; applyBtn.textContent = 'Apply Both Weeks to Roster'; }
+  }
 });
 
 document.getElementById('shiftDefaultsForm')?.addEventListener('submit', async (e) => {
@@ -3668,7 +4314,7 @@ function stopMicrosoftConnectPolling(notifyBackend = false) {
     fetch('/api/microsoft/connect/close', {
       method: 'POST',
       headers: { Authorization: `Bearer ${authToken}` },
-    }).catch(() => {});
+    }).catch(() => { });
   }
 }
 
@@ -3783,7 +4429,7 @@ document.getElementById('msReloadTabBtn')?.addEventListener('click', async () =>
   try {
     await apiRequest('/api/microsoft/connect/navigate', 'POST', { target: msActiveTab, reload: true });
     await fetchMicrosoftConnectFrame();
-  } catch (_) {}
+  } catch (_) { }
 });
 
 document.getElementById('msViewportWrapper')?.addEventListener('click', async (e) => {
@@ -3795,24 +4441,24 @@ document.getElementById('msViewportWrapper')?.addEventListener('click', async (e
   const y = Math.round(((e.clientY - rect.top) / rect.height) * 900);
   try {
     await sendMicrosoftInput({ type: 'click', x, y });
-  } catch (_) {}
+  } catch (_) { }
 });
 
 document.getElementById('msViewportWrapper')?.addEventListener('wheel', async (e) => {
   e.preventDefault();
   try {
     await sendMicrosoftInput({ type: 'wheel', deltaY: e.deltaY });
-  } catch (_) {}
+  } catch (_) { }
 }, { passive: false });
 
 document.getElementById('msViewportWrapper')?.addEventListener('keydown', async (e) => {
   const specialKeys = ['Enter', 'Tab', 'Backspace', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Delete'];
   if (specialKeys.includes(e.key)) {
     e.preventDefault();
-    await sendMicrosoftInput({ type: 'key', key: e.key }).catch(() => {});
+    await sendMicrosoftInput({ type: 'key', key: e.key }).catch(() => { });
   } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
     e.preventDefault();
-    await sendMicrosoftInput({ type: 'type', text: e.key }).catch(() => {});
+    await sendMicrosoftInput({ type: 'type', text: e.key }).catch(() => { });
   }
 });
 
@@ -3836,9 +4482,9 @@ document.getElementById('msTypeInput')?.addEventListener('keydown', (e) => {
     submitMsTypeInput();
   }
 });
-document.getElementById('msSendEnterBtn')?.addEventListener('click', () => sendMicrosoftInput({ type: 'key', key: 'Enter' }).catch(() => {}));
-document.getElementById('msSendBackspaceBtn')?.addEventListener('click', () => sendMicrosoftInput({ type: 'key', key: 'Backspace' }).catch(() => {}));
-document.getElementById('msSendTabBtn')?.addEventListener('click', () => sendMicrosoftInput({ type: 'key', key: 'Tab' }).catch(() => {}));
+document.getElementById('msSendEnterBtn')?.addEventListener('click', () => sendMicrosoftInput({ type: 'key', key: 'Enter' }).catch(() => { }));
+document.getElementById('msSendBackspaceBtn')?.addEventListener('click', () => sendMicrosoftInput({ type: 'key', key: 'Backspace' }).catch(() => { }));
+document.getElementById('msSendTabBtn')?.addEventListener('click', () => sendMicrosoftInput({ type: 'key', key: 'Tab' }).catch(() => { }));
 
 document.getElementById('msCloseModalBtn')?.addEventListener('click', () => {
   stopMicrosoftConnectPolling(true);
@@ -3873,6 +4519,624 @@ document.getElementById('msVerifySaveBtn')?.addEventListener('click', async () =
     await fetchMicrosoftConnectFrame();
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = 'Verify & Save Connection'; }
+  }
+});
+
+// ── Standard Operating Procedure (SOP) ───────────────────────────────────────
+let currentSopDoc = null;
+const MAX_SOP_BYTES = 2 * 1024 * 1024;
+
+function formatBytesReadable(bytes) {
+  const b = Number(bytes || 0);
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function renderSopDocument(sop) {
+  currentSopDoc = sop || null;
+  const titleEl = document.getElementById('sopDocTitle');
+  const descEl = document.getElementById('sopDocDescription');
+  const metaEl = document.getElementById('sopDocMeta');
+  const typeBadge = document.getElementById('sopFileTypeBadge');
+  const fileLabel = document.getElementById('sopFileNameLabel');
+  const updatedLabel = document.getElementById('sopUpdatedLabel');
+  const downloadBtn = document.getElementById('sopDownloadBtn');
+  const editBtn = document.getElementById('sopEditModalBtn');
+  const deleteBtn = document.getElementById('sopDeleteBtn');
+  const emptyEl = document.getElementById('sopEmptyState');
+  const pdfBox = document.getElementById('sopPdfContainer');
+  const pdfFrame = document.getElementById('sopPdfFrame');
+  const htmlViewer = document.getElementById('sopHtmlViewer');
+
+  if (!sop) {
+    if (titleEl) titleEl.textContent = 'No SOP Uploaded Yet';
+    if (descEl) descEl.textContent = 'The System Administrator can upload a PDF or DOCX SOP document (up to 2 MB).';
+    metaEl?.classList.add('hidden');
+    downloadBtn?.classList.add('hidden');
+    editBtn?.classList.add('hidden');
+    deleteBtn?.classList.add('hidden');
+    emptyEl?.classList.remove('hidden');
+    pdfBox?.classList.add('hidden');
+    if (pdfFrame) pdfFrame.removeAttribute('src');
+    htmlViewer?.classList.add('hidden');
+    if (htmlViewer) htmlViewer.innerHTML = '';
+    return;
+  }
+
+  if (titleEl) titleEl.textContent = sop.title || 'Standard Operating Procedure (SOP)';
+  if (descEl) descEl.textContent = sop.description || 'Operational SOP document.';
+  metaEl?.classList.remove('hidden');
+  if (typeBadge) {
+    typeBadge.textContent = sop.fileExt ? sop.fileExt.toUpperCase() : 'TEXT';
+  }
+  if (fileLabel) {
+    fileLabel.textContent = sop.fileName ? `${sop.fileName} (${formatBytesReadable(sop.fileSize)})` : 'Inline SOP Content';
+    fileLabel.classList.toggle('hidden', !sop.fileName);
+  }
+  if (updatedLabel) {
+    const when = sop.updatedAt ? new Date(sop.updatedAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) : '';
+    const by = sop.updatedByName ? ` by ${sop.updatedByName}` : '';
+    updatedLabel.textContent = when ? `Updated ${when} IST${by}` : '';
+  }
+
+  downloadBtn?.classList.toggle('hidden', !sop.hasFile);
+  editBtn?.classList.remove('hidden');
+  deleteBtn?.classList.remove('hidden');
+  emptyEl?.classList.add('hidden');
+
+  if (sop.fileExt === 'pdf' && sop.hasFile) {
+    pdfBox?.classList.remove('hidden');
+    if (pdfFrame) {
+      pdfFrame.src = `/api/sop/file?token=${encodeURIComponent(authToken || '')}&t=${Date.now()}`;
+    }
+  } else {
+    pdfBox?.classList.add('hidden');
+    if (pdfFrame) pdfFrame.removeAttribute('src');
+  }
+
+  if (sop.renderedHtml) {
+    htmlViewer?.classList.remove('hidden');
+    if (htmlViewer) htmlViewer.innerHTML = sop.renderedHtml;
+  } else if (sop.fileExt !== 'pdf') {
+    htmlViewer?.classList.remove('hidden');
+    if (htmlViewer) htmlViewer.innerHTML = '<p class="subtitle">Document uploaded. Click Download SOP to open the file.</p>';
+  } else {
+    htmlViewer?.classList.add('hidden');
+    if (htmlViewer) htmlViewer.innerHTML = '';
+  }
+}
+
+async function loadSopDocument() {
+  document.getElementById('sopAlertError')?.classList.add('hidden');
+  document.getElementById('sopAlertSuccess')?.classList.add('hidden');
+  try {
+    const res = await apiRequest('/api/sop');
+    renderSopDocument(res.sop);
+  } catch (err) {
+    const errEl = document.getElementById('sopAlertError');
+    if (errEl) {
+      errEl.textContent = `Failed to load SOP: ${err.message}`;
+      errEl.classList.remove('hidden');
+    }
+  }
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx !== -1 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Failed to read selected file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+document.getElementById('sopDownloadBtn')?.addEventListener('click', () => {
+  if (!currentSopDoc?.hasFile || !authToken) return;
+  window.open(`/api/sop/file?download=1&token=${encodeURIComponent(authToken)}`, '_blank', 'noopener');
+});
+
+document.getElementById('sopUploadModalBtn')?.addEventListener('click', () => {
+  document.getElementById('sopUploadError')?.classList.add('hidden');
+  document.getElementById('sopUploadForm')?.reset();
+  if (currentSopDoc?.title) {
+    document.getElementById('sopUploadTitleInput').value = currentSopDoc.title;
+  }
+  if (currentSopDoc?.description) {
+    document.getElementById('sopUploadDescInput').value = currentSopDoc.description;
+  }
+  document.getElementById('sopUploadModal')?.classList.remove('hidden');
+});
+
+document.getElementById('sopUploadForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById('sopUploadError');
+  const submitBtn = document.getElementById('sopUploadSubmitBtn');
+  errEl?.classList.add('hidden');
+
+  const fileInput = document.getElementById('sopFileInput');
+  const file = fileInput?.files?.[0];
+  if (!file) {
+    if (errEl) { errEl.textContent = 'Please select a .pdf or .docx file.'; errEl.classList.remove('hidden'); }
+    return;
+  }
+  const lowerName = file.name.toLowerCase();
+  if (!lowerName.endsWith('.pdf') && !lowerName.endsWith('.docx')) {
+    if (errEl) { errEl.textContent = 'Only .pdf and .docx files are supported.'; errEl.classList.remove('hidden'); }
+    return;
+  }
+  if (file.size > MAX_SOP_BYTES) {
+    if (errEl) { errEl.textContent = 'File size exceeds the 2 MB limit.'; errEl.classList.remove('hidden'); }
+    return;
+  }
+
+  try {
+    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Uploading...'; }
+    const fileBase64 = await readFileAsBase64(file);
+    const title = document.getElementById('sopUploadTitleInput')?.value.trim() || '';
+    const description = document.getElementById('sopUploadDescInput')?.value.trim() || '';
+    const res = await apiRequest('/api/sop', 'POST', {
+      title,
+      description,
+      fileName: file.name,
+      fileBase64,
+    });
+    document.getElementById('sopUploadModal')?.classList.add('hidden');
+    renderSopDocument(res.sop);
+    const okEl = document.getElementById('sopAlertSuccess');
+    if (okEl) { okEl.textContent = 'SOP uploaded successfully!'; okEl.classList.remove('hidden'); }
+  } catch (err) {
+    if (errEl) { errEl.textContent = err.message; errEl.classList.remove('hidden'); }
+  } finally {
+    if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = 'Upload SOP'; }
+  }
+});
+
+document.getElementById('sopEditModalBtn')?.addEventListener('click', () => {
+  if (!currentSopDoc) return;
+  document.getElementById('sopEditError')?.classList.add('hidden');
+  document.getElementById('sopEditTitleInput').value = currentSopDoc.title || '';
+  document.getElementById('sopEditDescInput').value = currentSopDoc.description || '';
+  document.getElementById('sopEditHtmlInput').value = currentSopDoc.renderedHtml || '';
+  document.getElementById('sopEditModal')?.classList.remove('hidden');
+});
+
+document.getElementById('sopEditForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById('sopEditError');
+  const submitBtn = document.getElementById('sopEditSubmitBtn');
+  errEl?.classList.add('hidden');
+
+  try {
+    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Saving...'; }
+    const res = await apiRequest('/api/sop', 'PUT', {
+      title: document.getElementById('sopEditTitleInput')?.value.trim() || '',
+      description: document.getElementById('sopEditDescInput')?.value.trim() || '',
+      renderedHtml: document.getElementById('sopEditHtmlInput')?.value || '',
+    });
+    document.getElementById('sopEditModal')?.classList.add('hidden');
+    renderSopDocument(res.sop);
+    const okEl = document.getElementById('sopAlertSuccess');
+    if (okEl) { okEl.textContent = 'SOP updated successfully!'; okEl.classList.remove('hidden'); }
+  } catch (err) {
+    if (errEl) { errEl.textContent = err.message; errEl.classList.remove('hidden'); }
+  } finally {
+    if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = 'Save SOP Changes'; }
+  }
+});
+
+document.getElementById('sopDeleteBtn')?.addEventListener('click', async () => {
+  if (!currentSopDoc) return;
+  if (!confirm(`Delete the current SOP "${currentSopDoc.title}"?`)) return;
+  try {
+    await apiRequest('/api/sop', 'DELETE');
+    renderSopDocument(null);
+    const okEl = document.getElementById('sopAlertSuccess');
+    if (okEl) { okEl.textContent = 'SOP deleted.'; okEl.classList.remove('hidden'); }
+  } catch (err) {
+    const errEl = document.getElementById('sopAlertError');
+    if (errEl) { errEl.textContent = err.message; errEl.classList.remove('hidden'); }
+  }
+});
+
+// ── Ticket Monitoring & Zoho Desk Integration ────────────────────────────────
+let cachedTickets = [];
+let cachedUnseenTickets = [];
+let activeDetailTicketId = null;
+let ticketPollTimer = null;
+
+function getTicketStatusBadgeClass(status) {
+  const s = String(status || '').trim().toLowerCase();
+  if (s === 'closed') return 'badge-ok';
+  if (s === 'in progress' || s === 'escalated') return 'badge-handover';
+  if (s === 'on hold') return 'badge-idle';
+  return 'badge-down';
+}
+
+function renderTicketBell(unseenTickets = []) {
+  cachedUnseenTickets = Array.isArray(unseenTickets) ? unseenTickets : [];
+  const countBadge = document.getElementById('ticketNotifCount');
+  const summaryTag = document.getElementById('ticketNotifSummaryTag');
+  const listEl = document.getElementById('ticketNotifList');
+  if (!listEl) return;
+
+  const count = cachedUnseenTickets.length;
+  if (countBadge) {
+    countBadge.textContent = count > 99 ? '99+' : String(count);
+    countBadge.classList.toggle('hidden', count === 0);
+  }
+  if (summaryTag) {
+    summaryTag.textContent = `${count} New`;
+  }
+
+  listEl.innerHTML = '';
+  if (count === 0) {
+    listEl.innerHTML = '<div class="ticket-bell-empty">No new ticket notifications.</div>';
+    return;
+  }
+
+  cachedUnseenTickets.forEach((t) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ticket-bell-item';
+    const when = (t.zohoModifiedTime || t.createdAt)
+      ? new Date(t.zohoModifiedTime || t.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
+      : '';
+    btn.innerHTML = `
+      <div class="ticket-bell-item-top">
+        <span class="badge badge-role" style="font-size:0.65rem;">#${escapeHtml(t.ticketNumber)}</span>
+        <span class="badge ${getTicketStatusBadgeClass(t.status)}" style="font-size:0.65rem;">${escapeHtml(t.status)}</span>
+      </div>
+      <div class="ticket-bell-item-title">${escapeHtml(t.subject)}</div>
+      <div class="ticket-bell-item-meta">${escapeHtml(t.priority ? `Priority: ${t.priority} · ` : '')}${escapeHtml(when)}</div>
+    `;
+    btn.addEventListener('click', () => {
+      document.getElementById('ticketNotifDropdown')?.classList.add('hidden');
+      document.getElementById('ticketNotifBellBtn')?.setAttribute('aria-expanded', 'false');
+      switchTab('ticketsTab');
+      openTicketDetailModal(t.id);
+    });
+    listEl.appendChild(btn);
+  });
+}
+
+function renderTicketsTable(tickets = []) {
+  cachedTickets = Array.isArray(tickets) ? tickets : [];
+  const tbody = document.getElementById('ticketsTableBody');
+  const openBadge = document.getElementById('ticketsOpenCountBadge');
+  const closedBadge = document.getElementById('ticketsClosedCountBadge');
+
+  const closedCount = cachedTickets.filter((t) => String(t.status || '').toLowerCase() === 'closed').length;
+  const openCount = cachedTickets.length - closedCount;
+  if (openBadge) openBadge.textContent = `${openCount} Open / Active`;
+  if (closedBadge) closedBadge.textContent = `${closedCount} Closed`;
+
+  if (!tbody) return;
+  tbody.innerHTML = '';
+
+  if (cachedTickets.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center; padding: 2rem; color: var(--text-tertiary);">No tickets match the current filter.</td></tr>';
+    return;
+  }
+
+  const isAdmin = currentUser?.role === 'ADMIN';
+  cachedTickets.forEach((t) => {
+    const tr = document.createElement('tr');
+    const isClosed = String(t.status || '').toLowerCase() === 'closed';
+    const assigneeDisplay = t.assignedUserName
+      ? `<strong>${escapeHtml(t.assignedUserName)}</strong><br><span style="font-size:0.74rem;color:var(--text-tertiary);">${escapeHtml(t.assignedUserEmail || t.assigneeEmail)}</span>`
+      : (t.assigneeEmail
+          ? `<span style="color:var(--amber-text);">${escapeHtml(t.assigneeEmail)}</span><br><span style="font-size:0.72rem;color:var(--text-tertiary);">Unmatched in Watch Desk</span>`
+          : '<span style="color:var(--text-tertiary);">Unassigned</span>');
+
+    const updatedRaw = t.zohoModifiedTime || t.updatedAt || t.createdAt;
+    const updatedStr = updatedRaw
+      ? new Date(updatedRaw).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
+      : '—';
+
+    const canClose = Boolean(!isAdmin && isOperationalEngineerRole(currentUser?.role) && t.assignedUserId === currentUser?.id && !isClosed);
+    tr.innerHTML = `
+      <td style="font-family:var(--font-mono);font-size:0.8rem;white-space:nowrap;">
+        #${escapeHtml(t.ticketNumber)}
+        ${t.unseen ? '<span class="badge badge-down" style="font-size:0.6rem;margin-left:4px;">NEW</span>' : ''}
+      </td>
+      <td><strong>${escapeHtml(t.subject)}</strong></td>
+      <td>${assigneeDisplay}</td>
+      <td><span class="tag">${escapeHtml(t.priority || 'Normal')}</span></td>
+      <td><span class="badge ${getTicketStatusBadgeClass(t.status)}">${escapeHtml(t.status)}</span></td>
+      <td style="font-family:var(--font-mono);font-size:0.76rem;color:var(--text-tertiary);white-space:nowrap;">${escapeHtml(updatedStr)}</td>
+      <td>
+        <div style="display:flex;gap:0.4rem;align-items:center;flex-wrap:wrap;">
+          <button type="button" class="btn btn-xs btn-outline" data-ticket-action="view" data-ticket-id="${t.id}">Open</button>
+          ${canClose ? `<button type="button" class="btn btn-xs btn-success" data-ticket-action="close" data-ticket-id="${t.id}">Mark Closed</button>` : ''}
+        </div>
+      </td>
+    `;
+    tbody.appendChild(tr);
+  });
+}
+
+async function loadTickets({ silent = false } = {}) {
+  if (!authToken || !currentUser) return;
+  const errEl = document.getElementById('ticketsAlertError');
+  if (!silent) errEl?.classList.add('hidden');
+
+  const statusVal = document.getElementById('ticketStatusFilter')?.value || 'all';
+  const searchVal = document.getElementById('ticketSearchInput')?.value.trim() || '';
+  const engVal = currentUser.role === 'ADMIN' ? (document.getElementById('ticketEngineerFilter')?.value || '') : '';
+
+  const params = new URLSearchParams();
+  if (statusVal && statusVal !== 'all') params.set('status', statusVal);
+  if (searchVal) params.set('search', searchVal);
+  if (engVal) params.set('assigneeUserId', engVal);
+
+  try {
+    const res = await apiRequest(`/api/tickets?${params.toString()}`);
+    renderTicketsTable(res.tickets || []);
+    if (currentUser.role !== 'ADMIN') {
+      renderTicketBell(res.unseenTickets || []);
+    }
+    const syncBtn = document.getElementById('syncTicketsNowBtn');
+    if (syncBtn) syncBtn.classList.toggle('hidden', !res.zohoApiConfigured);
+  } catch (err) {
+    if (!silent && errEl) {
+      errEl.textContent = `Failed to load tickets: ${err.message}`;
+      errEl.classList.remove('hidden');
+    }
+  }
+}
+
+async function openTicketDetailModal(ticketId) {
+  let ticket = cachedTickets.find((t) => t.id === ticketId) || cachedUnseenTickets.find((t) => t.id === ticketId);
+  if (!ticket) {
+    await loadTickets({ silent: true });
+    ticket = cachedTickets.find((t) => t.id === ticketId);
+  }
+  if (!ticket) return;
+
+  activeDetailTicketId = ticket.id;
+  if (ticket.unseen && currentUser?.role !== 'ADMIN') {
+    apiRequest(`/api/tickets/${ticket.id}/seen`, 'POST')
+      .then((res) => {
+        ticket.unseen = false;
+        renderTicketBell(res.unseenTickets || []);
+        renderTicketsTable(cachedTickets);
+      })
+      .catch(() => { });
+  }
+
+  document.getElementById('ticketDetailError')?.classList.add('hidden');
+  document.getElementById('ticketDetailNumberBadge').textContent = `Ticket #${ticket.ticketNumber}`;
+  const statusBadge = document.getElementById('ticketDetailStatusBadge');
+  statusBadge.textContent = ticket.status;
+  statusBadge.className = `badge ${getTicketStatusBadgeClass(ticket.status)}`;
+  document.getElementById('ticketDetailSubject').textContent = ticket.subject;
+  document.getElementById('ticketDetailAssignee').textContent = ticket.assignedUserName
+    ? `${ticket.assignedUserName} (${ticket.assignedUserEmail || ticket.assigneeEmail})`
+    : (ticket.assigneeEmail || 'Unassigned');
+  document.getElementById('ticketDetailPriority').textContent = [ticket.priority || 'Normal', ticket.channel].filter(Boolean).join(' · ');
+  const updatedRaw = ticket.zohoModifiedTime || ticket.updatedAt || ticket.createdAt;
+  document.getElementById('ticketDetailUpdatedAt').textContent = updatedRaw
+    ? new Date(updatedRaw).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
+    : '—';
+
+  const linkRow = document.getElementById('ticketDetailZohoLinkRow');
+  const linkEl = document.getElementById('ticketDetailZohoLink');
+  if (ticket.zohoWebUrl && /^https?:\/\//i.test(ticket.zohoWebUrl)) {
+    linkRow?.classList.remove('hidden');
+    if (linkEl) linkEl.href = ticket.zohoWebUrl;
+  } else {
+    linkRow?.classList.add('hidden');
+  }
+
+  document.getElementById('ticketDetailDescription').textContent = ticket.description || 'No description provided.';
+
+  const isClosed = String(ticket.status || '').toLowerCase() === 'closed';
+  const closedInfo = document.getElementById('ticketDetailClosedInfo');
+  const closeBox = document.getElementById('ticketCloseActionBox');
+  const markBtn = document.getElementById('ticketMarkClosedBtn');
+  const noteInput = document.getElementById('ticketResolutionNoteInput');
+  if (noteInput) noteInput.value = '';
+
+  if (isClosed) {
+    if (closedInfo) {
+      const closedWhen = ticket.closedAt ? new Date(ticket.closedAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) : '';
+      const closedBy = ticket.closedByName ? ` by ${ticket.closedByName}` : '';
+      const note = ticket.resolutionNote ? ` — Note: ${ticket.resolutionNote}` : '';
+      closedInfo.textContent = `Closed${closedBy}${closedWhen ? ` on ${closedWhen} IST` : ''}${note}`;
+      closedInfo.classList.remove('hidden');
+    }
+    closeBox?.classList.add('hidden');
+    markBtn?.classList.add('hidden');
+  } else {
+    closedInfo?.classList.add('hidden');
+    const canClose = Boolean(currentUser?.role !== 'ADMIN' && isOperationalEngineerRole(currentUser?.role) && ticket.assignedUserId === currentUser?.id);
+    closeBox?.classList.toggle('hidden', !canClose);
+    markBtn?.classList.toggle('hidden', !canClose);
+  }
+
+  document.getElementById('ticketDetailModal')?.classList.remove('hidden');
+}
+
+async function markTicketClosed(ticketId, resolutionNote = '') {
+  const errEl = document.getElementById('ticketDetailError');
+  const markBtn = document.getElementById('ticketMarkClosedBtn');
+  errEl?.classList.add('hidden');
+
+  try {
+    if (markBtn) { markBtn.disabled = true; markBtn.textContent = 'Closing Ticket...'; }
+    const res = await apiRequest(`/api/tickets/${ticketId}/close`, 'POST', { resolutionNote });
+    document.getElementById('ticketDetailModal')?.classList.add('hidden');
+    await loadTickets({ silent: true });
+    const okEl = document.getElementById('ticketsAlertSuccess');
+    if (okEl) {
+      okEl.textContent = res.message || 'Ticket marked as Closed.';
+      okEl.classList.remove('hidden');
+    }
+  } catch (err) {
+    if (errEl && !document.getElementById('ticketDetailModal')?.classList.contains('hidden')) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    } else {
+      alert(`Failed to close ticket: ${err.message}`);
+    }
+  } finally {
+    if (markBtn) { markBtn.disabled = false; markBtn.textContent = '✓ Mark as Closed'; }
+  }
+}
+
+document.getElementById('ticketsTableBody')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-ticket-action]');
+  if (!btn) return;
+  const ticketId = parseInt(btn.getAttribute('data-ticket-id'), 10);
+  const action = btn.getAttribute('data-ticket-action');
+  if (action === 'view') {
+    openTicketDetailModal(ticketId);
+  } else if (action === 'close') {
+    openTicketDetailModal(ticketId);
+  }
+});
+
+document.getElementById('ticketMarkClosedBtn')?.addEventListener('click', () => {
+  if (!activeDetailTicketId) return;
+  const note = document.getElementById('ticketResolutionNoteInput')?.value.trim() || '';
+  markTicketClosed(activeDetailTicketId, note);
+});
+
+document.getElementById('ticketStatusFilter')?.addEventListener('change', () => loadTickets());
+document.getElementById('ticketEngineerFilter')?.addEventListener('change', () => loadTickets());
+document.getElementById('ticketSearchInput')?.addEventListener('input', () => loadTickets());
+document.getElementById('refreshTicketsBtn')?.addEventListener('click', () => loadTickets());
+
+async function syncZohoTicketsManual(btn) {
+  const okEl = document.getElementById('ticketsAlertSuccess');
+  const errEl = document.getElementById('ticketsAlertError');
+  okEl?.classList.add('hidden');
+  errEl?.classList.add('hidden');
+  const orig = btn?.textContent || 'Sync Zoho';
+  try {
+    if (btn) { btn.disabled = true; btn.textContent = 'Syncing...'; }
+    const res = await apiRequest('/api/tickets/sync', 'POST');
+    await loadTickets({ silent: true });
+    if (okEl) { okEl.textContent = res.message || 'Zoho tickets synced.'; okEl.classList.remove('hidden'); }
+    return res;
+  } catch (err) {
+    if (errEl) { errEl.textContent = err.message; errEl.classList.remove('hidden'); }
+    throw err;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+
+document.getElementById('syncTicketsNowBtn')?.addEventListener('click', (e) => {
+  syncZohoTicketsManual(e.currentTarget).catch(() => { });
+});
+
+document.getElementById('ticketNotifBellBtn')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const dd = document.getElementById('ticketNotifDropdown');
+  if (!dd) return;
+  const willOpen = dd.classList.contains('hidden');
+  dd.classList.toggle('hidden', !willOpen);
+  e.currentTarget.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+  if (willOpen) loadTickets({ silent: true });
+});
+
+document.addEventListener('click', (e) => {
+  const wrap = document.getElementById('ticketNotifBellWrap');
+  const dd = document.getElementById('ticketNotifDropdown');
+  if (wrap && dd && !dd.classList.contains('hidden') && !wrap.contains(e.target)) {
+    dd.classList.add('hidden');
+    document.getElementById('ticketNotifBellBtn')?.setAttribute('aria-expanded', 'false');
+  }
+});
+
+function startTicketNotificationPolling() {
+  stopTicketNotificationPolling();
+  ticketPollTimer = setInterval(() => {
+    if (!authToken || !currentUser || document.hidden) return;
+    loadTickets({ silent: true });
+  }, 30 * 1000);
+}
+
+function stopTicketNotificationPolling() {
+  if (ticketPollTimer) {
+    clearInterval(ticketPollTimer);
+    ticketPollTimer = null;
+  }
+  cachedTickets = [];
+  cachedUnseenTickets = [];
+  activeDetailTicketId = null;
+}
+
+document.getElementById('zohoConfigForm')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const payload = {
+    zohoDomain: document.getElementById('settingZohoDomain')?.value || 'zoho.com',
+    zohoOrgId: document.getElementById('settingZohoOrgId')?.value.trim() || '',
+    zohoClientId: document.getElementById('settingZohoClientId')?.value.trim() || '',
+    zohoPollIntervalMinutes: parseInt(document.getElementById('settingZohoPollInterval')?.value || '2', 10) || 2,
+  };
+  const secret = document.getElementById('settingZohoClientSecret')?.value.trim() || '';
+  if (secret) payload.zohoClientSecret = secret;
+  const refresh = document.getElementById('settingZohoRefreshToken')?.value.trim() || '';
+  if (refresh) payload.zohoRefreshToken = refresh;
+  const whSecret = document.getElementById('settingZohoWebhookSecret')?.value.trim() || '';
+  if (whSecret) payload.zohoWebhookSecret = whSecret;
+
+  await saveAdminSettingsPatch(
+    payload,
+    document.getElementById('saveZohoConfigBtn'),
+    'Save Zoho Configuration',
+  );
+});
+
+document.getElementById('testZohoConfigBtn')?.addEventListener('click', async () => {
+  const btn = document.getElementById('testZohoConfigBtn');
+  const statusEl = document.getElementById('testZohoConfigStatus');
+  if (statusEl) { statusEl.className = 'hidden'; statusEl.textContent = ''; }
+  const payload = {
+    zohoDomain: document.getElementById('settingZohoDomain')?.value || 'zoho.com',
+    zohoOrgId: document.getElementById('settingZohoOrgId')?.value.trim() || '',
+    zohoClientId: document.getElementById('settingZohoClientId')?.value.trim() || '',
+    zohoClientSecret: document.getElementById('settingZohoClientSecret')?.value.trim() || '',
+    zohoRefreshToken: document.getElementById('settingZohoRefreshToken')?.value.trim() || '',
+  };
+  try {
+    if (btn) { btn.disabled = true; btn.textContent = 'Testing Zoho...'; }
+    const res = await apiRequest('/api/settings/test-zoho', 'POST', payload);
+    if (statusEl) {
+      statusEl.className = 'alert-success';
+      statusEl.textContent = res.message || 'Connected to Zoho Desk successfully!';
+    }
+  } catch (err) {
+    if (statusEl) {
+      statusEl.className = 'alert-error';
+      statusEl.textContent = err.message;
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Test Zoho Connection'; }
+  }
+});
+
+document.getElementById('syncZohoFromSettingsBtn')?.addEventListener('click', async (e) => {
+  const statusEl = document.getElementById('testZohoConfigStatus');
+  if (statusEl) { statusEl.className = 'hidden'; statusEl.textContent = ''; }
+  try {
+    const res = await syncZohoTicketsManual(e.currentTarget);
+    if (statusEl) {
+      statusEl.className = 'alert-success';
+      statusEl.textContent = res.message || 'Tickets synced!';
+    }
+  } catch (err) {
+    if (statusEl) {
+      statusEl.className = 'alert-error';
+      statusEl.textContent = err.message;
+    }
   }
 });
 

@@ -1,6 +1,7 @@
 'use strict';
 
-const { getDb } = require('../db/database');
+const fs = require('node:fs');
+const { getDb, getPatchResumeMarkerPath, isOperationalEngineerRole } = require('../db/database');
 const broadcaster = require('./broadcaster');
 const logger = require('../logger');
 const { sendPhoneAlarm, stopAlarm, resolvePhoneAlarms, isValidHttpUrl } = require('../alarmPlayer');
@@ -147,8 +148,8 @@ class HandoverManager {
   }
 
   _validateEngineerReadiness(user) {
-    if (!user || user.role !== 'DUTY_ENGINEER') {
-      throw new Error('Only a Duty Engineer can start or accept a shift.');
+    if (!user || !isOperationalEngineerRole(user.role)) {
+      throw new Error('Only a Duty Engineer or Backup Engineer can start or accept a shift.');
     }
     const activeDb = this.db || getDb();
     const freshUser = (user.id && activeDb ? activeDb.getUserById(user.id) : null) || user;
@@ -223,7 +224,10 @@ class HandoverManager {
     const selection = this._resolveSelectionForStart(options);
     const monitoredEmails = selection.clients.map((c) => c.config?.monitoredEmail).filter(Boolean);
     const portalEmails = selection.clients.map((c) => c.config?.portalLoginEmail).filter(Boolean);
-    const executionId = this.db.recordShiftStart(user.id, options.shiftId || null);
+    const executionId = this.db.recordShiftStart(user.id, options.shiftId || null, new Date(now).toISOString(), {
+      selectedClients: selection.clientIds,
+      plannedEndAt: new Date(endTime).toISOString(),
+    });
     this.db.logAudit(user.id, 'SHIFT_START', `Shift started by ${user.name} (slot=${currentSlot.label}, clients=${selection.clientNames.join(',')})`);
 
     this.activeSession = {
@@ -239,7 +243,7 @@ class HandoverManager {
     };
     this.pendingHandover = null;
 
-    this.logStore.openShiftLog({
+    const logPath = this.logStore.openShiftLog({
       dutyEngineer: this.activeSession.dutyEngineer,
       startedAt: now,
       plannedEndAt: endTime,
@@ -248,6 +252,7 @@ class HandoverManager {
       monitoredEmails,
       portalEmails,
     });
+    if (logPath) this.db.updateShiftLogPath(executionId, logPath);
 
     logger.section(`SHIFT STARTED BY ${user.name.toUpperCase()}`);
     logger.info(`Duty Engineer : ${user.name} (@${user.username})`);
@@ -505,11 +510,11 @@ class HandoverManager {
     if (!this.activeSession) {
       throw new Error('No active shift is currently running to handover.');
     }
-    if (!fromUser || fromUser.role !== 'DUTY_ENGINEER' || this.activeSession.dutyEngineer.id !== fromUser.id) {
+    if (!fromUser || !isOperationalEngineerRole(fromUser.role) || this.activeSession.dutyEngineer.id !== fromUser.id) {
       throw new Error(`Only the active Duty Engineer (${this.activeSession.dutyEngineer.name}) can request a handover.`);
     }
-    if (!toUser || toUser.role !== 'DUTY_ENGINEER') {
-      throw new Error('Handover target must be an active Duty Engineer.');
+    if (!toUser || !isOperationalEngineerRole(toUser.role)) {
+      throw new Error('Handover target must be an active Duty Engineer or Backup Engineer.');
     }
     if (this.activeSession.dutyEngineer.id === toUser.id) {
       throw new Error(`Cannot handover shift: ${toUser.name} is already the active duty engineer.`);
@@ -691,7 +696,10 @@ class HandoverManager {
     const newOverlapStart = newEndTime - HANDOVER_WINDOW_MS;
     const afterNextSlot = this.db.getNextRosterSlotAt(nextSlot.slotStartMs + 1000);
 
-    const newExecutionId = this.db.recordShiftStart(targetUser.id, shiftId);
+    const newExecutionId = this.db.recordShiftStart(targetUser.id, shiftId, new Date(startedAt).toISOString(), {
+      selectedClients: selection.clientIds,
+      plannedEndAt: new Date(newEndTime).toISOString(),
+    });
 
     this.activeSession = {
       executionId: newExecutionId,
@@ -705,7 +713,7 @@ class HandoverManager {
       selectedClients: selection.clientIds,
     };
 
-    this.logStore.openShiftLog({
+    const newLogPath = this.logStore.openShiftLog({
       dutyEngineer: this.activeSession.dutyEngineer,
       startedAt,
       plannedEndAt: newEndTime,
@@ -714,6 +722,7 @@ class HandoverManager {
       monitoredEmails,
       portalEmails,
     });
+    if (newLogPath) this.db.updateShiftLogPath(newExecutionId, newLogPath);
 
     logger.section('HANDOVER COMPLETE — SHIFT TRANSFERRED');
     logger.success(`Control successfully transferred from ${previousEngineer.name} to ${targetUser.name}`);
@@ -846,6 +855,183 @@ class HandoverManager {
     }
   }
 
+  async handleAdminSlotReassignment({ shiftDate, startTime, newUser = null, reason = '', actor = null, nowMs = this.now() } = {}) {
+    const currentSlot = this.db.getRosterSlotAt(nowMs);
+    const isCurrentSlot = Boolean(currentSlot && currentSlot.shiftDate === shiftDate && currentSlot.startTime === startTime);
+
+    if (isCurrentSlot) {
+      const targetName = newUser ? `${newUser.name} (@${newUser.username})` : 'Unassigned';
+      const cleanReason = String(reason || '').trim();
+      if (this.activeSession && this.activeSession.dutyEngineer.id !== (newUser ? newUser.id : null)) {
+        const prevId = this.activeSession.dutyEngineer.id;
+        const stopReason = `Shift reassigned by Admin to ${targetName}${cleanReason ? ` (${cleanReason})` : ''}`;
+        this.handoverNotifications.delete(prevId);
+        await this.stopShift(actor || this.activeSession.dutyEngineer, stopReason);
+      } else if (!this.activeSession) {
+        this.clearMissedStartTimer();
+        const st = broadcaster.getStatus();
+        if (st.alarmActive) {
+          stopAlarm();
+          resolvePhoneAlarms(actor?.name || 'Admin').catch(() => {});
+        }
+      }
+    }
+
+    return this.syncRosterToStatus(nowMs);
+  }
+
+  /**
+   * Resumes a running shift automatically ONLY when Watch Desk was restarted via `patch.sh`
+   * (indicated by the one-shot `.patch-resume` marker), appending to the existing shift log.
+   */
+  resumeFromPatchUpdate({ patchMarkerPath = getPatchResumeMarkerPath(this.db?.dbPath), nowMs = this.now() } = {}) {
+    if (!patchMarkerPath || !fs.existsSync(patchMarkerPath)) {
+      return { resumed: false, reason: 'no_marker' };
+    }
+
+    let patchVersion = '';
+    try { patchVersion = fs.readFileSync(patchMarkerPath, 'utf8').trim(); } catch (_) {}
+    try { fs.rmSync(patchMarkerPath, { force: true }); } catch (_) {}
+
+    const row = this.db.getLatestRunningShiftExecution();
+    if (!row) {
+      this.db.haltStaleRunningExecutions(null, 'Server restarted');
+      this.syncRosterToStatus(nowMs);
+      return { resumed: false, reason: 'no_running_shift' };
+    }
+
+    this.db.haltStaleRunningExecutions(row.id, 'Server restarted');
+
+    const plannedEndMs = row.planned_end_at ? Date.parse(row.planned_end_at) : NaN;
+    const currentSlot = this.db.getRosterSlotAt(nowMs);
+    const effectiveEndMs = Number.isFinite(plannedEndMs) ? plannedEndMs : currentSlot?.slotEndMs;
+    const user = this.db.getUserById(row.duty_engineer_id);
+
+    if (!user || !user.active || !isOperationalEngineerRole(user.role)) {
+      this.db.recordShiftHalt(row.id, 'Patch restart: engineer unavailable');
+      this.syncRosterToStatus(nowMs);
+      return { resumed: false, reason: 'engineer_unavailable' };
+    }
+    if (!Number.isFinite(effectiveEndMs) || nowMs >= effectiveEndMs) {
+      this.db.recordShiftComplete(row.id);
+      this.syncRosterToStatus(nowMs);
+      return { resumed: false, reason: 'shift_ended' };
+    }
+    if (!currentSlot || currentSlot.userId !== user.id) {
+      this.db.recordShiftHalt(row.id, 'Patch restart: roster reassigned');
+      this.syncRosterToStatus(nowMs);
+      return { resumed: false, reason: 'roster_changed' };
+    }
+
+    try {
+      this._validateEngineerReadiness(user);
+    } catch (err) {
+      this.db.recordShiftHalt(row.id, `Patch restart: ${err.message}`);
+      this.syncRosterToStatus(nowMs);
+      return { resumed: false, reason: 'not_ready' };
+    }
+
+    let parsedClients;
+    try {
+      parsedClients = row.selected_clients ? JSON.parse(row.selected_clients) : undefined;
+    } catch (_) {
+      parsedClients = undefined;
+    }
+    let selection;
+    try {
+      selection = this._resolveSelectionForStart({ selectedClients: parsedClients });
+    } catch (err) {
+      this.db.recordShiftHalt(row.id, `Patch restart: ${err.message}`);
+      this.syncRosterToStatus(nowMs);
+      return { resumed: false, reason: 'invalid_clients' };
+    }
+
+    const startedAt = Date.parse(row.started_at) || nowMs;
+    const overlapStartTime = effectiveEndMs - HANDOVER_WINDOW_MS;
+    const handoverWindowActive = nowMs >= overlapStartTime && nowMs < effectiveEndMs;
+    const nextSlot = this.db.getNextRosterSlotAt(nowMs);
+    const monitoredEmails = selection.clients.map((c) => c.config?.monitoredEmail).filter(Boolean);
+    const portalEmails = selection.clients.map((c) => c.config?.portalLoginEmail).filter(Boolean);
+
+    this.activeSession = {
+      executionId: row.id,
+      mode: 'roster_slot',
+      dutyEngineer: { id: user.id, username: user.username, name: user.name },
+      startedAt,
+      endTime: effectiveEndMs,
+      durationHours: Number(((effectiveEndMs - startedAt) / 3600000).toFixed(2)),
+      overlapStartTime,
+      handoverWindowActive,
+      selectedClients: selection.clientIds,
+    };
+    this.pendingHandover = null;
+
+    const resumedLogPath = this.logStore.resumeShiftLog({
+      filePath: row.log_file_path,
+      dutyEngineer: this.activeSession.dutyEngineer,
+      startedAt,
+      plannedEndAt: effectiveEndMs,
+      executionId: row.id,
+      selectedClients: selection.clientNames,
+      monitoredEmails,
+      portalEmails,
+      patchVersion,
+    });
+    if (resumedLogPath && resumedLogPath !== row.log_file_path) {
+      this.db.updateShiftLogPath(row.id, resumedLogPath);
+    }
+
+    this.db.logAudit(
+      user.id,
+      'SHIFT_RESUMED_AFTER_PATCH',
+      `Shift auto-resumed for ${user.name} after patch update${patchVersion ? ` (${patchVersion})` : ''}`
+    );
+
+    logger.section(`SHIFT AUTO-RESUMED AFTER PATCH (${user.name.toUpperCase()})`);
+    logger.info(`Duty Engineer : ${user.name} (@${user.username})`);
+    logger.info(`Roster Slot   : ${currentSlot.label}`);
+    logger.info(`Clients       : ${selection.clientNames.join(', ')}`);
+    logger.info(`Shift Ends At : ${formatIstClock(effectiveEndMs)} IST`);
+
+    broadcaster.updateStatus({
+      state: handoverWindowActive ? 'HANDOVER' : 'RUNNING',
+      activeEngineer: this.activeSession.dutyEngineer,
+      shiftId: row.shift_id || null,
+      startTime: startedAt,
+      endTime: effectiveEndMs,
+      nextHandoverTime: overlapStartTime,
+      handoverWindowActive,
+      pendingHandover: null,
+      selectedClients: selection.clientIds,
+      currentRosterEngineerId: currentSlot.userId,
+      nextRosterEngineerId: nextSlot?.userId || null,
+      startWindowClosed: false,
+      startWindowReason: null,
+      alarmActive: false,
+      alarmType: null,
+      alarmReason: null,
+      alarmTargetUserId: null,
+    });
+
+    this.scheduleHandoverTimers(nowMs);
+    this.logOncallReadiness(user);
+
+    if (this.onStartAutomation) {
+      try {
+        this.onStartAutomation({
+          endTime: effectiveEndMs,
+          dutyEngineer: this.activeSession.dutyEngineer,
+          selectedClients: selection.clientIds,
+          preserveHourlyBuckets: false,
+        });
+      } catch (err) {
+        logger.error(`Error resuming automation worker after patch: ${err.message}`);
+      }
+    }
+
+    return { resumed: true, session: this.getActiveSession() };
+  }
+
   clearMissedStartTimer() {
     if (this.missedStartTimer) {
       clearTimeout(this.missedStartTimer);
@@ -871,9 +1057,9 @@ class HandoverManager {
 }
 
 let instance = null;
-function getHandoverManager(db) {
+function getHandoverManager(db, logStore) {
   if (!instance || db) {
-    instance = new HandoverManager(db);
+    instance = new HandoverManager(db, logStore);
   }
   return instance;
 }

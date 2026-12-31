@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const audio = require('./desktopAudio');
+const { isOperationalEngineerRole } = require('./db/database');
 const path = require('path');
 const axios = require('axios');
 const logger = require('./logger');
@@ -234,11 +235,11 @@ function resolveTargetWebhooks(options = {}) {
     const uniqueIds = [...new Set(options.userIds.filter(Boolean))];
     for (const uid of uniqueIds) {
       const u = db ? db.getUserById(uid) : null;
-      if (!u || !u.active || u.role !== 'DUTY_ENGINEER') continue;
+      if (!u || !u.active || !isOperationalEngineerRole(u.role)) continue;
       if (isValidHttpUrl(u.oncall_webhook_url)) {
         addTarget(u.oncall_webhook_url, `${u.name} (@${u.username})`, u);
       } else {
-        logger.warn(`Duty Engineer ${u.name} (@${u.username}) has no personal Grafana Cloud OnCall webhook configured.`);
+        logger.warn(`Engineer ${u.name} (@${u.username}) has no personal Grafana Cloud OnCall webhook configured.`);
       }
     }
     return targets;
@@ -246,11 +247,11 @@ function resolveTargetWebhooks(options = {}) {
 
   if (options.userId) {
     const u = db ? db.getUserById(options.userId) : null;
-    if (u && u.role === 'DUTY_ENGINEER' && isValidHttpUrl(u.oncall_webhook_url)) {
+    if (u && isOperationalEngineerRole(u.role) && isValidHttpUrl(u.oncall_webhook_url)) {
       addTarget(u.oncall_webhook_url, `${u.name} (@${u.username})`, u);
     } else if (u) {
       logger.warn(
-        `Duty Engineer ${u.name} (@${u.username}) has no personal Grafana Cloud OnCall webhook configured.`
+        `Engineer ${u.name} (@${u.username}) has no personal Grafana Cloud OnCall webhook configured.`
       );
     }
     return targets;

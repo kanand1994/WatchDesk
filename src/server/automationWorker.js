@@ -443,9 +443,29 @@ class AutomationWorker {
   }
 
   _pushIncidentCallReport(report) {
-    this.incidentCallReports.unshift(report);
-    if (this.incidentCallReports.length > 25) {
-      this.incidentCallReports.length = 25;
+    try {
+      const db = this._getDb();
+      if (db && typeof db.saveIncidentCallReport === 'function') {
+        db.saveIncidentCallReport(report, 24);
+        this.incidentCallReports = db.getRecentIncidentCallReports(24);
+        broadcaster.updateStatus({ incidentCallReports: [...this.incidentCallReports] });
+        return;
+      }
+    } catch (_) {}
+
+    const cutoffMs = Date.now() - 24 * 3600000;
+    const createdMs = Number.isFinite(Number(report?.incidentCreatedAtMs))
+      ? Number(report.incidentCreatedAtMs)
+      : (Date.parse(report?.checkedAt) || Date.now());
+    this.incidentCallReports = [
+      report,
+      ...this.incidentCallReports.filter((r) => {
+        const ts = Number.isFinite(Number(r?.incidentCreatedAtMs)) ? Number(r.incidentCreatedAtMs) : Date.parse(r?.checkedAt);
+        return Number.isFinite(ts) && ts >= cutoffMs;
+      }),
+    ];
+    if (createdMs < cutoffMs) {
+      this.incidentCallReports.shift();
     }
     broadcaster.updateStatus({ incidentCallReports: [...this.incidentCallReports] });
   }
@@ -485,6 +505,8 @@ class AutomationWorker {
           status: 'TABLE_PARSE_FAILED',
           callsMade: null,
           calledNumbers: [],
+          incidentCreatedAtMs: Number.isFinite(Number(email?.incidentCreatedAtMs)) ? Number(email.incidentCreatedAtMs) : (email?.receivedMs || Date.now()),
+          incidentCreatedAtRaw: email?.incidentCreatedAtRaw || '',
           summary: msg,
           checkedAt: new Date().toISOString(),
         });
@@ -505,11 +527,16 @@ class AutomationWorker {
           this.processedCallCheckEvents.delete(oldest);
         }
 
+        const effectiveCreatedAtMs = Number.isFinite(Number(row.incidentCreatedAtMs))
+          ? Number(row.incidentCreatedAtMs)
+          : (Number.isFinite(Number(email?.receivedMs)) ? Number(email.receivedMs) : Date.now());
+        const effectiveCreatedAtRaw = String(row.incidentCreatedAtRaw || email?.incidentCreatedAtRaw || '');
+
         try {
           const res = await verifyIncidentAndCountOutboundCalls({
             eventId: cleanEventId,
             emailExtension: row.extension || '',
-            incidentCreatedAtMs: row.incidentCreatedAtMs || email.receivedMs,
+            incidentCreatedAtMs: effectiveCreatedAtMs,
             portalEmail,
             portalUrl,
             incidentViewerUrl,
@@ -544,6 +571,8 @@ class AutomationWorker {
             calledNumbers: res.calledNumbers || [],
             startTimeIst: res.startTimeIst || null,
             endTimeIst: res.endTimeIst || null,
+            incidentCreatedAtMs: effectiveCreatedAtMs,
+            incidentCreatedAtRaw: effectiveCreatedAtRaw,
             summary,
             checkedAt: new Date().toISOString(),
           });
@@ -570,6 +599,8 @@ class AutomationWorker {
             status: 'CHECK_FAILED',
             callsMade: null,
             calledNumbers: [],
+            incidentCreatedAtMs: effectiveCreatedAtMs,
+            incidentCreatedAtRaw: effectiveCreatedAtRaw,
             summary: errMsg,
             checkedAt: new Date().toISOString(),
           });
@@ -904,10 +935,21 @@ class AutomationWorker {
     this.alertedPortalEvents = new Set();
     if (!preserveHourlyBuckets) {
       this.hourlyBuckets = new Map();
-      this.incidentCallReports = [];
     } else {
       this._pruneOldBuckets();
     }
+    try {
+      const db = this._getDb();
+      if (db && typeof db.getRecentIncidentCallReports === 'function') {
+        this.incidentCallReports = db.getRecentIncidentCallReports(24);
+        for (const r of this.incidentCallReports) {
+          if (r.eventId && (r.status === 'COMPLETED' || r.status === 'NO_EXTENSION')) {
+            const clientSlug = String(r.clientName || r.mailbox || 'mt').toLowerCase();
+            this.processedCallCheckEvents.add(`${clientSlug}|${String(r.eventId).toLowerCase()}`);
+          }
+        }
+      }
+    } catch (_) {}
 
     const settings = getSettings(true);
     const requestedClients = selectedClients !== undefined

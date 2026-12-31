@@ -2492,3 +2492,360 @@ input:focus {
   color: var(--rose-text);
   border: 1px solid var(--rose-border);
 }
+
+/* ── AI Roster Planner & Backup Badges ───────────────────────────────────── */
+.ai-textarea {
+  width: 100%;
+  padding: 0.6rem 0.78rem;
+  background: var(--bg-input);
+  border: 1px solid var(--border-default);
+  border-bottom: 1.5px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 0.86rem;
+  line-height: 1.45;
+  resize: vertical;
+  outline: none;
+}
+
+.ai-textarea:focus {
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 1px var(--border-focus);
+}
+
+.ai-pool-box {
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 0.7rem 0.9rem;
+  margin-bottom: 0.95rem;
+}
+
+.ai-pool-title {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: 0.45rem;
+}
+
+.ai-pool-chips,
+.ai-fairness-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.ai-fairness-section {
+  margin-bottom: 0.85rem;
+}
+
+.ai-fairness-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 0.35rem 0.65rem;
+  font-size: 0.78rem;
+}
+
+.ai-clarification-box {
+  background: var(--accent-primary-subtle);
+  border: 1px solid var(--indigo-border);
+  border-radius: var(--radius-md);
+  padding: 0.85rem 1rem;
+  margin-bottom: 0.95rem;
+}
+
+.ai-preview-tabs {
+  display: flex;
+  gap: 0.5rem;
+  margin-bottom: 0.35rem;
+}
+
+.roster-backup-pill {
+  display: inline-block;
+  font-size: 0.64rem;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: var(--radius-full);
+  background: var(--amber-subtle);
+  color: var(--amber-text);
+  border: 1px solid var(--amber-border);
+  margin-left: 0.35rem;
+  vertical-align: middle;
+}
+
+.ai-saved-prompts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  max-height: 170px;
+  overflow-y: auto;
+}
+
+.ai-saved-prompts-empty {
+  font-size: 0.79rem;
+  color: var(--text-muted);
+}
+
+.ai-saved-prompt-item {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 0.55rem 0.7rem;
+}
+
+.ai-saved-prompt-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.25rem;
+}
+
+.ai-saved-prompt-meta {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.ai-saved-prompt-text {
+  font-size: 0.81rem;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.4;
+}
+
+.ai-saved-prompt-answers {
+  margin-top: 0.3rem;
+  padding-top: 0.3rem;
+  border-top: 1px dashed var(--border-subtle);
+  font-size: 0.77rem;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ── Top-Right Ticket Notification Bell ──────────────────────────────────── */
+.ticket-bell-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.ticket-bell-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.ticket-bell-btn:hover {
+  background: var(--accent-primary-subtle);
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+}
+
+.ticket-bell-btn svg {
+  width: 16px;
+  height: 16px;
+}
+
+.ticket-bell-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: var(--radius-full);
+  background: var(--rose);
+  color: #ffffff;
+  font-size: 0.65rem;
+  font-weight: 700;
+  line-height: 17px;
+  text-align: center;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+
+.ticket-bell-dropdown {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: 340px;
+  max-width: 90vw;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  z-index: 150;
+  overflow: hidden;
+}
+
+.ticket-bell-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.65rem 0.85rem;
+  background: var(--bg-surface-elevated);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 0.82rem;
+}
+
+.ticket-bell-list {
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.ticket-bell-item {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 0.68rem 0.85rem;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+  font-family: var(--font-sans);
+}
+
+.ticket-bell-item:hover {
+  background: var(--accent-primary-subtle);
+}
+
+.ticket-bell-item:last-child {
+  border-bottom: none;
+}
+
+.ticket-bell-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.ticket-bell-item-title {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ticket-bell-item-meta {
+  font-size: 0.72rem;
+  color: var(--text-tertiary);
+}
+
+.ticket-bell-empty {
+  padding: 1.15rem 0.85rem;
+  text-align: center;
+  font-size: 0.8rem;
+  color: var(--text-tertiary);
+}
+
+/* ── Ticket Monitoring & SOP Viewer ──────────────────────────────────────── */
+.tickets-filter-bar {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.85rem;
+  flex-wrap: wrap;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 0.85rem 1rem;
+  margin-bottom: 1rem;
+  box-shadow: var(--shadow-sm);
+}
+
+.ticket-detail-desc {
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 0.75rem 0.9rem;
+  font-size: 0.84rem;
+  color: var(--text-primary);
+  line-height: 1.55;
+  max-height: 220px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.sop-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-top: 0.45rem;
+}
+
+.sop-pdf-container {
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: #f3f2f1;
+}
+
+.sop-pdf-frame {
+  width: 100%;
+  height: 74vh;
+  min-height: 520px;
+  border: none;
+  display: block;
+}
+
+.sop-doc-viewer {
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 1.5rem 1.75rem;
+  line-height: 1.65;
+  color: var(--text-primary);
+  max-height: 74vh;
+  overflow-y: auto;
+}
+
+.sop-doc-viewer h1,
+.sop-doc-viewer h2,
+.sop-doc-viewer h3,
+.sop-doc-viewer h4 {
+  color: var(--accent-primary);
+  margin: 1rem 0 0.45rem;
+}
+
+.sop-doc-viewer h1:first-child,
+.sop-doc-viewer h2:first-child {
+  margin-top: 0;
+}
+
+.sop-doc-viewer p {
+  margin-bottom: 0.65rem;
+}
+
+.sop-doc-viewer .sop-spacer {
+  height: 0.45rem;
+  margin: 0;
+}
+
+.sop-doc-viewer ul.sop-list {
+  margin: 0.35rem 0 0.75rem 1.4rem;
+}
+
+.sop-doc-viewer li.sop-list-item {
+  margin-bottom: 0.25rem;
+}

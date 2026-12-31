@@ -1166,7 +1166,7 @@ test('all three fixed roster boundaries (11:55-12:00, 19:55-20:00, 03:55-04:00 I
   // 4. End-to-end handover across 11:55-12:00 aligns incoming shift to 20:00
   const db = new AutomationDb(':memory:');
   const hm = new HandoverManager(db);
-  hm.setAutomationHooks({ start: () => {}, stop: async () => {} });
+  hm.setAutomationHooks({ start: () => { }, stop: async () => { } });
   const eng1 = makeEngineerReady(db, 'engineer1');
   const eng2 = makeEngineerReady(db, 'engineer2');
   assignSlotPair(db, eng1.id, eng2.id, istTime(2026, 12, 18, 10, 0));
@@ -2187,7 +2187,7 @@ test('permanent user deletion and date-aware weekly roster reassignment + templa
   const hm = getHandoverManager();
   const origStart = hm.onStartAutomation;
   const origStop = hm.onStopAutomation;
-  hm.setAutomationHooks({ start: () => {}, stop: async () => {} });
+  hm.setAutomationHooks({ start: () => { }, stop: async () => { } });
 
   const db = getDb();
   const adminRow = db.getUserByUsername('admin');
@@ -2347,8 +2347,8 @@ test('permanent user deletion and date-aware weekly roster reassignment + templa
   hm.setAutomationHooks({ start: origStart, stop: origStop });
 });
 
-test('Teams message delivery verification catches stuck/failed messages and succeeds only when rendered in chat', async () => {
-  const { verifyTeamsMessageDelivered } = require('../src/teamsNotifier');
+test('Teams message delivery verification catches stuck/failed/empty-circle messages and succeeds only when actually delivered', async () => {
+  const { verifyTeamsMessageDelivered, countMessageOccurrences } = require('../src/teamsNotifier');
 
   const msg = '01:00AM, 10 Oct 26 No Incident reported (MT)';
 
@@ -2379,6 +2379,47 @@ test('Teams message delivery verification catches stuck/failed messages and succ
   await assert.rejects(
     () => verifyTeamsMessageDelivered(stuckPage, stuckCompose, msg, 0, { timeoutMs: 600 }),
     /stuck or unverified/i
+  );
+
+  // 4. Rejects when optimistic bubble remains in "Sending" (empty circle) state
+  const pendingEntries = [{ text: msg, pending: true, failed: false, delivered: false }];
+  assert.equal(countMessageOccurrences(pendingEntries, msg, { excludePending: true }), 0);
+  const pendingOnlyPage = { evaluate: async () => pendingEntries };
+  await assert.rejects(
+    () => verifyTeamsMessageDelivered(pendingOnlyPage, emptyCompose, msg, 0, { timeoutMs: 650 }),
+    /Sending.*empty circle/i
+  );
+
+  // 5. Waits while in-flight network POST or pending DOM status finishes, then succeeds when confirmed Sent
+  let stage = 0;
+  const transitioningPage = {
+    evaluate: async () => {
+      stage += 1;
+      if (stage < 3) return [{ text: msg, pending: true, failed: false, delivered: false }];
+      return [{ text: msg, pending: false, failed: false, delivered: true }];
+    },
+  };
+  assert.equal(
+    await verifyTeamsMessageDelivered(transitioningPage, emptyCompose, msg, 0, {
+      timeoutMs: 4000,
+      baselinePostCount: 0,
+      getNetworkState: () => (
+        stage < 3
+          ? { inFlightCount: 1, confirmedCount: 0, failedError: null }
+          : { inFlightCount: 0, confirmedCount: 1, failedError: null }
+      ),
+    }),
+    true
+  );
+
+  // 6. Immediately rejects if network POST fails
+  await assert.rejects(
+    () => verifyTeamsMessageDelivered(okPage, emptyCompose, msg, 0, {
+      timeoutMs: 2000,
+      baselinePostCount: 0,
+      getNetworkState: () => ({ inFlightCount: 0, confirmedCount: 0, failedError: 'HTTP 401' }),
+    }),
+    /network send failed/i
   );
 });
 
@@ -2589,7 +2630,7 @@ test('portal unresolved Event ID repeats reminder every 5m without duplicate OnC
     assert.equal(targets[0].includeYesterday, true);
   } finally {
     testDb.close();
-    try { fs.rmSync(tmpDbPath, { force: true }); } catch (_) {}
+    try { fs.rmSync(tmpDbPath, { force: true }); } catch (_) { }
   }
 });
 
@@ -2749,7 +2790,7 @@ test('browser audio topbar arming and alarm playback activate cleanly for target
 test('5-min shift start lockout blocks starts after :05 except Admin reassignment or mid-shift server restart', async () => {
   const db = new AutomationDb(':memory:');
   const hm = new HandoverManager(db);
-  hm.setAutomationHooks({ start: () => {}, stop: async () => {} });
+  hm.setAutomationHooks({ start: () => { }, stop: async () => { } });
 
   const eng1 = makeEngineerReady(db, 'engineer1');
   const eng2 = makeEngineerReady(db, 'engineer2');
@@ -2813,7 +2854,7 @@ test('5-min shift start lockout blocks starts after :05 except Admin reassignmen
 test('self-claimed handover without request records HANDOVER_NOT_GIVEN and HANDOVER_SELF_CLAIMED in Audit Trail', async () => {
   const db = new AutomationDb(':memory:');
   const hm = new HandoverManager(db);
-  hm.setAutomationHooks({ start: () => {}, stop: async () => {} });
+  hm.setAutomationHooks({ start: () => { }, stop: async () => { } });
 
   const eng1 = makeEngineerReady(db, 'engineer1');
   const eng2 = makeEngineerReady(db, 'engineer2');
@@ -2842,23 +2883,23 @@ test('self-claimed handover without request records HANDOVER_NOT_GIVEN and HANDO
   }
 });
 
-test('release version v2.0 exposed by API, left-rail Info popup for all users, and Admin Dashboard-only 5s auto-refresh pill', async () => {
+test('release version v2.4 exposed by API, left-rail Info popup for all users, and Admin Dashboard-only 5s auto-refresh pill', async () => {
   const { chromium } = require('playwright');
   const pkg = require('../package.json');
-  assert.equal(pkg.releaseVersion, '2.0');
-  assert.equal(pkg.version, '2.0.0');
+  assert.equal(pkg.releaseVersion, '2.4');
+  assert.equal(pkg.version, '2.4.0');
   assert.equal(pkg.patchNumber, undefined);
   assert.equal(fs.existsSync(path.join(__dirname, '..', 'PATCH')), false);
 
   const healthRes = await simulateRequest('/api/health');
   assert.equal(healthRes.status, 200);
-  assert.equal(healthRes.body.version, '2.0');
+  assert.equal(healthRes.body.version, '2.4');
   assert.equal(healthRes.body.patchNumber, undefined);
-  assert.equal(healthRes.body.versionLabel, 'v2.0');
+  assert.equal(healthRes.body.versionLabel, 'v2.4');
 
   const statusRes = await simulateRequest('/api/status');
   assert.equal(statusRes.status, 200);
-  assert.equal(statusRes.body.versionInfo?.label, 'v2.0');
+  assert.equal(statusRes.body.versionInfo?.label, 'v2.4');
 
   const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'));
   const styleCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'));
@@ -3022,7 +3063,7 @@ test('OTP polling rejects stale top-row verification emails, skips already-used 
             newPage: async () => page,
           };
         }
-        if (id === './logger') return new Proxy({}, { get: () => () => {} });
+        if (id === './logger') return new Proxy({}, { get: () => () => { } });
         return realEmReq(id);
       },
       module: { exports: {} },
@@ -3258,7 +3299,7 @@ test('email incident table extraction, IST-1m filter window, international call 
     });
 
     const pMocks = {
-      './logger': new Proxy({}, { get: () => () => {} }),
+      './logger': new Proxy({}, { get: () => () => { } }),
       './config': {
         getSettings: () => ({
           clients: [{
@@ -3276,7 +3317,7 @@ test('email incident table extraction, IST-1m filter window, international call 
       './browserSession': {
         createIsolatedPortalContext: async () => ({
           newPage: async () => page,
-          close: async () => {},
+          close: async () => { },
         }),
       },
       './emailMonitor': {
@@ -3354,17 +3395,17 @@ test('email incident table extraction, IST-1m filter window, international call 
   const statusUpdates = [];
   let currentBroadcasterStatus = { alarmActive: false, alarmReason: null };
   const wMocks = {
-    '../logger': new Proxy({}, { get: () => () => {} }),
+    '../logger': new Proxy({}, { get: () => () => { } }),
     '../networkMonitor': { isInternetAvailable: async () => true },
-    '../alarmPlayer': { triggerFullAlarm: async () => {}, stopAlarm() {} },
-    '../browserSession': { closeBrowser: async () => {}, setActiveSessionUser() {} },
+    '../alarmPlayer': { triggerFullAlarm: async () => { }, stopAlarm() { } },
+    '../browserSession': { closeBrowser: async () => { }, setActiveSessionUser() { } },
     './broadcaster': {
       getStatus: () => currentBroadcasterStatus,
       updateStatus: (patch) => {
         currentBroadcasterStatus = { ...currentBroadcasterStatus, ...patch };
         statusUpdates.push(patch);
       },
-      clearFrames() {},
+      clearFrames() { },
     },
     '../portalChecker': {
       checkMultiplePortalIncidents: async () => [],
@@ -3392,16 +3433,16 @@ test('email incident table extraction, IST-1m filter window, international call 
           found: true,
           emails: [{
             convId: 'conv-call-1',
-            subject: 'Active Security Incident Detected until 12-23-2026 12:36:59',
-            receivedMs: dec23Utc,
+            subject: 'Active Security Incident Detected until 12-30-2026 12:36:59',
+            receivedMs: Date.now() - 60000,
             reportRows: [{
               eventId: '438bee69-5dcc-4601-b169-1f282f59d8be',
               extension: '4007',
-              incidentCreatedAtRaw: 'Wed Dec 23 2026 12:36:56 GMT+0000',
-              incidentCreatedAtMs: dec23Utc,
+              incidentCreatedAtRaw: new Date(Date.now() - 60000).toUTCString(),
+              incidentCreatedAtMs: Date.now() - 60000,
             }],
           }],
-          coverage: { start: dec23Utc - 120000, end: dec23Utc + 60000 },
+          coverage: { start: Date.now() - 180000, end: Date.now() },
         },
       }],
     },
@@ -3498,5 +3539,1218 @@ test('email incident table extraction, IST-1m filter window, international call 
     assert.deepEqual(chips, ['+447911123456', '919876543210']);
   } finally {
     await uiBrowser.close();
+  }
+});
+
+test('UI self-destruct triggers and /api/system/destroy endpoint are completely removed while Info popup still works', async () => {
+  const { chromium } = require('playwright');
+  const db = getDb();
+  const adminRow = db.getUserByUsername('admin');
+  const adminTotp = (adminRow && adminRow.totp_enabled && adminRow.totp_secret) ? generateTotp(adminRow.totp_secret) : undefined;
+  const adminLogin = await simulateRequest('/api/auth/login', {
+    method: 'POST',
+    body: { username: 'admin', password: 'Admin@123', totpCode: adminTotp },
+  });
+  const adminToken = adminLogin.body.token;
+
+  const destroyAdminRes = await simulateRequest('/api/system/destroy', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(destroyAdminRes.status, 404);
+
+  const destroyKeyRes = await simulateRequest('/api/system/destroy', {
+    method: 'POST',
+    body: { recoveryKey: 'anything' },
+  });
+  assert.equal(destroyKeyRes.status, 404);
+
+  const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'));
+  const styleCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'));
+  const appJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'));
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    let destroyRequests = 0;
+    await page.route('**/*', async (route) => {
+      const u = route.request().url();
+      if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
+      if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
+      if (u.includes('/api/system/destroy')) {
+        destroyRequests += 1;
+        return route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: 'Route not found' }) });
+      }
+      if (u.includes('/api/auth/me')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 1, username: 'admin', name: 'Admin', role: 'ADMIN', totpEnabled: true }, versionInfo: { version: '2.4', label: 'v2.4' } }) });
+      }
+      if (u.includes('/api/status')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null } }) });
+      }
+      if (u.includes('/api/')) {
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ users: [], settings: { clients: [] }, roster: { days: [], slots: [] }, audits: [] }) });
+      }
+      return route.fulfill({ status: 200, contentType: 'text/html', body: indexHtml });
+    });
+
+    // 1. Login page 31-click on Watch Desk badge does nothing destructive and no recovery modal exists
+    await page.goto('http://watchdesk.test/', { waitUntil: 'networkidle' });
+    assert.equal(await page.locator('#loginRecoveryModal').count(), 0);
+    const badgeBox = await page.locator('#loginLogoBadge').boundingBox();
+    for (let i = 0; i < 35; i++) {
+      await page.mouse.click(badgeBox.x + badgeBox.width / 2, badgeBox.y + badgeBox.height / 2);
+    }
+    assert.equal(destroyRequests, 0);
+    assert.equal(await page.isVisible('#loginModal'), true);
+
+    // 2. Admin 25-click on Info button opens normal Info modal without logout or destroy request
+    await page.addInitScript(() => localStorage.setItem('incident_auth_token', 'fake-admin'));
+    await page.goto('http://watchdesk.test/', { waitUntil: 'networkidle' });
+    const infoBox = await page.locator('#appInfoBtn').boundingBox();
+    for (let i = 0; i < 25; i++) {
+      await page.mouse.click(infoBox.x + infoBox.width / 2, infoBox.y + infoBox.height / 2);
+    }
+    assert.equal(destroyRequests, 0);
+    assert.equal(await page.isVisible('#appInfoModal'), true);
+    assert.equal(Boolean(await page.evaluate(() => localStorage.getItem('incident_auth_token'))), true);
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+});
+
+test('Backup Engineer role, legacy DB migration, mandatory reassignment reason, and mid-shift takeover', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const legacyDbPath = path.join(os.tmpdir(), `watch-desk-legacy-${Date.now()}.db`);
+  try {
+    // 1. Create a legacy DB lacking BACKUP_ENGINEER in CHECK constraint and lacking is_backup
+    const rawDb = new DatabaseSync(legacyDbPath);
+    rawDb.exec(`
+      CREATE TABLE users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        email TEXT NOT NULL,
+        role TEXT NOT NULL CHECK(role IN ('ADMIN', 'DUTY_ENGINEER')),
+        password_hash TEXT NOT NULL,
+        password_salt TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO users (username, name, email, role, password_hash, password_salt, active, created_at)
+      VALUES ('admin', 'Admin', 'admin@test.com', 'ADMIN', 'h', 's', 1, '2026-01-01T00:00:00Z');
+    `);
+    rawDb.close();
+
+    const migratedDb = new AutomationDb(legacyDbPath);
+    const backupId = migratedDb.createUser('backup_only', 'Backup Bob', 'bob@test.com', 'BACKUP_ENGINEER', 'Backup@123', 0, '', 45, false);
+    const backupUser = migratedDb.getUserById(backupId);
+    assert.equal(backupUser.role, 'BACKUP_ENGINEER');
+    assert.equal(backupUser.is_backup, 1);
+
+    const adminUser = migratedDb.getUserByUsername('admin');
+    migratedDb.updateUser(adminUser.id, { isBackup: true });
+    assert.equal(migratedDb.getUserById(adminUser.id).is_backup, 0, 'Admin cannot be made Backup Engineer');
+    migratedDb.close();
+  } finally {
+    try { fs.unlinkSync(legacyDbPath); } catch (_) { }
+  }
+
+  // 2. Full API + Handover flow on shared test DB
+  const db = getDb();
+  const { getHandoverManager } = require('../src/server/handoverManager');
+  const hm = getHandoverManager();
+  const origStart = hm.onStartAutomation;
+  const origStop = hm.onStopAutomation;
+  let stopCount = 0;
+  hm.setAutomationHooks({ start: () => { }, stop: async () => { stopCount += 1; } });
+
+  const admin = db.getUserByUsername('admin');
+  const adminToken = createToken({ id: admin.id, username: admin.username, name: admin.name, role: 'ADMIN' }, 3600);
+  const eng1 = makeEngineerReady(db, 'engineer1');
+  const eng2 = makeEngineerReady(db, 'engineer2');
+
+  let backupOnlyId = null;
+  const { cur } = assignSlotPair(db, eng1.id, eng2.id);
+
+  try {
+    // Create standalone Backup Engineer + mark engineer2 as Duty + Backup
+    const createRes = await simulateRequest('/api/users', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {
+        username: 'backup1',
+        name: 'Sam Backup',
+        email: 'sam@assertion.cloud',
+        role: 'BACKUP_ENGINEER',
+        password: 'TempBackup123',
+      },
+    });
+    assert.equal(createRes.status, 201);
+    backupOnlyId = createRes.body.id;
+
+    const toggleBackupRes = await simulateRequest(`/api/users/${eng2.id}`, {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { isBackup: true },
+    });
+    assert.equal(toggleBackupRes.status, 200);
+    assert.equal(toggleBackupRes.body.user.is_backup, true);
+
+    // Standalone Backup Engineer cannot be scheduled on recurring weekly template
+    const tplRes = await simulateRequest('/api/roster/slot', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {
+        dayOfWeek: cur.dayOfWeek,
+        startTime: cur.startTime,
+        userId: backupOnlyId,
+        scope: 'template',
+      },
+    });
+    assert.equal(tplRes.status, 400);
+    assert.match(tplRes.body.error, /Standalone Backup Engineers/i);
+
+    // Replacing an assigned Duty Engineer on a date WITHOUT a reason must be rejected
+    const noReasonRes = await simulateRequest('/api/roster/slot', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {
+        shiftDate: cur.shiftDate,
+        startTime: cur.startTime,
+        userId: backupOnlyId,
+        scope: 'date',
+        reason: '',
+      },
+    });
+    assert.equal(noReasonRes.status, 400);
+    assert.match(noReasonRes.body.error, /reason is required/i);
+
+    // Engineer 1 starts shift, then becomes unavailable mid-shift -> Admin reassigns live slot to Backup Engineer
+    hm.now = () => cur.slotStartMs + 2 * 60000;
+    hm.startShift(eng1);
+    assert.equal(hm.getActiveSession().dutyEngineer.id, eng1.id);
+
+    const readyBackup = makeEngineerReady(db, 'backup1');
+    const reassignRes = await simulateRequest('/api/roster/slot', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {
+        shiftDate: cur.shiftDate,
+        startTime: cur.startTime,
+        userId: readyBackup.id,
+        scope: 'date',
+        reason: 'Medical emergency mid-shift',
+      },
+    });
+    assert.equal(reassignRes.status, 200);
+    assert.equal(hm.getActiveSession(), null, 'Previous running shift must stop cleanly on live reassignment');
+    assert.ok(stopCount >= 1);
+
+    const updatedSlot = reassignRes.body.roster.slots.find(
+      (s) => s.shiftDate === cur.shiftDate && s.startTime === cur.startTime
+    );
+    assert.equal(updatedSlot.userId, readyBackup.id);
+    assert.equal(updatedSlot.isOverride, true);
+    assert.equal(updatedSlot.isBackupAssignment, true);
+    assert.equal(updatedSlot.reason, 'Medical emergency mid-shift');
+
+    // Backup Engineer can now start the shift even past the 5-minute :05 grace window
+    hm.now = () => cur.slotStartMs + 20 * 60000;
+    const backupToken = createToken({ id: readyBackup.id, username: readyBackup.username, name: readyBackup.name, role: 'BACKUP_ENGINEER' }, 3600);
+    const startRes = await simulateRequest('/api/shift/start', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${backupToken}` },
+      body: { mode: 'roster_slot', selectedClients: ['mt'] },
+    });
+    assert.equal(startRes.status, 200);
+    assert.equal(hm.getActiveSession().dutyEngineer.id, readyBackup.id);
+
+    await hm.stopShift(readyBackup, 'Test cleanup');
+
+    // Existing Duty Engineer assigned as Backup Engineer (eng2) can also replace a scheduled engineer with reason and start
+    const dutyBackupReassignRes = await simulateRequest('/api/roster/slot', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {
+        shiftDate: cur.shiftDate,
+        startTime: cur.startTime,
+        userId: eng2.id,
+        scope: 'date',
+        reason: 'Backup coverage by existing Duty Engineer',
+      },
+    });
+    assert.equal(dutyBackupReassignRes.status, 200);
+    const dutyBackupSlot = dutyBackupReassignRes.body.roster.slots.find(
+      (s) => s.shiftDate === cur.shiftDate && s.startTime === cur.startTime
+    );
+    assert.equal(dutyBackupSlot.userId, eng2.id);
+    assert.equal(dutyBackupSlot.isOverride, true);
+    assert.equal(dutyBackupSlot.isBackupAssignment, true);
+    assert.equal(dutyBackupSlot.reason, 'Backup coverage by existing Duty Engineer');
+    const eng2Token = createToken({ id: eng2.id, username: eng2.username, name: eng2.name, role: 'DUTY_ENGINEER' }, 3600);
+    const eng2StartRes = await simulateRequest('/api/shift/start', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${eng2Token}` },
+      body: { mode: 'roster_slot', selectedClients: ['mt'] },
+    });
+    assert.equal(eng2StartRes.status, 200);
+    assert.equal(hm.getActiveSession().dutyEngineer.id, eng2.id);
+    await hm.stopShift(eng2, 'Test cleanup');
+  } finally {
+    db.clearRosterOverride(cur.shiftDate, cur.startTime);
+    db.updateUser(eng2.id, { isBackup: false });
+    if (backupOnlyId) {
+      db.permanentlyDeleteUser(backupOnlyId);
+    }
+    hm.now = () => Date.now();
+    hm.setAutomationHooks({ start: origStart, stop: origStop });
+  }
+});
+
+test('AI settings masking, OpenRouter 2-week roster clarification, preview fairness, and UI gating', async () => {
+  const { setAiHttpPost } = require('../src/server/aiRoster');
+  const { chromium } = require('playwright');
+  const db = getDb();
+  const admin = db.getUserByUsername('admin');
+  const eng1 = db.getUserByUsername('engineer1');
+  const eng2 = db.getUserByUsername('engineer2');
+  const adminToken = createToken({ id: admin.id, username: admin.username, name: admin.name, role: 'ADMIN' }, 3600);
+
+  // Create a standalone backup engineer to verify they are excluded from normal AI scheduling pool
+  const backupOnlyId = db.createUser('ai_backup_excl', 'Backup Excluded', 'bexcl@test.com', 'BACKUP_ENGINEER', 'Backup@123', 0);
+
+  try {
+    // Clear any existing AI key
+    await simulateRequest('/api/settings', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { clearAiApiKey: true },
+    });
+
+    const settingsBefore = await simulateRequest('/api/settings', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(settingsBefore.status, 200);
+    assert.equal(settingsBefore.body.settings.aiApiKeyConfigured, false);
+    assert.equal(settingsBefore.body.settings.aiApiKey, undefined);
+
+    // Generating without API key must fail
+    const noKeyRes = await simulateRequest('/api/roster/ai-generate', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { prompt: 'Make a fair roster' },
+    });
+    assert.equal(noKeyRes.status, 400);
+    assert.match(noKeyRes.body.error, /API key is not configured/i);
+
+    // Save OpenRouter API key and verify masking
+    const saveKeyRes = await simulateRequest('/api/settings', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { aiApiKey: 'sk-or-v1-test_secret_123' },
+    });
+    assert.equal(saveKeyRes.status, 200);
+    assert.equal(saveKeyRes.body.settings.aiApiKeyConfigured, true);
+    assert.equal(saveKeyRes.body.settings.aiApiKey, undefined);
+
+    const capturedCalls = [];
+    setAiHttpPost(async (url, data, cfg) => {
+      capturedCalls.push({ url, data, auth: cfg?.headers?.Authorization, headers: cfg?.headers });
+      const userText = data?.messages?.[1]?.content || '';
+      if (userText.includes('Respond with {"ok": true}')) {
+        // Simulate OpenRouter upstream rejecting response_format once to exercise fallback retry
+        if (url.includes('openrouter.ai') && data?.response_format) {
+          const err = new Error('Provider returned error');
+          err.response = { status: 400, data: { error: { message: 'response_format is not supported by this model' } } };
+          throw err;
+        }
+        return { data: { choices: [{ message: { content: '{"ok": true}' } }] } };
+      }
+      if (!userText.includes('Admin Availability Clarification Answer') && !userText.includes('confirmed everyone is available')) {
+        return {
+          data: {
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  status: 'needs_clarification',
+                  message: `Please specify who is unavailable and when among: ${eng1.name}, ${eng2.name}.`,
+                }),
+              },
+            }],
+          },
+        };
+      }
+      // Build a balanced 42-slot schedule across Current Week + Next Week
+      const dateLines = userText.match(/\d{4}-\d{2}-\d{2} \([^)]+\)/g) || [];
+      const dates = dateLines.map((l) => l.slice(0, 10));
+      const slots = ['12:00', '20:00', '04:00'];
+      const assignments = [];
+      let idx = 0;
+      for (const d of dates) {
+        for (const s of slots) {
+          assignments.push({ shiftDate: d, startTime: s, userId: idx % 2 === 0 ? eng1.id : eng2.id });
+          idx += 1;
+        }
+      }
+      return {
+        data: {
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                status: 'ready',
+                summary: 'Balanced 21 shifts each across 2 weeks with zero consecutive overlaps.',
+                warnings: [],
+                assignments,
+              }),
+            },
+          }],
+        },
+      };
+    });
+
+    const testAiRes = await simulateRequest('/api/settings/test-ai', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {},
+    });
+    assert.equal(testAiRes.status, 200);
+    assert.equal(testAiRes.body.provider, 'openrouter');
+    assert.equal(testAiRes.body.model, 'openrouter/free');
+    assert.equal(capturedCalls.length, 2);
+    assert.equal(capturedCalls[0].url, 'https://openrouter.ai/api/v1/chat/completions');
+    assert.equal(capturedCalls[0].auth, 'Bearer sk-or-v1-test_secret_123');
+    assert.equal(capturedCalls[0].headers['X-Title'], 'Watch Desk');
+    assert.ok(capturedCalls[0].headers['HTTP-Referer']);
+    assert.ok(capturedCalls[0].data.response_format);
+    assert.equal(capturedCalls[1].data.response_format, undefined);
+
+    // Step 1: Prompt without availability triggers clarification listing Duty Engineers (excluding standalone backup)
+    const clarifyRes = await simulateRequest('/api/roster/ai-generate', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { prompt: 'Make a fair roster with no overlap', weekStart: '2026-12-28' },
+    });
+    assert.equal(clarifyRes.status, 200);
+    assert.equal(clarifyRes.body.status, 'needs_clarification');
+    assert.ok(clarifyRes.body.engineers.some((e) => e.id === eng1.id));
+    assert.ok(clarifyRes.body.engineers.some((e) => e.id === eng2.id));
+    assert.equal(clarifyRes.body.engineers.some((e) => e.id === backupOnlyId), false);
+
+    // Step 2: Answering clarification generates both Current Week & Next Week (42 slots)
+    const previewRes = await simulateRequest('/api/roster/ai-generate', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {
+        prompt: 'Make a fair roster with no overlap',
+        answers: 'Everyone is available',
+        weekStart: '2026-12-28',
+      },
+    });
+    assert.equal(previewRes.status, 200);
+    assert.equal(previewRes.body.status, 'ready');
+    assert.equal(previewRes.body.assignments.length, 42);
+    assert.equal(previewRes.body.currentWeek.days.length, 7);
+    assert.equal(previewRes.body.nextWeek.days.length, 7);
+    assert.deepEqual(previewRes.body.warnings, []);
+    assert.equal(previewRes.body.fairness.find((f) => f.userId === eng1.id).totalCount, 21);
+    assert.equal(previewRes.body.fairness.find((f) => f.userId === eng2.id).totalCount, 21);
+
+    // Step 3: Compact rules response (fast OpenRouter rule extraction + deterministic overlap-free solver)
+    setAiHttpPost(async (url, data) => {
+      assert.equal(data.provider?.sort, 'latency');
+      assert.equal(data.reasoning?.exclude, true);
+      return {
+        data: {
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                status: 'ready',
+                summary: `${eng1.name} blocked on Wednesdays; fair non-consecutive roster built.`,
+                warnings: [],
+                rules: {
+                  unavailable: [{ userId: eng1.id, daysOfWeek: ['Wednesday'] }],
+                },
+              }),
+            },
+          }],
+        },
+      };
+    });
+    const eng3Id = db.createUser('ai_eng3_rule', 'Sam Patel', 'sam@test.com', 'DUTY_ENGINEER', 'Sam@1234', 0);
+    try {
+      const rulesRes = await simulateRequest('/api/roster/ai-generate', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${adminToken}` },
+        body: { prompt: `${eng1.username} not available on wed`, weekStart: '2026-12-28' },
+      });
+      assert.equal(rulesRes.status, 200);
+      assert.equal(rulesRes.body.status, 'ready');
+      assert.equal(rulesRes.body.assignments.length, 42);
+      assert.deepEqual(rulesRes.body.warnings, []);
+      const wedEng1 = rulesRes.body.assignments.filter((a) => a.dayName === 'Wednesday' && a.userId === eng1.id);
+      assert.equal(wedEng1.length, 0, 'Blocked engineer must have 0 assignments on Wednesdays');
+      for (let i = 1; i < rulesRes.body.assignments.length; i++) {
+        assert.notEqual(
+          rulesRes.body.assignments[i].userId,
+          rulesRes.body.assignments[i - 1].userId,
+          'Solver must prevent back-to-back consecutive shifts',
+        );
+      }
+    } finally {
+      db.permanentlyDeleteUser(eng3Id);
+    }
+
+    // Verify submitted prompt + follow-up answers are persisted cleanly (Step 1 coalesced into Step 2)
+    assert.ok(Array.isArray(previewRes.body.prompts));
+    const promptsRes = await simulateRequest('/api/roster/ai-prompts', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(promptsRes.status, 200);
+    assert.equal(promptsRes.body.prompts.length >= 2, true);
+    assert.equal(promptsRes.body.prompts[0].prompt, `${eng1.username} not available on wed`);
+    assert.equal(promptsRes.body.prompts[1].prompt, 'Make a fair roster with no overlap');
+    assert.equal(promptsRes.body.prompts[1].answers, 'Everyone is available');
+    assert.equal(promptsRes.body.prompts[1].status, 'ready');
+
+    // UI check: Create with AI disabled when key missing, enabled when configured, and stored prompts viewable/loadable
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'));
+    const styleCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'));
+    const appJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'));
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage();
+      let aiConfiguredFlag = false;
+      const storedPromptsMock = [
+        {
+          id: 99,
+          prompt: 'Priya off Wednesday, balance 8h shifts',
+          answers: 'Alex ok for night shift',
+          weekStart: '2026-12-28',
+          status: 'ready',
+          createdByName: 'Admin',
+          createdAt: '2026-12-29T04:55:00.000Z',
+        },
+      ];
+      await page.route('**/*', async (route) => {
+        const u = route.request().url();
+        if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
+        if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
+        if (u.includes('/api/auth/me')) {
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 1, username: 'admin', name: 'Admin', role: 'ADMIN', totpEnabled: true }, versionInfo: { version: '2.3', label: 'v2.3' } }) });
+        }
+        if (u.includes('/api/settings')) {
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ settings: { clients: [], aiProvider: 'openrouter', aiModel: 'openrouter/free', aiApiKeyConfigured: aiConfiguredFlag } }) });
+        }
+        if (u.includes('/api/roster/ai-prompts')) {
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ prompts: storedPromptsMock }) });
+        }
+        if (u.includes('/api/status')) {
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null } }) });
+        }
+        if (u.includes('/api/')) {
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ users: [], roster: { weekStart: '2026-12-28', weekEnd: '2027-01-04', days: [], slots: [] }, audits: [] }) });
+        }
+        return route.fulfill({ status: 200, contentType: 'text/html', body: indexHtml });
+      });
+      await page.addInitScript(() => localStorage.setItem('incident_auth_token', 'fake-admin'));
+      await page.goto('http://watchdesk.test/', { waitUntil: 'networkidle' });
+      await page.click('[data-tab="scheduleTab"]');
+      assert.equal(await page.isDisabled('#schedCreateAiBtn'), true);
+
+      aiConfiguredFlag = true;
+      await page.click('[data-tab="settingsTab"]');
+      await page.click('[data-settings-view="aiConfig"]');
+      await page.waitForSelector('#settingsViewAiConfig:not(.hidden)');
+      assert.equal(await page.locator('#settingAiProvider').count(), 0);
+      assert.equal(await page.locator('#settingAiModel').count(), 0);
+      assert.equal(await page.locator('#settingAiApiKey').count(), 1);
+      await page.click('[data-tab="scheduleTab"]');
+      assert.equal(await page.isDisabled('#schedCreateAiBtn'), false);
+
+      // Open Create with AI modal and confirm stored prompts are visible & loadable
+      await page.click('#schedCreateAiBtn');
+      await page.waitForSelector('#aiRosterModal:not(.hidden)');
+      assert.equal(await page.textContent('#aiSavedPromptsCount'), '1');
+      const savedText = await page.textContent('#aiSavedPromptsList');
+      assert.match(savedText, /Priya off Wednesday, balance 8h shifts/);
+      assert.match(savedText, /Alex ok for night shift/);
+      await page.click('#aiSavedPromptsList button');
+      assert.equal(await page.inputValue('#aiRosterPromptInput'), 'Priya off Wednesday, balance 8h shifts');
+      assert.equal(await page.inputValue('#aiClarificationAnswerInput'), 'Alex ok for night shift');
+      await page.close();
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    setAiHttpPost(null);
+    db.updateSettings({ aiApiKey: '' }, admin.id);
+    db.permanentlyDeleteUser(backupOnlyId);
+  }
+});
+
+test('patch.sh restart auto-resumes active RUNNING shift and appends to existing shift log', async () => {
+  const { ShiftLogStore, getEngineerFolderName } = require('../src/shiftLogStore');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wd-patch-resume-'));
+  const tmpDbPath = path.join(tmpDir, 'automation.db');
+  const tmpLogsDir = path.join(tmpDir, 'Logs');
+  const tmpMarker = path.join(tmpDir, '.patch-resume');
+  const prevMarkerEnv = process.env.PATCH_RESUME_FILE;
+  process.env.PATCH_RESUME_FILE = tmpMarker;
+
+  try {
+    const db1 = new AutomationDb(tmpDbPath);
+    const logStore1 = new ShiftLogStore(tmpLogsDir);
+    const eng1 = makeEngineerReady(db1, 'engineer1');
+    const eng2 = db1.getUserByUsername('engineer2');
+    const { cur } = assignSlotPair(db1, eng1.id, eng2.id);
+
+    const hm1 = new HandoverManager(db1, logStore1);
+    hm1.setAutomationHooks({ start: () => { }, stop: async () => { } });
+    hm1.now = () => cur.slotStartMs + 2 * 60000;
+    const session1 = hm1.startShift(eng1, { selectedClients: ['mt'] });
+    const origExecId = session1.executionId;
+
+    const engFolder = path.join(tmpLogsDir, getEngineerFolderName(eng1));
+    const filesBefore = fs.readdirSync(engFolder).filter((f) => f.endsWith('.log'));
+    assert.equal(filesBefore.length, 1);
+    const origLogPath = path.join(engFolder, filesBefore[0]);
+
+    // Simulate patch.sh writing .patch-resume and stopping the service cleanly
+    fs.writeFileSync(tmpMarker, 'v2.3\n', 'utf8');
+    logStore1.pauseShiftLogForPatch(Date.now(), 'v2.3');
+    hm1.clearTimers();
+    db1.close();
+
+    // Simulate service starting back up on new patched version
+    const db2 = new AutomationDb(tmpDbPath);
+    const rowPreserved = db2.db.prepare('SELECT status, selected_clients, planned_end_at, log_file_path FROM shift_executions WHERE id = ?').all(origExecId)[0];
+    assert.equal(rowPreserved.status, 'RUNNING', 'RUNNING shift must not be halted when .patch-resume marker is present');
+    assert.equal(rowPreserved.selected_clients, '["mt"]');
+    assert.equal(rowPreserved.log_file_path, origLogPath);
+
+    const logStore2 = new ShiftLogStore(tmpLogsDir);
+    const hm2 = new HandoverManager(db2, logStore2);
+    const resumedStarts = [];
+    hm2.setAutomationHooks({
+      start: (opts) => resumedStarts.push(opts),
+      stop: async () => { },
+    });
+    hm2.now = () => cur.slotStartMs + 3 * 60000;
+
+    const resumeRes = hm2.resumeFromPatchUpdate({ patchMarkerPath: tmpMarker });
+    assert.equal(resumeRes.resumed, true);
+    assert.equal(fs.existsSync(tmpMarker), false, 'One-shot .patch-resume marker must be removed on boot');
+    assert.equal(hm2.getActiveSession().executionId, origExecId);
+    assert.deepEqual(hm2.getActiveSession().selectedClients, ['mt']);
+    assert.equal(resumedStarts.length, 1);
+    assert.equal(resumedStarts[0].dutyEngineer.id, eng1.id);
+    assert.equal(resumedStarts[0].endTime, cur.slotEndMs);
+
+    // Log must append to the exact same file (no second log file created)
+    const filesAfter = fs.readdirSync(engFolder).filter((f) => f.endsWith('.log'));
+    assert.equal(filesAfter.length, 1);
+    const logContent = fs.readFileSync(origLogPath, 'utf8');
+    assert.match(logContent, /\[PATCH\] Watch Desk stopping for in-place update \(v2\.3\)/);
+    assert.match(logContent, /\[PATCH\] Watch Desk updated to v2\.3 — Shift auto-resumed/);
+    assert.match(logContent, /SHIFT AUTO-RESUMED AFTER PATCH/);
+
+    const audits = db2.getRecentAudits(10);
+    assert.ok(audits.some((a) => a.action === 'SHIFT_RESUMED_AFTER_PATCH'));
+
+    // Test expired shift edge case: if shift boundary already passed during patch, mark COMPLETED and do not resume
+    hm2.clearTimers();
+    db2.close();
+    fs.writeFileSync(tmpMarker, 'v2.3\n', 'utf8');
+    const db3 = new AutomationDb(tmpDbPath);
+    const hm3 = new HandoverManager(db3, new ShiftLogStore(tmpLogsDir));
+    const expiredStarts = [];
+    hm3.setAutomationHooks({ start: (o) => expiredStarts.push(o), stop: async () => { } });
+    hm3.now = () => cur.slotEndMs + 60000;
+    const expiredRes = hm3.resumeFromPatchUpdate({ patchMarkerPath: tmpMarker });
+    assert.equal(expiredRes.resumed, false);
+    assert.equal(expiredRes.reason, 'shift_ended');
+    assert.equal(expiredStarts.length, 0);
+    const finalRow = db3.db.prepare('SELECT status FROM shift_executions WHERE id = ?').all(origExecId)[0];
+    assert.equal(finalRow.status, 'COMPLETED');
+    db3.close();
+  } finally {
+    if (prevMarkerEnv === undefined) delete process.env.PATCH_RESUME_FILE;
+    else process.env.PATCH_RESUME_FILE = prevMarkerEnv;
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) { }
+  }
+});
+
+test('24-hour Incident Outbound Call Analysis persistence, IST Created At conversion, pruning, and branding', async () => {
+  const { chromium } = require('playwright');
+  const { parseEmailIncidentCreatedAtMs } = require('../src/emailMonitor');
+
+  // Verify GMT and IST string parsing into UTC epoch ms
+  const gmtMs = parseEmailIncidentCreatedAtMs('Wed Dec 30 2026 06:30:00 GMT+0000');
+  const istMs = parseEmailIncidentCreatedAtMs('Wed Dec 30 2026 12:00:00 IST');
+  assert.equal(gmtMs, Date.UTC(2026, 11, 30, 6, 30, 0));
+  assert.equal(istMs, gmtMs);
+
+  const tmpDbPath = path.join(os.tmpdir(), `wd-call-24h-${Date.now()}.db`);
+  const testDb = new AutomationDb(tmpDbPath);
+  const nowMs = Date.UTC(2026, 11, 30, 10, 0, 0);
+  try {
+    // 23h old -> kept; 25h old -> pruned
+    testDb.saveIncidentCallReport({
+      id: 'rep-23h',
+      clientName: 'MT',
+      eventId: 'evt-recent-23h',
+      extension: '4007',
+      status: 'COMPLETED',
+      callsMade: 2,
+      calledNumbers: ['+447911123456', '919876543210'],
+      incidentCreatedAtMs: nowMs - 23 * 3600000,
+      incidentCreatedAtRaw: 'Tue Dec 29 2026 11:00:00 GMT+0000',
+      summary: 'Recent incident',
+      checkedAt: new Date(nowMs - 23 * 3600000).toISOString(),
+    }, 24, nowMs);
+
+    testDb.saveIncidentCallReport({
+      id: 'rep-25h',
+      clientName: 'MT',
+      eventId: 'evt-expired-25h',
+      extension: '4008',
+      status: 'COMPLETED',
+      callsMade: 1,
+      calledNumbers: ['+14155551234'],
+      incidentCreatedAtMs: nowMs - 25 * 3600000,
+      incidentCreatedAtRaw: 'Tue Dec 29 2026 09:00:00 GMT+0000',
+      summary: 'Expired incident',
+      checkedAt: new Date(nowMs - 25 * 3600000).toISOString(),
+    }, 24, nowMs);
+
+    const activeReports = testDb.getRecentIncidentCallReports(24, nowMs);
+    assert.equal(activeReports.length, 1);
+    assert.equal(activeReports[0].eventId, 'evt-recent-23h');
+
+    // UI verification: branding + Created At (IST) header + client-side 24h filtering
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+    assert.match(indexHtml, /24\/7 Incident &amp; Tickets Monitoring/);
+    assert.match(indexHtml, /<th>Created At \(IST\)<\/th>/);
+    const styleCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'));
+    const appJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'));
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage();
+      await page.route('**/*', async (route) => {
+        const u = route.request().url();
+        if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
+        if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
+        if (u.includes('/api/auth/me')) {
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: 2, username: 'eng1', name: 'Eng 1', role: 'DUTY_ENGINEER', totpEnabled: true, microsoftConnected: true, alarmVolumePercent: 45 } }) });
+        }
+        if (u.includes('/api/status')) {
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null, incidentCallReports: [] } }) });
+        }
+        if (u.includes('/api/stream')) {
+          return route.fulfill({ status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: ': ok\n\n' });
+        }
+        if (u.includes('/api/tickets')) {
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ tickets: [], unseenCount: 0, unseenTickets: [] }) });
+        }
+        if (u.includes('/api/')) {
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ users: [], settings: { clients: [] }, roster: { days: [], slots: [] } }) });
+        }
+        return route.fulfill({ status: 200, contentType: 'text/html', body: indexHtml });
+      });
+      await page.addInitScript(() => localStorage.setItem('incident_auth_token', 'fake-eng'));
+      await page.goto('http://watchdesk.test/', { waitUntil: 'networkidle' });
+
+      const brandText = (await page.textContent('.telemetry-brand')).replace(/\s+/g, ' ').trim();
+      assert.equal(brandText, 'WATCH DESK 24/7 Incident & Tickets Monitoring');
+
+      const recentCreated = Date.now() - 2 * 3600000;
+      const expiredCreated = Date.now() - 26 * 3600000;
+      await page.evaluate(({ recentCreated, expiredCreated }) => {
+        applyStatus({
+          state: 'IDLE',
+          activeEngineer: null,
+          incidentCallReports: [
+            { id: 'r1', eventId: 'evt-2h', extension: '4007', status: 'COMPLETED', callsMade: 1, calledNumbers: ['+447911123456'], incidentCreatedAtMs: recentCreated, summary: 'Within 24h' },
+            { id: 'r2', eventId: 'evt-26h', extension: '4008', status: 'COMPLETED', callsMade: 1, calledNumbers: ['+14155551234'], incidentCreatedAtMs: expiredCreated, summary: 'Older than 24h' },
+          ],
+        });
+      }, { recentCreated, expiredCreated });
+
+      const rowsText = await page.textContent('#incidentCallReportsBody');
+      assert.match(rowsText, /evt-2h/);
+      assert.doesNotMatch(rowsText, /evt-26h/);
+      await page.close();
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    testDb.close();
+    try { fs.unlinkSync(tmpDbPath); } catch (_) { }
+  }
+});
+
+function buildMinimalZipDocx(documentXml) {
+  const zlib = require('node:zlib');
+  const fileNameBuf = Buffer.from('word/document.xml', 'utf8');
+  const rawBuf = Buffer.from(documentXml, 'utf8');
+  const compBuf = zlib.deflateRawSync(rawBuf);
+
+  const localHeader = Buffer.alloc(30 + fileNameBuf.length);
+  localHeader.writeUInt32LE(0x04034b50, 0);
+  localHeader.writeUInt16LE(20, 4);
+  localHeader.writeUInt16LE(0, 6);
+  localHeader.writeUInt16LE(8, 8); // deflate
+  localHeader.writeUInt16LE(0, 10);
+  localHeader.writeUInt16LE(0, 12);
+  localHeader.writeUInt32LE(0, 14);
+  localHeader.writeUInt32LE(compBuf.length, 18);
+  localHeader.writeUInt32LE(rawBuf.length, 22);
+  localHeader.writeUInt16LE(fileNameBuf.length, 26);
+  localHeader.writeUInt16LE(0, 28);
+  fileNameBuf.copy(localHeader, 30);
+
+  const cdOffset = localHeader.length + compBuf.length;
+  const cdHeader = Buffer.alloc(46 + fileNameBuf.length);
+  cdHeader.writeUInt32LE(0x02014b50, 0);
+  cdHeader.writeUInt16LE(20, 4);
+  cdHeader.writeUInt16LE(20, 6);
+  cdHeader.writeUInt16LE(0, 8);
+  cdHeader.writeUInt16LE(8, 10);
+  cdHeader.writeUInt16LE(0, 12);
+  cdHeader.writeUInt16LE(0, 14);
+  cdHeader.writeUInt32LE(0, 16);
+  cdHeader.writeUInt32LE(compBuf.length, 20);
+  cdHeader.writeUInt32LE(rawBuf.length, 24);
+  cdHeader.writeUInt16LE(fileNameBuf.length, 28);
+  cdHeader.writeUInt16LE(0, 30);
+  cdHeader.writeUInt16LE(0, 32);
+  cdHeader.writeUInt16LE(0, 34);
+  cdHeader.writeUInt16LE(0, 36);
+  cdHeader.writeUInt32LE(0, 38);
+  cdHeader.writeUInt32LE(0, 42);
+  fileNameBuf.copy(cdHeader, 46);
+
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(cdHeader.length, 12);
+  eocd.writeUInt32LE(cdOffset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([localHeader, compBuf, cdHeader, eocd]);
+}
+
+test('SOP upload/edit/delete (PDF & DOCX, 2MB cap) and Engineer view-only RBAC', async () => {
+  const db = getDb();
+  const admin = db.getUserByUsername('admin');
+  const eng1 = db.getUserByUsername('engineer1');
+  const adminToken = createToken({ id: admin.id, username: admin.username, name: admin.name, role: 'ADMIN' }, 3600);
+  const engToken = createToken({ id: eng1.id, username: eng1.username, name: eng1.name, role: 'DUTY_ENGINEER' }, 3600);
+  const tmpSopDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wd-sop-test-'));
+  const prevSopDir = process.env.SOP_STORAGE_DIR;
+  process.env.SOP_STORAGE_DIR = tmpSopDir;
+
+  try {
+    // Reject > 2 MB upload
+    const oversizedBuf = Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(2 * 1024 * 1024 + 64, 65)]);
+    const overRes = await simulateRequest('/api/sop', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { title: 'Too Big', fileName: 'big.pdf', fileBase64: oversizedBuf.toString('base64') },
+    });
+    assert.equal(overRes.status, 400);
+    assert.match(overRes.body.error, /2 MB/i);
+
+    // Reject non-PDF/DOCX extension
+    const badExtRes = await simulateRequest('/api/sop', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: { title: 'Bad Ext', fileName: 'notes.txt', fileBase64: Buffer.from('hello').toString('base64') },
+    });
+    assert.equal(badExtRes.status, 400);
+
+    // Duty Engineer cannot upload, edit, or delete SOP
+    const engUploadRes = await simulateRequest('/api/sop', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${engToken}` },
+      body: { title: 'Eng Try', fileName: 'test.pdf', fileBase64: Buffer.from('%PDF-1.4').toString('base64') },
+    });
+    assert.equal(engUploadRes.status, 403);
+
+    // Admin uploads DOCX -> extracts clean HTML
+    const docxXml = `
+      <w:document><w:body>
+        <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Incident SOP</w:t></w:r></w:p>
+        <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Step 1:</w:t></w:r><w:r><w:t> Verify Event ID in portal.</w:t></w:r></w:p>
+      </w:body></w:document>`;
+    const docxBuf = buildMinimalZipDocx(docxXml);
+    const upDocxRes = await simulateRequest('/api/sop', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {
+        title: 'Watch Desk SOP v1',
+        description: 'DOCX procedure',
+        fileName: 'incident-sop.docx',
+        fileBase64: docxBuf.toString('base64'),
+      },
+    });
+    assert.equal(upDocxRes.status, 200);
+    assert.equal(upDocxRes.body.sop.fileExt, 'docx');
+    assert.match(upDocxRes.body.sop.renderedHtml, /<h1>Incident SOP<\/h1>/);
+    assert.match(upDocxRes.body.sop.renderedHtml, /<strong>Step 1:<\/strong> Verify Event ID in portal\./);
+
+    // Admin edits SOP metadata & sanitized content
+    const editRes = await simulateRequest('/api/sop', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {
+        title: 'Watch Desk SOP v2',
+        description: 'Updated steps',
+        renderedHtml: '<h1>Incident SOP</h1><script>alert(1)</script><p>Updated guidance</p>',
+      },
+    });
+    assert.equal(editRes.status, 200);
+    assert.equal(editRes.body.sop.title, 'Watch Desk SOP v2');
+    assert.doesNotMatch(editRes.body.sop.renderedHtml, /<script/i);
+    assert.match(editRes.body.sop.renderedHtml, /<p>Updated guidance<\/p>/);
+
+    // Duty Engineer can read SOP metadata + download file
+    const engGetRes = await simulateRequest('/api/sop', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${engToken}` },
+    });
+    assert.equal(engGetRes.status, 200);
+    assert.equal(engGetRes.body.sop.title, 'Watch Desk SOP v2');
+    assert.equal(engGetRes.body.sop.storagePath, undefined);
+
+    const engEditRes = await simulateRequest('/api/sop', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${engToken}` },
+      body: { title: 'Tamper' },
+    });
+    assert.equal(engEditRes.status, 403);
+
+    // Admin replaces with valid PDF
+    const pdfBuf = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n', 'ascii');
+    const upPdfRes = await simulateRequest('/api/sop', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {
+        title: 'PDF SOP',
+        fileName: 'sop-guide.pdf',
+        fileBase64: pdfBuf.toString('base64'),
+      },
+    });
+    assert.equal(upPdfRes.status, 200);
+    assert.equal(upPdfRes.body.sop.fileExt, 'pdf');
+
+    const pdfDownload = await simulateRequest('/api/sop/file', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${engToken}` },
+    });
+    assert.equal(pdfDownload.status, 200);
+    assert.equal(pdfDownload.headers['Content-Type'], 'application/pdf');
+    assert.match(pdfDownload.headers['Content-Disposition'], /^inline;/);
+
+    const engDelRes = await simulateRequest('/api/sop', {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${engToken}` },
+    });
+    assert.equal(engDelRes.status, 403);
+
+    const adminDelRes = await simulateRequest('/api/sop', {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(adminDelRes.status, 200);
+    assert.equal(db.getSopDocument(), null);
+  } finally {
+    if (prevSopDir === undefined) delete process.env.SOP_STORAGE_DIR;
+    else process.env.SOP_STORAGE_DIR = prevSopDir;
+    db.deleteSopDocument();
+    try { fs.rmSync(tmpSopDir, { recursive: true, force: true }); } catch (_) { }
+  }
+});
+
+test('Zoho Tickets webhook, OAuth polling sync, email mapping, Bell notification, Closed filter, and Mark as Closed', async () => {
+  const { setZohoHttpClient, clearZohoTokenCache } = require('../src/server/zohoTickets');
+  const { chromium } = require('playwright');
+  const db = getDb();
+  const admin = db.getUserByUsername('admin');
+  const eng1 = db.getUserByUsername('engineer1');
+  const eng2 = db.getUserByUsername('engineer2');
+  const adminToken = createToken({ id: admin.id, username: admin.username, name: admin.name, role: 'ADMIN' }, 3600);
+  const eng1Token = createToken({ id: eng1.id, username: eng1.username, name: eng1.name, role: 'DUTY_ENGINEER' }, 3600);
+  const eng2Token = createToken({ id: eng2.id, username: eng2.username, name: eng2.name, role: 'DUTY_ENGINEER' }, 3600);
+
+  const zohoCalls = [];
+  clearZohoTokenCache();
+  setZohoHttpClient({
+    get: async (url, cfg) => {
+      zohoCalls.push({ method: 'GET', url, headers: cfg?.headers });
+      return {
+        data: {
+          data: [
+            {
+              id: 'zoho-tkt-101',
+              ticketNumber: '101',
+              subject: 'SBC SIP Trunk Down',
+              description: 'Investigate trunk registration failure',
+              status: 'Open',
+              priority: 'High',
+              channel: 'Email',
+              webUrl: 'https://desk.zoho.in/support/ShowHomePage.do#Cases/dv/zoho-tkt-101',
+              assignee: { email: eng1.email, name: eng1.name },
+              createdTime: '2026-12-30T05:00:00.000Z',
+              modifiedTime: '2026-12-30T05:05:00.000Z',
+            },
+            {
+              id: 'zoho-tkt-102',
+              ticketNumber: '102',
+              subject: 'Audit Extension 4007',
+              description: 'Already resolved',
+              status: 'Closed',
+              priority: 'Low',
+              assignee: { email: eng2.email, name: eng2.name },
+            },
+          ],
+        },
+      };
+    },
+    post: async (url, data) => {
+      zohoCalls.push({ method: 'POST', url, data });
+      if (url.includes('/oauth/v2/token')) {
+        return { data: { access_token: 'zoho-access-tok-1', expires_in: 3600 } };
+      }
+      return { data: { id: 'comment-1' } };
+    },
+    patch: async (url, data, cfg) => {
+      zohoCalls.push({ method: 'PATCH', url, data, headers: cfg?.headers });
+      return { data: { id: 'zoho-tkt-101', status: 'Closed' } };
+    },
+  });
+
+  try {
+    // 1. Admin configures Zoho settings (masked from Duty Engineer)
+    const saveZohoRes = await simulateRequest('/api/settings', {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {
+        zohoDomain: 'zoho.in',
+        zohoOrgId: '600999888',
+        zohoClientId: '1000.TESTCLIENT',
+        zohoClientSecret: 'zoho-secret-xyz',
+        zohoRefreshToken: '1000.refresh-xyz',
+        zohoWebhookSecret: 'wh-secret-123',
+        zohoPollIntervalMinutes: 2,
+      },
+    });
+    assert.equal(saveZohoRes.status, 200);
+    assert.equal(saveZohoRes.body.settings.zohoClientSecret, undefined);
+    assert.equal(saveZohoRes.body.settings.zohoRefreshToken, undefined);
+    assert.equal(saveZohoRes.body.settings.zohoClientSecretConfigured, true);
+    assert.equal(saveZohoRes.body.settings.zohoApiConfigured, true);
+
+    const engSettingsRes = await simulateRequest('/api/settings', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${eng1Token}` },
+    });
+    assert.equal(engSettingsRes.status, 200);
+    assert.equal(engSettingsRes.body.settings.zohoOrgId, '');
+    assert.equal(engSettingsRes.body.settings.zohoClientSecret, undefined);
+
+    // 2. Test Zoho connection
+    const testZohoRes = await simulateRequest('/api/settings/test-zoho', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+      body: {},
+    });
+    assert.equal(testZohoRes.status, 200);
+    assert.equal(testZohoRes.body.domain, 'zoho.in');
+
+    // 3. Sync from Zoho Desk API & verify email matching
+    const syncRes = await simulateRequest('/api/tickets/sync', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(syncRes.status, 200);
+    assert.equal(syncRes.body.synced, 2);
+
+    // 4. Inbound Webhook (reject invalid secret, accept valid secret)
+    const badWh = await simulateRequest('/api/tickets/zoho-webhook', {
+      method: 'POST',
+      headers: { 'x-zoho-webhook-secret': 'wrong' },
+      body: { id: 'zoho-tkt-103', ticketNumber: '103', subject: 'Webhook Ticket', status: 'Open', assigneeEmail: eng1.email },
+    });
+    assert.equal(badWh.status, 401);
+
+    const okWh = await simulateRequest('/api/tickets/zoho-webhook', {
+      method: 'POST',
+      headers: { 'x-zoho-webhook-secret': 'wh-secret-123' },
+      body: {
+        payload: {
+          id: 'zoho-tkt-103',
+          ticketNumber: '103',
+          subject: 'Webhook Ticket for Alex',
+          status: 'Open',
+          priority: 'Urgent',
+          assignee: { email: eng1.email.toUpperCase() },
+        },
+      },
+    });
+    assert.equal(okWh.status, 200);
+    assert.equal(okWh.body.processed, 1);
+
+    // 5. Admin sees all 3 tickets; Engineer 1 sees only their 2 assigned tickets + 2 unseen bell notifications
+    const adminTickets = await simulateRequest('/api/tickets', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(adminTickets.status, 200);
+    assert.equal(adminTickets.body.tickets.length, 3);
+
+    const eng1Tickets = await simulateRequest('/api/tickets', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${eng1Token}` },
+    });
+    assert.equal(eng1Tickets.status, 200);
+    assert.equal(eng1Tickets.body.tickets.length, 2);
+    assert.equal(eng1Tickets.body.unseenCount, 2);
+
+    const tkt101 = eng1Tickets.body.tickets.find((t) => t.ticketNumber === '101');
+    assert.ok(tkt101);
+
+    // Engineer 2 cannot close Engineer 1's ticket
+    const eng2CloseAttempt = await simulateRequest(`/api/tickets/${tkt101.id}/close`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${eng2Token}` },
+      body: { resolutionNote: 'Not mine' },
+    });
+    assert.equal(eng2CloseAttempt.status, 403);
+
+    // Engineer 1 marks ticket #101 as seen, then marks as Closed -> syncs PATCH + comment to Zoho Desk
+    const seenRes = await simulateRequest(`/api/tickets/${tkt101.id}/seen`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${eng1Token}` },
+    });
+    assert.equal(seenRes.status, 200);
+    assert.equal(seenRes.body.unseenCount, 1);
+
+    const closeRes = await simulateRequest(`/api/tickets/${tkt101.id}/close`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${eng1Token}` },
+      body: { resolutionNote: 'SIP trunk restored and verified.' },
+    });
+    assert.equal(closeRes.status, 200);
+    assert.equal(closeRes.body.ticket.status, 'Closed');
+    assert.equal(closeRes.body.zohoSynced, true);
+    assert.ok(zohoCalls.some((c) => c.method === 'PATCH' && c.url.includes('/tickets/zoho-tkt-101') && c.data.status === 'Closed'));
+    assert.ok(zohoCalls.some((c) => c.method === 'POST' && c.url.includes('/tickets/zoho-tkt-101/comments')));
+
+    // Closed filter returns closed ticket #101 for eng1 and both closed tickets (#101, #102) for Admin
+    const eng1Closed = await simulateRequest('/api/tickets?status=Closed', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${eng1Token}` },
+    });
+    assert.equal(eng1Closed.status, 200);
+    assert.equal(eng1Closed.body.tickets.length, 1);
+    assert.equal(eng1Closed.body.tickets[0].ticketNumber, '101');
+
+    // 6. Playwright UI check: Bell notification badge, click ticket -> opens ticket detail window, Closed filter, SOP nav
+    const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'));
+    const styleCss = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'));
+    const appJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'));
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage();
+      const tkt103 = eng1Tickets.body.tickets.find((t) => t.ticketNumber === '103');
+      let uiTickets = [
+        { ...tkt103, unseen: true },
+        { ...tkt101, status: 'Closed', unseen: false, resolutionNote: 'SIP trunk restored and verified.' },
+      ];
+      await page.route('**/*', async (route) => {
+        const u = route.request().url();
+        if (u.endsWith('/style.css')) return route.fulfill({ status: 200, contentType: 'text/css', body: styleCss });
+        if (u.endsWith('/app.js')) return route.fulfill({ status: 200, contentType: 'application/javascript', body: appJs });
+        if (u.includes('/api/auth/me')) {
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ user: { id: eng1.id, username: eng1.username, name: eng1.name, role: 'DUTY_ENGINEER', totpEnabled: true, microsoftConnected: true, alarmVolumePercent: 45 } }) });
+        }
+        if (u.includes('/api/status')) {
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: { state: 'IDLE', activeEngineer: null } }) });
+        }
+        if (u.includes('/api/stream')) {
+          return route.fulfill({ status: 200, headers: { 'Content-Type': 'text/event-stream' }, body: ': ok\n\n' });
+        }
+        if (u.includes(`/api/tickets/${tkt103.id}/seen`)) {
+          uiTickets = uiTickets.map((t) => (t.id === tkt103.id ? { ...t, unseen: false } : t));
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ success: true, unseenCount: 0, unseenTickets: [] }) });
+        }
+        if (u.includes('/api/tickets')) {
+          const parsedU = new URL(u);
+          const statusParam = parsedU.searchParams.get('status') || '';
+          const filtered = statusParam ? uiTickets.filter((t) => t.status.toLowerCase() === statusParam.toLowerCase()) : uiTickets;
+          const unseen = uiTickets.filter((t) => t.unseen && t.status !== 'Closed');
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ tickets: filtered, unseenCount: unseen.length, unseenTickets: unseen, zohoApiConfigured: false }) });
+        }
+        if (u.includes('/api/sop')) {
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sop: { title: 'Test SOP', fileExt: 'docx', hasFile: true, renderedHtml: '<p>Follow SOP</p>' } }) });
+        }
+        if (u.includes('/api/')) {
+          return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ users: [], settings: { clients: [] }, roster: { days: [], slots: [] } }) });
+        }
+        return route.fulfill({ status: 200, contentType: 'text/html', body: indexHtml });
+      });
+
+      await page.addInitScript(() => localStorage.setItem('incident_auth_token', 'fake-eng'));
+      await page.goto('http://watchdesk.test/', { waitUntil: 'networkidle' });
+
+      // Bell icon visible in top-right with 1 unseen ticket
+      await page.waitForSelector('#ticketNotifCount:not(.hidden)');
+      assert.equal((await page.textContent('#ticketNotifCount')).trim(), '1');
+
+      // Click bell -> click notification item -> switches to Tickets tab & opens Ticket Detail Modal
+      await page.click('#ticketNotifBellBtn');
+      await page.waitForSelector('#ticketNotifDropdown:not(.hidden)');
+      await page.click('.ticket-bell-item');
+      await page.waitForSelector('#ticketDetailModal:not(.hidden)');
+      assert.equal((await page.textContent('#ticketDetailNumberBadge')).trim(), 'Ticket #103');
+      assert.equal(await page.isVisible('#ticketMarkClosedBtn'), true);
+      await page.click('#ticketDetailModal .closeModalBtn');
+
+      // Filter by Closed tickets
+      await page.selectOption('#ticketStatusFilter', 'Closed');
+      await page.waitForTimeout(150);
+      const closedBody = await page.textContent('#ticketsTableBody');
+      assert.match(closedBody, /#101/);
+      assert.doesNotMatch(closedBody, /#103/);
+
+      // SOP tab is visible and read-only for Duty Engineer (no upload/edit/delete buttons)
+      await page.click('[data-tab="sopTab"]');
+      await page.waitForSelector('#sopTab.active');
+      await page.waitForSelector('#sopHtmlViewer:not(.hidden)');
+      assert.equal(await page.isVisible('#sopUploadModalBtn'), false);
+      assert.equal(await page.isVisible('#sopHtmlViewer'), true);
+      assert.match(await page.textContent('#sopHtmlViewer'), /Follow SOP/);
+      await page.close();
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    setZohoHttpClient(null);
+    clearZohoTokenCache();
+    db.updateSettings({
+      zohoDomain: 'zoho.com',
+      zohoOrgId: '',
+      zohoClientId: '',
+      zohoClientSecret: '',
+      zohoRefreshToken: '',
+      zohoWebhookSecret: '',
+    }, admin.id);
+    db.db.exec("DELETE FROM tickets WHERE zoho_ticket_id IN ('zoho-tkt-101', 'zoho-tkt-102', 'zoho-tkt-103')");
   }
 });

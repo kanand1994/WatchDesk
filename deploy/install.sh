@@ -207,6 +207,9 @@ export PLAYWRIGHT_BROWSERS_PATH="${INSTALL_DIR}/.playwright-browsers"
 
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}"
 chmod 600 "${INSTALL_DIR}/.env"
+chown root:root "${INSTALL_DIR}/uninstall.sh"
+chmod 755 "${INSTALL_DIR}/uninstall.sh"
+rm -f "/etc/sudoers.d/${APP_NAME}-uninstall"
 
 # Smoke check Chromium launches as the watchdesk service user
 log "Verifying headless Chromium launch as user '${SERVICE_USER}'..."

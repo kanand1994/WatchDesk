@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const logger = require('../logger');
-const { getDb, verifyPassword, validateStrongPassword, validateTemporaryPassword, normalizeAlarmVolume, normalizeEmail, slugifyClientId, normalizeMtConfig, normalizeClients, ROSTER_SLOTS, isValidIsoDate, getMondayOfIsoDate } = require('../db/database');
+const { getDb, getPatchResumeMarkerPath, hasPatchResumeMarker, verifyPassword, validateStrongPassword, validateTemporaryPassword, normalizeAlarmVolume, normalizeEmail, slugifyClientId, normalizeClients, ROSTER_SLOTS, isValidIsoDate, getMondayOfIsoDate, VALID_USER_ROLES, isOperationalEngineerRole, normalizeIsBackup } = require('../db/database');
 const { createToken, verifyToken, parseAuthHeader } = require('./auth');
 const { generateSecret, verifyTotp, getOtpAuthUrl, generateQrSvg } = require('./totp');
 const broadcaster = require('./broadcaster');
@@ -17,6 +17,19 @@ const { stopAlarm, resolvePhoneAlarms, sendPhoneAlarm, isValidHttpUrl } = requir
 const { sendSystemEmail } = require('../mailService');
 const { pruneBrowserCache, hasSavedSessionFiles, getEngineerSessionDir } = require('../browserSession');
 const { MicrosoftConnectManager } = require('./microsoftConnect');
+const { generateAiRoster, testAiConnection } = require('./aiRoster');
+const { validateAndProcessSopUpload, sanitizeSopHtml } = require('./sopHelper');
+const {
+  ALLOWED_ZOHO_DOMAINS,
+  normalizeZohoDomain,
+  isZohoApiConfigured,
+  clearZohoTokenCache,
+  extractZohoWebhookTickets,
+  verifyZohoWebhookSecret,
+  testZohoConnection,
+  syncTicketsFromZoho,
+  closeTicketInZoho,
+} = require('./zohoTickets');
 const { getSettings, updateSettings } = require('../config');
 const { getShiftLogStore } = require('../shiftLogStore');
 
@@ -25,14 +38,26 @@ const PUBLIC_DIR = path.join(__dirname, '..', '..', 'public');
 const SOUNDS_DIR = path.join(__dirname, '..', '..', 'sounds');
 const ROOT_DIR = path.join(__dirname, '..', '..');
 
+function getSopDir() {
+  return process.env.SOP_STORAGE_DIR
+    ? path.resolve(process.env.SOP_STORAGE_DIR)
+    : path.join(ROOT_DIR, 'data', 'sop');
+}
+
+function sanitizeSopForApi(doc) {
+  if (!doc) return null;
+  const { storagePath: _omit, ...rest } = doc;
+  return rest;
+}
+
 function loadAppVersionInfo() {
   let pkg = {};
-  try { pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8')); } catch (_) {}
+  try { pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8')); } catch (_) { }
   let version = String(pkg.releaseVersion || pkg.version || '1.3').trim();
   try {
     const vFile = fs.readFileSync(path.join(ROOT_DIR, 'VERSION'), 'utf8').trim();
     if (vFile) version = vFile;
-  } catch (_) {}
+  } catch (_) { }
   const cleanVer = version.startsWith('v') ? version : `v${version}`;
   return {
     version: cleanVer.replace(/^v/, ''),
@@ -63,7 +88,9 @@ function getConsoleLoginUrl(req) {
 
 async function dispatchCredentialEmail(req, { to, name, username, role, tempPassword, isReset = false }) {
   const loginUrl = getConsoleLoginUrl(req);
-  const roleLabel = role === 'ADMIN' ? 'System Administrator' : 'Duty Engineer';
+  const roleLabel = role === 'ADMIN'
+    ? 'System Administrator'
+    : (role === 'BACKUP_ENGINEER' ? 'Backup Engineer' : 'Duty Engineer');
   const subject = isReset
     ? `Watch Desk — Temporary Password Reset (${username})`
     : `Watch Desk — Your Login Credentials (${username})`;
@@ -100,10 +127,16 @@ handoverManager.setAutomationHooks({
   start: (opts) => worker.startWorker(opts),
   stop: () => worker.stopWorker(),
 });
-handoverManager.syncRosterToStatus();
-broadcaster.updateStatus({ versionInfo: APP_VERSION_INFO });
+broadcaster.updateStatus({
+  versionInfo: APP_VERSION_INFO,
+  incidentCallReports: db.getRecentIncidentCallReports(24),
+});
+const patchResumeResult = handoverManager.resumeFromPatchUpdate({ patchMarkerPath: getPatchResumeMarkerPath() });
+if (!patchResumeResult.resumed) {
+  handoverManager.syncRosterToStatus();
+}
 setInterval(() => {
-  try { handoverManager.syncRosterToStatus(); } catch (_) {}
+  try { handoverManager.syncRosterToStatus(); } catch (_) { }
 }, 60 * 1000).unref();
 
 function sendJson(res, statusCode, data) {
@@ -116,12 +149,12 @@ function sendJson(res, statusCode, data) {
   res.end(JSON.stringify(data));
 }
 
-function parseJsonBody(req) {
+function parseJsonBody(req, maxBytes = 1048576) {
   return new Promise((resolve, reject) => {
     let body = '';
     req.on('data', (chunk) => {
       body += chunk;
-      if (body.length > 1048576) {
+      if (body.length > maxBytes) {
         req.destroy();
         reject(new Error('Payload too large'));
       }
@@ -151,10 +184,11 @@ function isUserMicrosoftReady(user) {
 }
 
 function sanitizeUserForRequester(u, requester) {
-  const isEngineer = u.role === 'DUTY_ENGINEER';
+  const isEngineer = isOperationalEngineerRole(u.role);
   const canViewUrl = Boolean(isEngineer && requester && (requester.role === 'ADMIN' || requester.id === u.id));
   return {
     ...u,
+    is_backup: Boolean(normalizeIsBackup(u.role, u.is_backup)),
     alarm_volume_percent: normalizeAlarmVolume(u.alarm_volume_percent, 45),
     oncall_configured: isEngineer && isValidHttpUrl(u.oncall_webhook_url),
     oncall_webhook_url: canViewUrl ? (u.oncall_webhook_url || '') : undefined,
@@ -165,12 +199,13 @@ function sanitizeUserForRequester(u, requester) {
 }
 
 function formatSessionUser(user) {
-  const isEngineer = user.role === 'DUTY_ENGINEER';
+  const isEngineer = isOperationalEngineerRole(user.role);
   return {
     id: user.id,
     username: user.username,
     name: user.name,
     role: user.role,
+    isBackup: Boolean(normalizeIsBackup(user.role, user.is_backup)),
     email: user.email,
     totpEnabled: Boolean(user.totp_enabled),
     microsoftConnected: isEngineer && isUserMicrosoftReady(user),
@@ -188,6 +223,7 @@ function sanitizeSettingsForRequester(settings, requester) {
     ...settings,
     smtpPass: undefined,
     graphClientSecret: undefined,
+    aiApiKey: undefined,
     smtpUser: isAdmin ? (settings.smtpUser || '') : '',
     smtpFrom: isAdmin ? (settings.smtpFrom || '') : '',
     smtpHost: isAdmin ? (settings.smtpHost || '') : '',
@@ -196,6 +232,20 @@ function sanitizeSettingsForRequester(settings, requester) {
     graphSenderEmail: isAdmin ? (settings.graphSenderEmail || '') : '',
     smtpPassConfigured: isAdmin ? Boolean(settings.smtpPass) : false,
     graphClientSecretConfigured: isAdmin ? Boolean(settings.graphClientSecret) : false,
+    aiProvider: 'openrouter',
+    aiModel: isAdmin ? (settings.aiModel || 'openrouter/free') : '',
+    aiApiKeyConfigured: isAdmin ? Boolean(settings.aiApiKey) : false,
+    zohoClientSecret: undefined,
+    zohoRefreshToken: undefined,
+    zohoWebhookSecret: undefined,
+    zohoDomain: isAdmin ? (settings.zohoDomain || 'zoho.com') : '',
+    zohoOrgId: isAdmin ? (settings.zohoOrgId || '') : '',
+    zohoClientId: isAdmin ? (settings.zohoClientId || '') : '',
+    zohoPollIntervalMinutes: isAdmin ? (parseInt(settings.zohoPollIntervalMinutes, 10) || 2) : 2,
+    zohoClientSecretConfigured: isAdmin ? Boolean(settings.zohoClientSecret) : false,
+    zohoRefreshTokenConfigured: isAdmin ? Boolean(settings.zohoRefreshToken) : false,
+    zohoWebhookSecretConfigured: isAdmin ? Boolean(settings.zohoWebhookSecret) : false,
+    zohoApiConfigured: isZohoApiConfigured(settings),
   };
 }
 
@@ -205,8 +255,8 @@ function handleHandoverRequest(res, user, body) {
     return sendJson(res, 400, { error: 'toUserId is required to request shift handover' });
   }
   const toUser = db.getUserById(toUserId);
-  if (!toUser || !toUser.active || toUser.role !== 'DUTY_ENGINEER') {
-    return sendJson(res, 400, { error: 'Target duty engineer does not exist, is inactive, or is not a Duty Engineer' });
+  if (!toUser || !toUser.active || !isOperationalEngineerRole(toUser.role)) {
+    return sendJson(res, 400, { error: 'Target engineer does not exist, is inactive, or is not a Duty Engineer or Backup Engineer' });
   }
   try {
     const pendingHandover = handoverManager.requestHandover(user, toUser, {
@@ -547,7 +597,7 @@ const server = http.createServer(async (req, res) => {
         if (user.role !== 'ADMIN') return sendJson(res, 403, { error: 'Admin role required to test another engineer\'s webhook' });
         const target = db.getUserById(parseInt(body.userId, 10));
         if (!target) return sendJson(res, 404, { error: 'Target user not found' });
-        if (target.role !== 'DUTY_ENGINEER') return sendJson(res, 400, { error: 'OnCall alerts apply only to Duty Engineers' });
+        if (!isOperationalEngineerRole(target.role)) return sendJson(res, 400, { error: 'OnCall alerts apply only to Duty or Backup Engineers' });
         targetUser = target;
         targetUrl = String(body.webhookUrl !== undefined ? body.webhookUrl : (target.oncall_webhook_url || '')).trim();
         targetLabel = `${target.name} (@${target.username})`;
@@ -590,6 +640,7 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && pathname === '/api/status') {
       const user = getAuthenticatedUser(req);
       const rosterSnapshot = handoverManager.syncRosterToStatus();
+      broadcaster.updateStatus({ incidentCallReports: db.getRecentIncidentCallReports(24) });
       return sendJson(res, 200, {
         status: broadcaster.getStatus(),
         activeSession: handoverManager.getActiveSession(),
@@ -719,8 +770,8 @@ const server = http.createServer(async (req, res) => {
       if (!user) return sendJson(res, 401, { error: 'Unauthorized' });
       const st = broadcaster.getStatus();
       const allowedEngineerId = st.activeEngineer?.id || st.alarmTargetUserId;
-      if (user.role !== 'DUTY_ENGINEER' || (allowedEngineerId && user.id !== allowedEngineerId)) {
-        return sendJson(res, 403, { error: 'Only the active assigned Duty Engineer can acknowledge and silence this alarm.' });
+      if (!isOperationalEngineerRole(user.role) || (allowedEngineerId && user.id !== allowedEngineerId)) {
+        return sendJson(res, 403, { error: 'Only the active assigned Duty Engineer or Backup Engineer can acknowledge and silence this alarm.' });
       }
 
       stopAlarm();
@@ -743,26 +794,31 @@ const server = http.createServer(async (req, res) => {
       if (!user || user.role !== 'ADMIN') return sendJson(res, 403, { error: 'Admin role required' });
 
       const body = await parseJsonBody(req);
-      const { username, name, email, role, password, oncallWebhookUrl } = body;
+      const { username, name, email, role, password, oncallWebhookUrl, isBackup } = body;
       if (!username || !name || !email || !role || !password) {
         return sendJson(res, 400, { error: 'All fields (username, name, email, role, password) are required' });
+      }
+      if (!VALID_USER_ROLES.includes(role)) {
+        return sendJson(res, 400, { error: 'Invalid role. Must be ADMIN, DUTY_ENGINEER, or BACKUP_ENGINEER.' });
       }
       const tempPwCheck = validateTemporaryPassword(password);
       if (!tempPwCheck.valid) {
         return sendJson(res, 400, { error: tempPwCheck.error });
       }
-      const cleanOncall = role === 'DUTY_ENGINEER' ? String(oncallWebhookUrl || '').trim() : '';
+      const cleanOncall = isOperationalEngineerRole(role) ? String(oncallWebhookUrl || '').trim() : '';
       if (cleanOncall && !isValidHttpUrl(cleanOncall)) {
         return sendJson(res, 400, { error: 'Invalid Grafana Cloud OnCall webhook URL (must start with http:// or https://)' });
       }
 
       try {
-        const id = db.createUser(username, name, email, role, password, 1, cleanOncall);
+        const effectiveBackup = Boolean(normalizeIsBackup(role, isBackup));
+        const id = db.createUser(username, name, email, role, password, 1, cleanOncall, 45, effectiveBackup);
         const createdUser = db.getUserById(id);
-        if (role === 'DUTY_ENGINEER') {
+        if (isOperationalEngineerRole(role)) {
           shiftLogStore.ensureEngineerFolder(createdUser);
         }
-        db.logAudit(user.id, 'USER_CREATED', `Created user ${username} (${role})`);
+        db.relinkTicketsToUsers();
+        db.logAudit(user.id, 'USER_CREATED', `Created user ${username} (${role}${role === 'DUTY_ENGINEER' && effectiveBackup ? ' + BACKUP' : ''})`);
         const emailResult = await dispatchCredentialEmail(req, {
           to: createdUser.email,
           name: createdUser.name,
@@ -795,11 +851,20 @@ const server = http.createServer(async (req, res) => {
         const existingTarget = db.getUserById(targetUserId);
         if (!existingTarget) return sendJson(res, 404, { error: 'User not found' });
         const nextRole = body.role || existingTarget.role;
+        if (!VALID_USER_ROLES.includes(nextRole)) {
+          return sendJson(res, 400, { error: 'Invalid role. Must be ADMIN, DUTY_ENGINEER, or BACKUP_ENGINEER.' });
+        }
+        if (nextRole !== 'ADMIN' && existingTarget.role === 'ADMIN' && existingTarget.active) {
+          const otherAdmins = db.listUsers().filter((u) => u.role === 'ADMIN' && u.active && u.id !== targetUserId);
+          if (otherAdmins.length === 0) {
+            return sendJson(res, 400, { error: 'Cannot remove Admin role from the last active System Administrator.' });
+          }
+        }
         if (body.password !== undefined && body.password !== '') {
           const pwCheck = validateStrongPassword(body.password);
           if (!pwCheck.valid) return sendJson(res, 400, { error: pwCheck.error });
         }
-        if (nextRole !== 'DUTY_ENGINEER') {
+        if (!isOperationalEngineerRole(nextRole)) {
           body.oncallWebhookUrl = '';
         } else if (body.oncallWebhookUrl !== undefined) {
           const cleanOncall = String(body.oncallWebhookUrl || '').trim();
@@ -810,11 +875,12 @@ const server = http.createServer(async (req, res) => {
         }
         db.updateUser(targetUserId, body);
         const updatedTarget = db.getUserById(targetUserId);
-        if (updatedTarget && updatedTarget.active && updatedTarget.role === 'DUTY_ENGINEER') {
+        if (updatedTarget && updatedTarget.active && isOperationalEngineerRole(updatedTarget.role)) {
           shiftLogStore.ensureEngineerFolder(updatedTarget);
         }
-        db.logAudit(user.id, 'USER_UPDATED', `Updated user #${targetUserId}`);
-        return sendJson(res, 200, { success: true });
+        db.relinkTicketsToUsers();
+        db.logAudit(user.id, 'USER_UPDATED', `Updated user #${targetUserId} (${updatedTarget.role}${updatedTarget.role === 'DUTY_ENGINEER' && updatedTarget.is_backup ? ' + BACKUP' : ''})`);
+        return sendJson(res, 200, { success: true, user: sanitizeUserForRequester(updatedTarget, user) });
       }
       if (method === 'DELETE') {
         const target = db.getUserById(targetUserId);
@@ -838,10 +904,10 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 400, { error: 'Cannot delete user while they have an active, scheduled, or pending handover shift.' });
         }
 
-        await microsoftConnect.closeSession(targetUserId).catch(() => {});
+        await microsoftConnect.closeSession(targetUserId).catch(() => { });
         try {
           fs.rmSync(getEngineerSessionDir(target.username), { recursive: true, force: true });
-        } catch (_) {}
+        } catch (_) { }
 
         db.permanentlyDeleteUser(targetUserId);
         db.logAudit(user.id, 'USER_DELETED', `Permanently deleted user ${target.username} (${target.name}, #${targetUserId})`);
@@ -1027,8 +1093,11 @@ const server = http.createServer(async (req, res) => {
       if (userId !== undefined && userId !== null && userId !== '') {
         const uid = parseInt(userId, 10);
         assignedUser = db.getUserById(uid);
-        if (!assignedUser || !assignedUser.active || assignedUser.role !== 'DUTY_ENGINEER') {
-          return sendJson(res, 400, { error: 'Assigned user must be an active Duty Engineer' });
+        if (!assignedUser || !assignedUser.active || !isOperationalEngineerRole(assignedUser.role)) {
+          return sendJson(res, 400, { error: 'Assigned user must be an active Duty Engineer or Backup Engineer' });
+        }
+        if (scope === 'template' && assignedUser.role !== 'DUTY_ENGINEER') {
+          return sendJson(res, 400, { error: 'Standalone Backup Engineers cannot be scheduled in recurring weekly templates; assign them per shift date instead.' });
         }
         shiftLogStore.ensureEngineerFolder(assignedUser);
       }
@@ -1063,6 +1132,16 @@ const server = http.createServer(async (req, res) => {
       if (!isValidIsoDate(shiftDate)) {
         return sendJson(res, 400, { error: 'Valid shiftDate (YYYY-MM-DD) is required' });
       }
+      const weekRosterBefore = db.getRosterForWeek(shiftDate);
+      const existingSlot = (weekRosterBefore.slots || []).find(
+        (s) => s.shiftDate === shiftDate && s.startTime === slotDef.startTime
+      );
+      const cleanReason = String(reason || '').trim();
+      const isReplacingAssigned = Boolean(existingSlot?.userId && assignedId && existingSlot.userId !== assignedId);
+      if (isReplacingAssigned && !cleanReason) {
+        return sendJson(res, 400, { error: 'A reason is required when replacing a scheduled engineer.' });
+      }
+
       const derivedDow = new Date(`${shiftDate}T00:00:00Z`).getUTCDay();
       db.assignRosterOverride({
         shiftDate,
@@ -1070,16 +1149,22 @@ const server = http.createServer(async (req, res) => {
         startTime: slotDef.startTime,
         endTime: slotDef.endTime,
         userId: assignedId,
-        reason,
+        reason: cleanReason,
         updatedBy: user.id,
       });
-      const cleanReason = String(reason || '').trim();
+      const roleTag = assignedUser && (assignedUser.role === 'BACKUP_ENGINEER' || assignedUser.is_backup) ? ' [Backup]' : '';
       db.logAudit(
         user.id,
         'ROSTER_REASSIGNED',
-        `Assigned ${assignedUser ? assignedUser.name : 'Unassigned'} for ${shiftDate} (${slotDef.label})${cleanReason ? ` — Reason: ${cleanReason}` : ''}`
+        `Assigned ${assignedUser ? `${assignedUser.name}${roleTag}` : 'Unassigned'} for ${shiftDate} (${slotDef.label})${existingSlot?.userName && existingSlot.userId !== assignedId ? ` replacing ${existingSlot.userName}` : ''}${cleanReason ? ` — Reason: ${cleanReason}` : ''}`
       );
-      handoverManager.syncRosterToStatus();
+      await handoverManager.handleAdminSlotReassignment({
+        shiftDate,
+        startTime: slotDef.startTime,
+        newUser: assignedUser,
+        reason: cleanReason,
+        actor: user,
+      });
       return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(shiftDate) });
     }
 
@@ -1145,6 +1230,56 @@ const server = http.createServer(async (req, res) => {
       db.logAudit(user.id, 'ROSTER_BATCH_UPDATED', `Updated ${mapped.length} roster slots (${scope}${targetMonday ? ` for week ${targetMonday}` : ''})`);
       handoverManager.syncRosterToStatus();
       return sendJson(res, 200, { success: true, roster: db.getRosterForWeek(targetMonday) });
+    }
+
+    if (method === 'GET' && pathname === '/api/roster/ai-prompts') {
+      const user = getAuthenticatedUser(req);
+      if (!user || user.role !== 'ADMIN') return sendJson(res, 403, { error: 'Admin role required' });
+      return sendJson(res, 200, { prompts: db.listAiRosterPrompts(25) });
+    }
+
+    if (method === 'POST' && pathname === '/api/roster/ai-generate') {
+      const user = getAuthenticatedUser(req);
+      if (!user || user.role !== 'ADMIN') return sendJson(res, 403, { error: 'Admin role required' });
+
+      const settings = getSettings(true);
+      if (!String(settings.aiApiKey || '').trim()) {
+        return sendJson(res, 400, { error: 'OpenRouter API key is not configured. Save your key in Settings → AI Roster Configuration first.' });
+      }
+
+      const body = await parseJsonBody(req);
+      try {
+        const dutyEngineers = db.listUsers().filter((u) => u.active && u.role === 'DUTY_ENGINEER');
+        const result = await generateAiRoster({
+          prompt: body.prompt || '',
+          answers: body.answers || '',
+          skipClarification: Boolean(body.skipClarification),
+          dutyEngineers,
+          baseDate: body.weekStart || null,
+          settings,
+        });
+        if (String(body.prompt || '').trim() || String(body.answers || '').trim()) {
+          db.saveAiRosterPrompt({
+            prompt: body.prompt || '',
+            answers: body.answers || '',
+            weekStart: result.currentWeekStart || body.weekStart || null,
+            status: result.status || 'ready',
+            summary: result.summary || '',
+            userId: user.id,
+            userName: user.name,
+          });
+        }
+        if (result.status === 'ready') {
+          db.logAudit(
+            user.id,
+            'ROSTER_AI_GENERATED',
+            `Generated 2-week AI roster preview (${result.currentWeekStart} & ${result.nextWeekStart}) using OpenRouter`
+          );
+        }
+        return sendJson(res, 200, { ...result, prompts: db.listAiRosterPrompts(25) });
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
     }
 
     // ── Audit Logs ───────────────────────────────────────────────────────────
@@ -1266,11 +1401,109 @@ const server = http.createServer(async (req, res) => {
         patch.graphClientSecret = String(body.graphClientSecret);
       }
       if (body.graphSenderEmail !== undefined) patch.graphSenderEmail = normalizeEmail(body.graphSenderEmail);
+      if (body.clearAiApiKey) {
+        patch.aiApiKey = '';
+      } else if (body.aiApiKey !== undefined && String(body.aiApiKey).trim() !== '') {
+        patch.aiApiKey = String(body.aiApiKey).trim();
+      }
+
+      if (body.zohoDomain !== undefined) {
+        const cleanDomain = String(body.zohoDomain || '').trim().toLowerCase();
+        if (!ALLOWED_ZOHO_DOMAINS.includes(cleanDomain)) {
+          return sendJson(res, 400, { error: `Invalid Zoho domain. Allowed: ${ALLOWED_ZOHO_DOMAINS.join(', ')}` });
+        }
+        patch.zohoDomain = cleanDomain;
+      }
+      if (body.zohoOrgId !== undefined) patch.zohoOrgId = String(body.zohoOrgId || '').trim();
+      if (body.zohoClientId !== undefined) patch.zohoClientId = String(body.zohoClientId || '').trim();
+      if (body.clearZohoClientSecret) {
+        patch.zohoClientSecret = '';
+      } else if (body.zohoClientSecret !== undefined && String(body.zohoClientSecret).trim() !== '') {
+        patch.zohoClientSecret = String(body.zohoClientSecret).trim();
+      }
+      if (body.clearZohoRefreshToken) {
+        patch.zohoRefreshToken = '';
+      } else if (body.zohoRefreshToken !== undefined && String(body.zohoRefreshToken).trim() !== '') {
+        patch.zohoRefreshToken = String(body.zohoRefreshToken).trim();
+      }
+      if (body.clearZohoWebhookSecret) {
+        patch.zohoWebhookSecret = '';
+      } else if (body.zohoWebhookSecret !== undefined && String(body.zohoWebhookSecret).trim() !== '') {
+        patch.zohoWebhookSecret = String(body.zohoWebhookSecret).trim();
+      }
+      if (body.zohoPollIntervalMinutes !== undefined) {
+        const val = parseInt(body.zohoPollIntervalMinutes, 10);
+        if (isNaN(val) || val < 1 || val > 60) {
+          return sendJson(res, 400, { error: 'Zoho poll interval must be between 1 and 60 minutes' });
+        }
+        patch.zohoPollIntervalMinutes = val;
+      }
 
       const updated = updateSettings(patch, user.id);
+      if (
+        patch.zohoDomain !== undefined ||
+        patch.zohoOrgId !== undefined ||
+        patch.zohoClientId !== undefined ||
+        patch.zohoClientSecret !== undefined ||
+        patch.zohoRefreshToken !== undefined ||
+        patch.zohoPollIntervalMinutes !== undefined
+      ) {
+        clearZohoTokenCache();
+        scheduleZohoPoller();
+      }
       broadcaster.broadcast('settings_updated', sanitizeSettingsForRequester(updated, { role: 'DUTY_ENGINEER' }));
       db.logAudit(user.id, 'SETTINGS_UPDATED', `Admin updated system settings: ${Object.keys(patch).join(', ')}`);
       return sendJson(res, 200, { success: true, settings: sanitizeSettingsForRequester(updated, user) });
+    }
+
+    if (method === 'POST' && pathname === '/api/settings/test-zoho') {
+      const user = getAuthenticatedUser(req);
+      if (!user || user.role !== 'ADMIN') return sendJson(res, 403, { error: 'Admin role required' });
+
+      const body = await parseJsonBody(req);
+      const currentSettings = getSettings(true);
+      const testSettings = {
+        zohoDomain: body.zohoDomain ? normalizeZohoDomain(body.zohoDomain) : currentSettings.zohoDomain,
+        zohoOrgId: body.zohoOrgId !== undefined ? String(body.zohoOrgId).trim() : currentSettings.zohoOrgId,
+        zohoClientId: body.zohoClientId !== undefined ? String(body.zohoClientId).trim() : currentSettings.zohoClientId,
+        zohoClientSecret: (body.zohoClientSecret && String(body.zohoClientSecret).trim()) || currentSettings.zohoClientSecret,
+        zohoRefreshToken: (body.zohoRefreshToken && String(body.zohoRefreshToken).trim()) || currentSettings.zohoRefreshToken,
+      };
+      try {
+        const resZoho = await testZohoConnection(testSettings);
+        db.logAudit(user.id, 'ZOHO_CONFIG_TEST', `Verified Zoho Desk API connection (${resZoho.domain}, orgId=${resZoho.orgId})`);
+        return sendJson(res, 200, {
+          success: true,
+          ...resZoho,
+          message: `Connected to Zoho Desk (${resZoho.domain}, Org ${resZoho.orgId}) successfully!`,
+        });
+      } catch (err) {
+        return sendJson(res, 400, { error: `Zoho Desk connection failed: ${err.message}` });
+      }
+    }
+
+    if (method === 'POST' && pathname === '/api/settings/test-ai') {
+      const user = getAuthenticatedUser(req);
+      if (!user || user.role !== 'ADMIN') return sendJson(res, 403, { error: 'Admin role required' });
+
+      const body = await parseJsonBody(req);
+      const currentSettings = getSettings(true);
+      const apiKey = String(body.aiApiKey || '').trim() || currentSettings.aiApiKey;
+
+      if (!apiKey) {
+        return sendJson(res, 400, { error: 'Please enter an OpenRouter API key before testing.' });
+      }
+      try {
+        const resAi = await testAiConnection({ model: currentSettings.aiModel, apiKey });
+        db.logAudit(user.id, 'AI_CONFIG_TEST', `Verified OpenRouter API connection (${resAi.model})`);
+        return sendJson(res, 200, {
+          success: true,
+          ...resAi,
+          message: `Connected to OpenRouter (${resAi.model}) successfully!`,
+        });
+      } catch (err) {
+        return sendJson(res, 400, { error: `OpenRouter connection failed: ${err.message}` });
+      }
     }
 
     if (method === 'POST' && pathname === '/api/settings/test-email') {
@@ -1309,8 +1542,8 @@ const server = http.createServer(async (req, res) => {
     // ── Per-Engineer Microsoft Interactive Setup ─────────────────────────────
     if (method === 'POST' && pathname === '/api/microsoft/connect/start') {
       const user = getAuthenticatedUser(req);
-      if (!user || user.role !== 'DUTY_ENGINEER') {
-        return sendJson(res, 403, { error: 'Duty Engineer role required' });
+      if (!user || !isOperationalEngineerRole(user.role)) {
+        return sendJson(res, 403, { error: 'Duty or Backup Engineer role required' });
       }
       try {
         const isActiveShiftOwner = handoverManager.activeSession?.dutyEngineer?.id === user.id;
@@ -1323,8 +1556,8 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'GET' && pathname === '/api/microsoft/connect/frame') {
       const user = getAuthenticatedUser(req);
-      if (!user || user.role !== 'DUTY_ENGINEER') {
-        return sendJson(res, 403, { error: 'Duty Engineer role required' });
+      if (!user || !isOperationalEngineerRole(user.role)) {
+        return sendJson(res, 403, { error: 'Duty or Backup Engineer role required' });
       }
       try {
         const { buffer, status } = await microsoftConnect.getFrame(user.id);
@@ -1344,8 +1577,8 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'POST' && pathname === '/api/microsoft/connect/navigate') {
       const user = getAuthenticatedUser(req);
-      if (!user || user.role !== 'DUTY_ENGINEER') {
-        return sendJson(res, 403, { error: 'Duty Engineer role required' });
+      if (!user || !isOperationalEngineerRole(user.role)) {
+        return sendJson(res, 403, { error: 'Duty or Backup Engineer role required' });
       }
       try {
         const body = await parseJsonBody(req);
@@ -1358,8 +1591,8 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'POST' && pathname === '/api/microsoft/connect/input') {
       const user = getAuthenticatedUser(req);
-      if (!user || user.role !== 'DUTY_ENGINEER') {
-        return sendJson(res, 403, { error: 'Duty Engineer role required' });
+      if (!user || !isOperationalEngineerRole(user.role)) {
+        return sendJson(res, 403, { error: 'Duty or Backup Engineer role required' });
       }
       try {
         const body = await parseJsonBody(req);
@@ -1372,8 +1605,8 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'POST' && pathname === '/api/microsoft/connect/verify') {
       const user = getAuthenticatedUser(req);
-      if (!user || user.role !== 'DUTY_ENGINEER') {
-        return sendJson(res, 403, { error: 'Duty Engineer role required' });
+      if (!user || !isOperationalEngineerRole(user.role)) {
+        return sendJson(res, 403, { error: 'Duty or Backup Engineer role required' });
       }
       try {
         const isActiveShiftOwner = handoverManager.activeSession?.dutyEngineer?.id === user.id;
@@ -1391,11 +1624,275 @@ const server = http.createServer(async (req, res) => {
 
     if (method === 'POST' && pathname === '/api/microsoft/connect/close') {
       const user = getAuthenticatedUser(req);
-      if (!user || user.role !== 'DUTY_ENGINEER') {
-        return sendJson(res, 403, { error: 'Duty Engineer role required' });
+      if (!user || !isOperationalEngineerRole(user.role)) {
+        return sendJson(res, 403, { error: 'Duty or Backup Engineer role required' });
       }
-      await microsoftConnect.closeSession(user.id).catch(() => {});
+      await microsoftConnect.closeSession(user.id).catch(() => { });
       return sendJson(res, 200, { success: true });
+    }
+
+    // ── SOP Document (All Users View; Admin Only Upload/Edit/Delete) ──────────
+    if (method === 'GET' && pathname === '/api/sop') {
+      const user = getAuthenticatedUser(req);
+      if (!user) return sendJson(res, 401, { error: 'Unauthorized' });
+      return sendJson(res, 200, { sop: sanitizeSopForApi(db.getSopDocument()) });
+    }
+
+    if (method === 'GET' && pathname === '/api/sop/file') {
+      const user = getAuthenticatedUser(req);
+      if (!user) return sendJson(res, 401, { error: 'Unauthorized' });
+      const doc = db.getSopDocument();
+      if (!doc || !doc.hasFile || !doc.storagePath || !fs.existsSync(doc.storagePath)) {
+        return sendJson(res, 404, { error: 'No SOP file has been uploaded yet.' });
+      }
+      const forceDownload = parsedUrl.searchParams.get('download') === '1';
+      const disposition = (!forceDownload && doc.fileExt === 'pdf') ? 'inline' : 'attachment';
+      const safeName = String(doc.fileName || `sop.${doc.fileExt || 'pdf'}`).replace(/["\r\n]/g, '_');
+      const fileBuf = fs.readFileSync(doc.storagePath);
+      res.writeHead(200, {
+        'Content-Type': doc.mimeType || 'application/octet-stream',
+        'Content-Length': fileBuf.length,
+        'Content-Disposition': `${disposition}; filename="${safeName}"`,
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-cache',
+      });
+      res.end(fileBuf);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/sop') {
+      const user = getAuthenticatedUser(req);
+      if (!user || user.role !== 'ADMIN') return sendJson(res, 403, { error: 'Admin role required' });
+
+      const body = await parseJsonBody(req, 4 * 1024 * 1024);
+      let processed;
+      try {
+        processed = validateAndProcessSopUpload({
+          fileName: body.fileName,
+          fileBase64: body.fileBase64,
+        });
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
+
+      const sopDir = getSopDir();
+      fs.mkdirSync(sopDir, { recursive: true });
+      const prev = db.getSopDocument();
+      const targetPath = path.join(sopDir, `sop.${processed.fileExt}`);
+      if (prev?.storagePath && prev.storagePath !== targetPath) {
+        try { fs.rmSync(prev.storagePath, { force: true }); } catch (_) {}
+      }
+      fs.writeFileSync(targetPath, processed.buffer);
+
+      const cleanTitle = String(body.title || '').trim() || processed.fileName.replace(/\.[^.]+$/, '') || 'Standard Operating Procedure (SOP)';
+      const cleanDesc = String(body.description || '').trim();
+      const saved = db.saveSopDocument({
+        title: cleanTitle,
+        description: cleanDesc,
+        fileName: processed.fileName,
+        fileExt: processed.fileExt,
+        mimeType: processed.mimeType,
+        fileSize: processed.fileSize,
+        storagePath: targetPath,
+        renderedHtml: processed.renderedHtml,
+        updatedBy: user.id,
+        updatedByName: user.name,
+      });
+
+      broadcaster.broadcast('sop_updated', { sop: sanitizeSopForApi(saved) });
+      db.logAudit(user.id, 'SOP_UPLOADED', `Admin ${user.username} uploaded SOP "${saved.title}" (${saved.fileName}, ${saved.fileSize} bytes)`);
+      return sendJson(res, 200, { success: true, sop: sanitizeSopForApi(saved) });
+    }
+
+    if (method === 'PUT' && pathname === '/api/sop') {
+      const user = getAuthenticatedUser(req);
+      if (!user || user.role !== 'ADMIN') return sendJson(res, 403, { error: 'Admin role required' });
+
+      const body = await parseJsonBody(req, 2 * 1024 * 1024);
+      const existing = db.getSopDocument();
+      const nextHtml = body.renderedHtml !== undefined ? sanitizeSopHtml(body.renderedHtml) : (existing?.renderedHtml || '');
+      const cleanTitle = body.title !== undefined ? String(body.title).trim() : (existing?.title || '');
+      if (!existing && !cleanTitle && !nextHtml) {
+        return sendJson(res, 400, { error: 'Upload a PDF/DOCX file or provide a title and content first.' });
+      }
+
+      const saved = db.saveSopDocument({
+        title: cleanTitle || existing?.title || 'Standard Operating Procedure (SOP)',
+        description: body.description !== undefined ? String(body.description).trim() : (existing?.description || ''),
+        fileName: existing?.fileName || '',
+        fileExt: existing?.fileExt || '',
+        mimeType: existing?.mimeType || '',
+        fileSize: existing?.fileSize || 0,
+        storagePath: existing?.storagePath || '',
+        renderedHtml: nextHtml,
+        updatedBy: user.id,
+        updatedByName: user.name,
+      });
+
+      broadcaster.broadcast('sop_updated', { sop: sanitizeSopForApi(saved) });
+      db.logAudit(user.id, 'SOP_UPDATED', `Admin ${user.username} updated SOP "${saved.title}"`);
+      return sendJson(res, 200, { success: true, sop: sanitizeSopForApi(saved) });
+    }
+
+    if (method === 'DELETE' && pathname === '/api/sop') {
+      const user = getAuthenticatedUser(req);
+      if (!user || user.role !== 'ADMIN') return sendJson(res, 403, { error: 'Admin role required' });
+
+      const existing = db.getSopDocument();
+      db.deleteSopDocument();
+      broadcaster.broadcast('sop_updated', { sop: null });
+      db.logAudit(user.id, 'SOP_DELETED', `Admin ${user.username} removed SOP${existing?.title ? ` "${existing.title}"` : ''}`);
+      return sendJson(res, 200, { success: true });
+    }
+
+    // ── Zoho Tickets Monitoring & Webhook ──────────────────────────────────
+    if (method === 'POST' && pathname === '/api/tickets/zoho-webhook') {
+      const settings = getSettings(true);
+      if (!verifyZohoWebhookSecret(req, parsedUrl, settings.zohoWebhookSecret)) {
+        return sendJson(res, 401, { error: 'Invalid Zoho webhook secret' });
+      }
+      const body = await parseJsonBody(req, 2 * 1024 * 1024);
+      const parsedTickets = extractZohoWebhookTickets(body);
+      if (parsedTickets.length === 0) {
+        return sendJson(res, 400, { error: 'No valid Zoho ticket payload found' });
+      }
+
+      const saved = [];
+      for (const t of parsedTickets) {
+        const resUpsert = db.upsertTicket(t);
+        saved.push(resUpsert.ticket);
+        if (resUpsert.newlyAssignedToUserId) {
+          broadcaster.broadcast('ticket_assigned', {
+            userId: resUpsert.newlyAssignedToUserId,
+            ticket: resUpsert.ticket,
+          });
+          db.logAudit(
+            resUpsert.newlyAssignedToUserId,
+            'TICKET_ASSIGNED',
+            `Zoho Ticket #${resUpsert.ticket.ticketNumber} ("${resUpsert.ticket.subject}") assigned to ${resUpsert.ticket.assignedUserName || resUpsert.ticket.assigneeEmail}`
+          );
+        }
+      }
+      broadcaster.broadcast('tickets_updated', { count: saved.length });
+      return sendJson(res, 200, { success: true, processed: saved.length, tickets: saved });
+    }
+
+    if (method === 'GET' && pathname === '/api/tickets') {
+      const user = getAuthenticatedUser(req);
+      if (!user) return sendJson(res, 401, { error: 'Unauthorized' });
+
+      const statusFilter = parsedUrl.searchParams.get('status') || '';
+      const assigneeParam = parsedUrl.searchParams.get('assigneeUserId');
+      const searchParam = parsedUrl.searchParams.get('search') || '';
+      const assigneeUserId = user.role === 'ADMIN' && assigneeParam ? parseInt(assigneeParam, 10) : null;
+
+      const tickets = db.listTickets({
+        role: user.role,
+        userId: user.id,
+        status: statusFilter,
+        assigneeUserId: Number.isInteger(assigneeUserId) ? assigneeUserId : null,
+        search: searchParam,
+      });
+
+      const unseenTickets = user.role === 'ADMIN' ? [] : db.getUnseenTicketsForUser(user.id);
+      return sendJson(res, 200, {
+        tickets,
+        unseenCount: unseenTickets.length,
+        unseenTickets,
+        zohoApiConfigured: isZohoApiConfigured(getSettings()),
+      });
+    }
+
+    if (method === 'POST' && pathname === '/api/tickets/sync') {
+      const user = getAuthenticatedUser(req);
+      if (!user) return sendJson(res, 401, { error: 'Unauthorized' });
+      const settings = getSettings(true);
+      try {
+        const result = await syncTicketsFromZoho({ db, settings });
+        for (const item of result.newlyAssigned) {
+          broadcaster.broadcast('ticket_assigned', { userId: item.userId, ticket: item.ticket });
+        }
+        broadcaster.broadcast('tickets_updated', { count: result.synced });
+        db.logAudit(user.id, 'ZOHO_TICKETS_SYNCED', `Synced ${result.synced} Zoho ticket(s)`);
+        return sendJson(res, 200, {
+          success: true,
+          synced: result.synced,
+          newlyAssignedCount: result.newlyAssigned.length,
+          message: `Synced ${result.synced} ticket(s) from Zoho Desk.`,
+        });
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
+    }
+
+    const ticketSeenMatch = pathname.match(/^\/api\/tickets\/(\d+)\/seen$/);
+    if (ticketSeenMatch && method === 'POST') {
+      const user = getAuthenticatedUser(req);
+      if (!user) return sendJson(res, 401, { error: 'Unauthorized' });
+      const ticketId = parseInt(ticketSeenMatch[1], 10);
+      const ticket = db.getTicketById(ticketId);
+      if (!ticket) return sendJson(res, 404, { error: 'Ticket not found' });
+      if (user.role !== 'ADMIN' && ticket.assignedUserId !== user.id) {
+        return sendJson(res, 403, { error: 'Access denied' });
+      }
+      if (ticket.assignedUserId === user.id) {
+        db.markTicketSeen(ticketId, user.id);
+      }
+      const unseenTickets = user.role === 'ADMIN' ? [] : db.getUnseenTicketsForUser(user.id);
+      return sendJson(res, 200, { success: true, unseenCount: unseenTickets.length, unseenTickets });
+    }
+
+    const ticketCloseMatch = pathname.match(/^\/api\/tickets\/(\d+)\/close$/);
+    if (ticketCloseMatch && method === 'POST') {
+      const user = getAuthenticatedUser(req);
+      if (!user) return sendJson(res, 401, { error: 'Unauthorized' });
+      if (!isOperationalEngineerRole(user.role)) {
+        return sendJson(res, 403, { error: 'Only the assigned Duty or Backup Engineer can mark a ticket as closed.' });
+      }
+      const ticketId = parseInt(ticketCloseMatch[1], 10);
+      const ticket = db.getTicketById(ticketId);
+      if (!ticket) return sendJson(res, 404, { error: 'Ticket not found' });
+      if (ticket.assignedUserId !== user.id) {
+        return sendJson(res, 403, { error: 'You can only close tickets assigned to you.' });
+      }
+      if (String(ticket.status || '').toLowerCase() === 'closed') {
+        return sendJson(res, 200, { success: true, ticket, zohoSynced: false, message: 'Ticket is already closed.' });
+      }
+
+      const body = await parseJsonBody(req);
+      const resolutionNote = String(body.resolutionNote || '').trim();
+      const settings = getSettings(true);
+
+      let zohoResult = { zohoSynced: false, warning: null };
+      if (isZohoApiConfigured(settings)) {
+        try {
+          zohoResult = await closeTicketInZoho({ ticket, resolutionNote, settings });
+        } catch (err) {
+          return sendJson(res, 502, {
+            error: `Failed to close ticket in Zoho Desk: ${err.message}`,
+          });
+        }
+      }
+
+      const updatedTicket = db.closeTicket(ticketId, {
+        closedByUserId: user.id,
+        resolutionNote,
+      });
+      db.logAudit(
+        user.id,
+        'TICKET_CLOSED',
+        `Closed Ticket #${updatedTicket.ticketNumber} ("${updatedTicket.subject}")${zohoResult.zohoSynced ? ' [Synced to Zoho]' : ''}`
+      );
+      broadcaster.broadcast('tickets_updated', { ticketId: updatedTicket.id });
+      return sendJson(res, 200, {
+        success: true,
+        ticket: updatedTicket,
+        zohoSynced: zohoResult.zohoSynced,
+        warning: zohoResult.warning,
+        message: zohoResult.zohoSynced
+          ? `Ticket #${updatedTicket.ticketNumber} marked as Closed and synced to Zoho Desk.`
+          : `Ticket #${updatedTicket.ticketNumber} marked as Closed.`,
+      });
     }
 
     // ── Health ───────────────────────────────────────────────────────────────
@@ -1419,13 +1916,46 @@ const server = http.createServer(async (req, res) => {
 });
 
 function runRetentionCleanup() {
-  try { db.pruneOldRecords(24); } catch (_) {}
-  try { logger.pruneHistory(24 * 3600 * 1000); } catch (_) {}
-  try { pruneBrowserCache(24 * 3600 * 1000); } catch (_) {}
-  try { shiftLogStore.pruneOldLogs(30); } catch (_) {}
+  try {
+    db.pruneOldRecords(24);
+    broadcaster.updateStatus({ incidentCallReports: db.getRecentIncidentCallReports(24) });
+  } catch (_) { }
+  try { logger.pruneHistory(24 * 3600 * 1000); } catch (_) { }
+  try { pruneBrowserCache(24 * 3600 * 1000); } catch (_) { }
+  try { shiftLogStore.pruneOldLogs(30); } catch (_) { }
 }
 runRetentionCleanup();
 setInterval(runRetentionCleanup, 6 * 3600 * 1000).unref();
+
+let zohoPollTimer = null;
+async function runZohoPollOnce() {
+  try {
+    const settings = getSettings(true);
+    if (!isZohoApiConfigured(settings)) return;
+    const res = await syncTicketsFromZoho({ db, settings });
+    for (const item of res.newlyAssigned) {
+      broadcaster.broadcast('ticket_assigned', { userId: item.userId, ticket: item.ticket });
+    }
+    if (res.synced > 0) {
+      broadcaster.broadcast('tickets_updated', { count: res.synced });
+    }
+  } catch (err) {
+    logger.warn(`Zoho Tickets background sync failed: ${err.message}`);
+  }
+}
+
+function scheduleZohoPoller() {
+  if (zohoPollTimer) {
+    clearInterval(zohoPollTimer);
+    zohoPollTimer = null;
+  }
+  const settings = getSettings(true);
+  if (!isZohoApiConfigured(settings)) return;
+  const intervalMin = Math.max(1, Math.min(60, parseInt(settings.zohoPollIntervalMinutes, 10) || 2));
+  zohoPollTimer = setInterval(runZohoPollOnce, intervalMin * 60 * 1000);
+  if (typeof zohoPollTimer.unref === 'function') zohoPollTimer.unref();
+}
+scheduleZohoPoller();
 
 function startServer(port = PORT) {
   return new Promise((resolve, reject) => {
@@ -1462,11 +1992,18 @@ function startServer(port = PORT) {
 
 if (require.main === module) {
   const shutdown = async () => {
-    try { server.close(); } catch (_) {}
+    try { server.close(); } catch (_) { }
     stopAlarm();
-    shiftLogStore.closeShiftLog(Date.now(), 'Server stopped');
-    await microsoftConnect.closeAll().catch(() => {});
-    await worker.stopWorker().catch(() => {});
+    const markerPath = getPatchResumeMarkerPath();
+    if (hasPatchResumeMarker() && handoverManager.getActiveSession()) {
+      let patchVer = '';
+      try { patchVer = fs.readFileSync(markerPath, 'utf8').trim(); } catch (_) { }
+      shiftLogStore.pauseShiftLogForPatch(Date.now(), patchVer);
+    } else {
+      shiftLogStore.closeShiftLog(Date.now(), 'Server stopped');
+    }
+    await microsoftConnect.closeAll().catch(() => { });
+    await worker.stopWorker().catch(() => { });
     process.exit(0);
   };
   process.once('SIGINT', shutdown);

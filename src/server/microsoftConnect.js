@@ -6,6 +6,7 @@ const {
   getEngineerSessionDir,
 } = require('../browserSession');
 const { getSettings } = require('../config');
+const { isOperationalEngineerRole } = require('../db/database');
 const logger = require('../logger');
 
 const OUTLOOK_URL = 'https://outlook.cloud.microsoft/mail/';
@@ -142,8 +143,8 @@ class MicrosoftConnectManager {
   }
 
   async startSession(user, { isActiveShiftOwner = false } = {}) {
-    if (!user || user.role !== 'DUTY_ENGINEER') {
-      throw new Error('Only Duty Engineers can connect a personal Microsoft session.');
+    if (!user || !isOperationalEngineerRole(user.role)) {
+      throw new Error('Only Duty or Backup Engineers can connect a personal Microsoft session.');
     }
     if (isActiveShiftOwner) {
       throw new Error('Cannot open Microsoft setup while your own shift is actively running. Stop or hand over your shift first.');
@@ -281,8 +282,8 @@ class MicrosoftConnectManager {
   }
 
   async verifyAndComplete(user, { db, isActiveShiftOwner = false } = {}) {
-    if (!user || user.role !== 'DUTY_ENGINEER') {
-      throw new Error('Only Duty Engineers can verify a Microsoft session.');
+    if (!user || !isOperationalEngineerRole(user.role)) {
+      throw new Error('Only Duty or Backup Engineers can verify a Microsoft session.');
     }
     if (isActiveShiftOwner) {
       throw new Error('Cannot verify interactive setup while your own shift is actively running.');

@@ -65,6 +65,10 @@ if [[ ! -f "${INSTALL_DIR}/package-lock.json" ]] || ! cmp -s "${SOURCE_DIR}/pack
 fi
 
 if systemctl is-active --quiet "${APP_NAME}" 2>/dev/null; then
+  echo "Marking active shift (if any) for automatic resume after patch..."
+  PATCH_RESUME_FILE="${INSTALL_DIR}/data/.patch-resume"
+  echo "v${NEW_VER}" > "${PATCH_RESUME_FILE}"
+  chown "${SERVICE_USER}:${SERVICE_USER}" "${PATCH_RESUME_FILE}" 2>/dev/null || true
   echo "Stopping ${APP_NAME} service..."
   systemctl stop "${APP_NAME}"
 fi
@@ -95,6 +99,11 @@ fi
 
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}"
 [[ -f "${INSTALL_DIR}/.env" ]] && chmod 600 "${INSTALL_DIR}/.env"
+if [[ -f "${INSTALL_DIR}/uninstall.sh" ]]; then
+  chown root:root "${INSTALL_DIR}/uninstall.sh"
+  chmod 755 "${INSTALL_DIR}/uninstall.sh"
+fi
+rm -f "/etc/sudoers.d/${APP_NAME}-uninstall"
 
 if [[ -f "${NGINX_CONF}" ]] && grep -q "location = /api/events" "${NGINX_CONF}"; then
   echo "Updating Nginx SSE path (/api/events -> /api/stream)..."
